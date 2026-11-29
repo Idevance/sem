@@ -1,5 +1,5 @@
 {
-  "name": "@smark-sem/ops-client",
+  "name": "@cognivance-sem/ops-client",
   "version": "0.1.0",
   "description": "Read-only SEM ops client for frontend display of Runner infrastructure status (Draft; mirrors docs/protocol/openapi/sem-ops-v1-draft.yaml).",
   "license": "MIT",

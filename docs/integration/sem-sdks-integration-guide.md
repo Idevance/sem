@@ -1,17 +1,17 @@
 # SEM SDK 集成指南
 
 - 状态:**DRAFT — 对应 PR #6 的 SDK 骨架;协议基线未批准前仅供开发对接**
-- 读者:AI-PM 后端(Rust)、AI-PM 前端(TS)、运维(发布与凭据)
+- 读者:Cognivance 后端(Rust)、Cognivance 前端(TS)、运维(发布与凭据)
 - 关联:D-12(PR #4,Rust SDK 设计)/ D-13(ops 只读面)/ D-14(前端 SDK 设计)/ [sdks/README.md](../../sdks/README.md)
 
 ## 1. 总览与拓扑
 
 ```text
 ┌─────────────┐  RFC9421/9530 Ed25519 签名 HTTPS   ┌──────────────┐
-│  ai-pm 后端  │ ──────────────────────────────────▶│     SEM      │
+│  cognivance 后端  │ ──────────────────────────────────▶│     SEM      │
 │ (sem-sdk)   │   POST /internal/sem/v1/executions │  (PR#1 骨架)  │
 └─────────────┘   GET  /internal/sem/v1/executions └──────┬───────┘
-                                                          │ WSS smark.runner.v1
+                                                          │ WSS cognivance.runner.v1
 ┌─────────────┐  GET /ops/sem/v1/*(bearer JWT, 只读)      ▼
 │ ai-frontend │ ──────────────────────────────────▶ Runner
 │ (ops-client)│                                    (连接/心跳/资源)
@@ -20,14 +20,14 @@
 
 两条独立通道,**不得混用**:
 
-- **Rust SDK(`sem-sdk`)**:ai-pm 后端 → SEM,服务对服务,每次请求/响应双端 Ed25519 签名;仅 3 个操作(submit / get / release)。
-- **TS SDK(`@smark-sem/ops-client`)**:浏览器 → SEM ops 只读面,短签 JWT(`aud=sem-ops-read`),仅 GET,无自动重试。
+- **Rust SDK(`cognivance-sem-sdk`)**:cognivance 后端 → SEM,服务对服务,每次请求/响应双端 Ed25519 签名;仅 3 个操作(submit / get / release)。
+- **TS SDK(`@cognivance-sem/ops-client`)**:浏览器 → SEM ops 只读面,短签 JWT(`aud=sem-ops-read`),仅 GET,无自动重试。
 
 ## 2. 从内网源获取包
 
 ### 2.1 Rust(Kellnr)
 
-消费侧 Cargo.toml(与 ai-pm 现有 `digua_*` 写法一致,**精确钉版**):
+消费侧 Cargo.toml(与主平台仓现有 `digua_*` 写法一致,**精确钉版**):
 
 ```toml
 [dependencies]
@@ -52,14 +52,14 @@ registry = "sparse+http://192.168.2.12:16444/api/v1/crates/"
 `.npmrc`(ai-frontend 已有同款模式):
 
 ```ini
-@smark-sem:registry=http://192.168.2.12:14873/
+@cognivance-sem:registry=http://192.168.2.12:14873/
 ```
 
 ```bash
-pnpm add @smark-sem/ops-client
+pnpm add @cognivance-sem/ops-client
 ```
 
-## 3. ai-pm 后端接入(sem-sdk)
+## 3. cognivance 后端接入(cognivance-sem-sdk)
 
 ### 3.1 接线位置(沿 D-12/审计结论的既定缝)
 
@@ -69,7 +69,7 @@ pm-infrastructure  用 sem-sdk 实现 port(SemSdkAdapter),对应 openai_adapter.
 ai-pm-worker       Outbox dispatch loop 调 port;重试决策在业务侧
 ```
 
-SDK **不做**的事(合同硬规则):不读 Outbox、不开 SQL、不做持久重试、不解释 prompt、不托管 SEM→AI-PM 回调端点(回调收数是 ai-pm 自己的 Inbox,见 D-12 §7)。
+SDK **不做**的事(合同硬规则):不读 Outbox、不开 SQL、不做持久重试、不解释 prompt、不托管 SEM→Cognivance 回调端点(回调收数是 cognivance 自己的 Inbox,见 D-12 §7)。
 
 ### 3.2 客户端构造
 
@@ -129,12 +129,12 @@ let client = SemClient::new(config)?;
 - SEM 端点变更(路径/头/枚举)必须先改 `sdks/rust/crates/sem-protocol`(单一模型源)并发版,消费方跟随;禁止消费侧自建 wire 类型。
 - fixtures 双向同步:SDK 测试 fixtures 来自 PR#5 协议树(见 PROVENANCE),协议变更两侧同改。
 
-## 4. ai-frontend 前端接入(@smark-sem/ops-client)
+## 4. ai-frontend 前端接入(@cognivance-sem/ops-client)
 
 ### 4.1 初始化
 
 ```ts
-import { createSemOpsClient } from '@smark-sem/ops-client';
+import { createSemOpsClient } from '@cognivance-sem/ops-client';
 
 const client = createSemOpsClient({
   baseUrl: import.meta.env.VITE_SEM_OPS_BASE,        // 如 https://sem.internal.example
@@ -144,7 +144,7 @@ const client = createSemOpsClient({
 });
 ```
 
-- **token**:audience `sem-ops-read`,scope 含 `sem-ops-read`;签发/刷新由部署的授权服务负责,SDK 只透传(不存储、不刷新、不解释)。与 ai-pm `/api` 通道的 JWT **不是同一张票**,不得复用 token 存储。
+- **token**:audience `sem-ops-read`,scope 含 `sem-ops-read`;签发/刷新由部署的授权服务负责,SDK 只透传(不存储、不刷新、不解释)。与 cognivance `/api` 通道的 JWT **不是同一张票**,不得复用 token 存储。
 - **CORS**:SEM 侧按部署白名单放行来源;前端无需额外配置。
 
 ### 4.2 读取与展示
@@ -170,7 +170,7 @@ const health  = await client.getHealth();
 
 - 发布脚本:`scripts/publish-internal.sh <rust|npm|docker|all> [--dry-run]`;目标与守则见脚本头注与 [plan.md](../../plan.md)。
 - 凭据(环境变量,不入仓):`KELLNR_TOKEN`、`SEM_NPM_TOKEN`;docker 用 daemon 凭据。
-- Docker:当前仓内无服务镜像(PR#1 未合入),`docker` 子命令有明确守卫;镜像命名 `<registry>/smark-sem/<name>:<version>`,构建/推送用 IP 形式 `192.168.2.182:8000`(本机 daemon 对域名形式 EOF),推完回打域名标签。
+- Docker:当前仓内无服务镜像(PR#1 未合入),`docker` 子命令有明确守卫;镜像命名 `<registry>/cognivance-sem/<name>:<version>`,构建/推送用 IP 形式 `192.168.2.182:8000`(本机 daemon 对域名形式 EOF),推完回打域名标签。
 
 ## 6. 版本与升级策略
 

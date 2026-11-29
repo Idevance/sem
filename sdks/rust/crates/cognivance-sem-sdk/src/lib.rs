@@ -36,7 +36,7 @@ pub use client::{
 };
 pub use config::{SemClientConfig, TransportSecurity};
 pub use error::{FencingConflict, SemSdkError};
-pub use sem_protocol::{
+pub use cognivance_sem_protocol::{
     Acceptance, BoundReleaseRequest, ExecutionAcceptanceEnvelope, ExecutionReleaseRequest,
     ExecutionRequest, ExecutionSnapshotEnvelope, ExpectedBindingBound, ExpectedBindingUnbound,
     InfrastructureState, Prompt, ProtocolErrorEnvelope, ReleaseAcceptanceEnvelope,
@@ -49,5 +49,5 @@ pub use signing_api::{HttpMessageSigner, HttpMessageVerifier};
 /// Re-export of the canonical wire models. The SDK never maintains duplicate
 /// wire types; everything on the wire comes from `sem-protocol`.
 pub mod protocol {
-    pub use sem_protocol::*;
+    pub use cognivance_sem_protocol::*;
 }

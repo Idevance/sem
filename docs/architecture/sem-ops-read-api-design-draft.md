@@ -1,8 +1,8 @@
 # D-13 — SEM Ops Read API Design (Draft)
 
 - Status: **DRAFT / ARCHITECTURE REVIEW — NOT IMPLEMENTATION-AUTHORIZING**
-- Owner: `smark-sem`
-- Consumers: frontend applications (via `@smark-sem/ops-client`); no Platform backend dependency
+- Owner: `cognivance-sem`
+- Consumers: frontend applications (via `@cognivance-sem/ops-client`); no Platform backend dependency
 - Authority baseline: [SEM-AUTHORITY-BOUNDARY-AND-EXECUTION-MESSAGE-MODEL](./SEM-AUTHORITY-BOUNDARY-AND-EXECUTION-MESSAGE-MODEL.md), [CROSS-REPOSITORY-CODE-OWNERSHIP](./CROSS-REPOSITORY-CODE-OWNERSHIP.md)
 - Field authority for status dimensions: [runner-enrollment-and-cryptographic-identity-draft §4.1](./runner-enrollment-and-cryptographic-identity-draft.md) (operational status model)
 - Wire artifacts: [OpenAPI draft](../protocol/openapi/sem-ops-v1-draft.yaml), [JSON Schema](../protocol/json-schema/sem-ops-v1.schema.yaml)
