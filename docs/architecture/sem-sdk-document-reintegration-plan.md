@@ -8,7 +8,7 @@
 
 | Item | Value |
 |---|---|
-| smark-sem normative protocol branch | `docs/d05-linux-proof-contract` (PR #5; stacked on PR #3) |
+| cognivance-sem normative protocol branch | `docs/d05-linux-proof-contract` (PR #5; stacked on PR #3) |
 | Baseline HEAD SHA | `36a1fb12fad1…` (2026-11-28, `docs(protocol): close P0-06/P0-07 contract artifacts and D-05 test classification`) |
 | CI evidence | `validate-contracts` green on that SHA (runs 46109315080 push + 46109319751 PR sync) |
 | Supersedes | the snapshots pinned in the SDK docs: PR #5 `813a0657…`, PR #3 `d4b31a0f…` / `dfe00314…` (all 2026-11-25) |
@@ -28,16 +28,16 @@ Everything below is defined at that SHA: six-event callback union, tagged `expec
 ## 3. SDK public API deltas to apply (design-doc level, not implementation)
 
 - `request_release` request type gains a tagged expected-binding enum (Rust shape for review: `ExpectedBinding::Unbound` | `ExpectedBinding::Bound { binding_epoch: u64 }`); no constructor may fabricate an epoch for the unbound case.
-- `ReleaseAcceptance` response type gains `release_disposition`; a `duplicate` acceptance echoes the original disposition; a new typed error variant maps `409 BINDING_ALREADY_ESTABLISHED` → `FencingConflict { actual_binding_epoch }` so AI-PM can reconcile and re-release with the bound form.
+- `ReleaseAcceptance` response type gains `release_disposition`; a `duplicate` acceptance echoes the original disposition; a new typed error variant maps `409 BINDING_ALREADY_ESTABLISHED` → `FencingConflict { actual_binding_epoch }` so Cognivance can reconcile and re-release with the bound form.
 - The three-method V1 surface is otherwise unchanged: unbound release adds no new HTTP operation, only the tagged request branch.
 - Default policy stays no-auto-retry; an ambiguous release linearization is `OutcomeUnknown`, never a guessed disposition.
 
 ## 4. Sixth-event handling boundary for the SDK
 
-The SDK is the **Platform→SEM** client. SEM→AI-PM callbacks are out of SDK scope (no callback server in V1, per the API design). Therefore the sixth event affects the SDK only through:
+The SDK is the **Platform→SEM** client. SEM→Cognivance callbacks are out of SDK scope (no callback server in V1, per the API design). Therefore the sixth event affects the SDK only through:
 
 1. `sem-protocol` model re-exports (the SDK must not redefine wire models) — add the `execution.unbound_release_applied` envelope/payload types so any Platform-side logging/inspection of the catalogue stays type-complete;
-2. documentation (event catalogue counts, fixture references) — the SDK docs must state that handling the tombstone is an AI-PM consumer obligation, not an SDK behavior;
+2. documentation (event catalogue counts, fixture references) — the SDK docs must state that handling the tombstone is an Cognivance consumer obligation, not an SDK behavior;
 3. negative boundary: the SDK MUST NOT send or accept an `execution.unbound_release_applied` shape on Platform→SEM request paths.
 
 ## 5. D-04 signature and response-verification requirements (unchanged, restated)
@@ -46,15 +46,15 @@ The SDK is the **Platform→SEM** client. SEM→AI-PM callbacks are out of SDK s
 - Response verification must keep binding `X-SEM-Request-Id` to the authenticated `Idempotency-Key`/`request_id`; `BINDING_ALREADY_ESTABLISHED` bodies may carry `binding_epoch` but the correlation contract is unchanged.
 - SDK acceptance must consume the existing D-04 signed 409/404 fixtures plus the new tagged-release fixtures from `tests/protocol/fixtures/payload-fixtures-v1.json` at the pinned SHA.
 
-## 6. AI-PM Cargo workspace compatibility (from the source-compatibility audit)
+## 6. Cognivance Cargo workspace compatibility (from the source-compatibility audit)
 
-- Unchanged conclusion: `sem-sdk` (release package `smark-sem-sdk`) reusing `sem-protocol`; tokio 1 + reqwest 0.12 remain candidates, not frozen; no AI-PM dependency on sem-server/sem-infrastructure.
-- The Rust 1.88 MSRV gate applies to the **AI-PM callback Inbox canonicalizer** (`canonprims-json` spike), NOT to the SDK client. Do not raise the SDK MSRV because of it. SEM workspace stays at `rust-version = 1.85`.
+- Unchanged conclusion: `sem-sdk` (release package `cognivance-sem-sdk`) reusing `sem-protocol`; tokio 1 + reqwest 0.12 remain candidates, not frozen; no Cognivance dependency on sem-server/sem-infrastructure.
+- The Rust 1.88 MSRV gate applies to the **Cognivance callback Inbox canonicalizer** (`canonprims-json` spike), NOT to the SDK client. Do not raise the SDK MSRV because of it. SEM workspace stays at `rust-version = 1.85`.
 - Integration seams unchanged: pm-application defines the port, pm-infrastructure adapts the SDK, ai-pm-worker drives the Outbox dispatch loop.
 
 ## 7. CI dual-repository dependency validation (to add during reintegration)
 
-1. smark-sem: `validate-contracts` must be green on the pinned baseline SHA (already true) and stay green after the SDK doc refresh commit (docs-only commits still run it via `pull_request` paths — `docs/architecture/**` is NOT in the workflow path filter today; add a workflow trigger for `docs/architecture/sem-sdk-*.md` or accept no CI on doc-only SDK commits and record it).
+1. cognivance-sem: `validate-contracts` must be green on the pinned baseline SHA (already true) and stay green after the SDK doc refresh commit (docs-only commits still run it via `pull_request` paths — `docs/architecture/**` is NOT in the workflow path filter today; add a workflow trigger for `docs/architecture/sem-sdk-*.md` or accept no CI on doc-only SDK commits and record it).
 2. ai-pm: PR #9 carries the standalone real-PostgreSQL acceptance harness (30/30 green, 2026-11-28); SDK reintegration must reference it as the consumer-side acceptance gate, not restate it as SDK evidence.
 3. Cross-repo provenance: after rebase, re-run the audit's blob-SHA pinning pass so every `sem-protocol` type the SDK re-exports cites the pinned baseline SHA.
 4. No PR merges as part of reintegration; PR #4 stays Draft and re-targets nothing.

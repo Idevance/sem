@@ -1,10 +1,10 @@
 # D-12 — SEM Rust SDK Public API Design (Draft)
 
 - Status: **DRAFT / ARCHITECTURE REVIEW — NOT IMPLEMENTATION-AUTHORIZING**
-- Owner: `smark-sem`
+- Owner: `cognivance-sem`
 - Consumer: `ai-pm`
 - Protocol baseline reviewed: SEM PR #5 head `813a0657c05c9a15c4d05103c3cd5b468fc487fb` (Draft, not ratified; contract CI #502 passed; includes the current D-04 WSS evidence and ACK contract). Platform HTTP/OpenAPI operations used by this SDK remain unchanged from the PR #3 signed-response baseline.
-- Consumer source baseline: AI-PM `master` manifests/lockfile; AI-PM PR #9 design-doc head `ecfc6eaaa7a76fe52282946615f1182d629fdd4a` (Draft only, not runtime source)
+- Consumer source baseline: Cognivance `master` manifests/lockfile; Cognivance PR #9 design-doc head `ecfc6eaaa7a76fe52282946615f1182d629fdd4a` (Draft only, not runtime source)
 - Companion: [SEM SDK source compatibility audit](./sem-sdk-source-compatibility-audit.md)
 - Protocol source: [Platform–SEM execution message protocol](https://github.com/luqizheng/smark-sem/blob/docs/sem-d05-lifecycle-crash-consistency/docs/protocol/PLATFORM-SEM-EXECUTION-MESSAGE-PROTOCOL-DRAFT.md)
 - OpenAPI source: [Platform–SEM OpenAPI draft](https://github.com/luqizheng/smark-sem/blob/docs/sem-d05-lifecycle-crash-consistency/docs/protocol/openapi/platform-sem-v1-draft.yaml)
@@ -13,7 +13,7 @@ This document proposes the first public SDK surface. It does not ratify D-04, fr
 
 ## 1. V1 scope
 
-The SDK is the supported Rust client for AI-PM → SEM. It exposes only the Platform-owned operations currently defined by the D-04 OpenAPI draft:
+The SDK is the supported Rust client for Cognivance → SEM. It exposes only the Platform-owned operations currently defined by the D-04 OpenAPI draft:
 
 | SDK operation | HTTP operation | Meaning |
 |---|---|---|
@@ -22,13 +22,13 @@ The SDK is the supported Rust client for AI-PM → SEM. It exposes only the Plat
 | `request_release` | `POST /internal/sem/v1/executions/{execution_id}/release` | Persist a binding-fenced release intent |
 
 No V1 SDK API may:
-- create or mutate AI-PM Task/Run/Requirement/Approval state;
-- read/write AI-PM Outbox or PostgreSQL;
+- create or mutate Cognivance Task/Run/Requirement/Approval state;
+- read/write Cognivance Outbox or PostgreSQL;
 - schedule durable retries or decide business retry eligibility;
 - select or control a Runner directly;
 - launch/stop a Harness process directly;
-- host the SEM→AI-PM callback endpoint or own AI-PM Inbox transactions;
-- redeem Harness delegated MCP credentials (that is a separate Runner Broker ↔ AI-PM contract).
+- host the SEM→Cognivance callback endpoint or own Cognivance Inbox transactions;
+- redeem Harness delegated MCP credentials (that is a separate Runner Broker ↔ Cognivance contract).
 
 The SDK sends the opaque prompt as supplied. It must not parse or reinterpret prompt content.
 
@@ -36,7 +36,7 @@ The SDK sends the opaque prompt as supplied. It must not parse or reinterpret pr
 
 Proposed names:
 - workspace crate: `sem-sdk`;
-- published Cargo package: `smark-sem-sdk`;
+- published Cargo package: `cognivance-sem-sdk`;
 - canonical protocol model crate: existing `sem-protocol`.
 
 Target dependency direction:
@@ -46,12 +46,12 @@ sem-server ─────┐
                 ├──> sem-protocol
 sem-sdk ────────┘
 
-ai-pm pm-infrastructure ──> smark-sem-sdk
-ai-pm pm-application     ──> AI-PM-owned SEM port (no SEM HTTP types)
-ai-pm worker             ──> AI-PM Outbox use case/scheduler
+ai-pm pm-infrastructure ──> cognivance-sem-sdk
+ai-pm pm-application     ──> Cognivance-owned SEM port (no SEM HTTP types)
+ai-pm worker             ──> Cognivance Outbox use case/scheduler
 ```
 
-The SDK may depend on `sem-protocol`, HTTP/TLS, serialization and cryptographic support. It must not depend on `sem-server`, `sem-infrastructure`, SEM database adapters, or AI-PM crates. The server and SDK must not maintain duplicate wire models.
+The SDK may depend on `sem-protocol`, HTTP/TLS, serialization and cryptographic support. It must not depend on `sem-server`, `sem-infrastructure`, SEM database adapters, or Cognivance crates. The server and SDK must not maintain duplicate wire models.
 
 The published package name, workspace crate name and package ownership remain proposed until the workspace integration PR and release pipeline are reviewed.
 
@@ -107,7 +107,7 @@ The request type carries the canonical D-04 fields:
 
 The SDK must serialize the canonical envelope and set the `Idempotency-Key` and `X-SEM-Message-Id` headers to the exact corresponding envelope values. It must reject local header/envelope disagreement rather than send it.
 
-The SDK must not generate a new request_id after an ambiguous result. A retry by AI-PM must preserve the exact request identity and semantic body.
+The SDK must not generate a new request_id after an ambiguous result. A retry by Cognivance must preserve the exact request identity and semantic body.
 
 ### 3.2 Read/reconciliation request
 
@@ -122,9 +122,9 @@ pub struct GetExecutionRequest {
 }
 ```
 
-`message_id` and `request_id` are generated by the AI-PM Outbox/use-case caller for this read operation. The SDK maps them to `X-SEM-Message-Id` and `Idempotency-Key` and verifies that the signed `X-SEM-Request-Id` response correlation equals `request_id`. A conditional retry/reconciliation must preserve the request identity and exact `If-None-Match` value for that operation.
+`message_id` and `request_id` are generated by the Cognivance Outbox/use-case caller for this read operation. The SDK maps them to `X-SEM-Message-Id` and `Idempotency-Key` and verifies that the signed `X-SEM-Request-Id` response correlation equals `request_id`. A conditional retry/reconciliation must preserve the request identity and exact `If-None-Match` value for that operation.
 
-`get_execution` returns only SEM infrastructure state and associated infrastructure identifiers/observations defined by the canonical snapshot schema. It never returns an AI-PM Task status or business outcome.
+`get_execution` returns only SEM infrastructure state and associated infrastructure identifiers/observations defined by the canonical snapshot schema. It never returns an Cognivance Task status or business outcome.
 
 The GET request carries caller-generated `message_id` and `request_id` (the `Idempotency-Key`) just like other Platform→SEM operations. The signed response correlation header `X-SEM-Request-Id` MUST echo `request_id`, never `message_id`.
 
@@ -147,7 +147,7 @@ The release request carries:
 - `expected_binding_epoch`;
 - the protocol-defined stop policy.
 
-A stale binding epoch (HTTP 412 in the current OpenAPI draft) is a typed fencing conflict, not a transient retry. The SDK must never retry it with a modified epoch. AI-PM must reconcile current infrastructure state and make a new business decision before issuing a new request.
+A stale binding epoch (HTTP 412 in the current OpenAPI draft) is a typed fencing conflict, not a transient retry. The SDK must never retry it with a modified epoch. Cognivance must reconcile current infrastructure state and make a new business decision before issuing a new request.
 
 The SDK must ensure the path execution_id and body execution_id are identical.
 
@@ -156,7 +156,7 @@ The SDK must ensure the path execution_id and body execution_id are identical.
 The Platform↔SEM protocol uses service-owned Ed25519 HTTP Message Signatures (RFC 9421) and Content-Digest (RFC 9530), independent of TLS and Runner identity.
 
 The SDK must:
-- sign every request using the AI-PM service signing identity;
+- sign every request using the Cognivance service signing identity;
 - verify every authenticated SEM response before exposing its status/body as trusted;
 - recognize the explicitly unsigned pre-authentication response class, expose it only as `UnverifiedPreAuthentication`, and never trust its body or correlation values;
 - cover exactly the components frozen by the D-04 bilateral profile;
@@ -174,7 +174,7 @@ TLS server identity validation is additional to HTTP message signing:
 - prove CA trust and explicit pin matching separately;
 - no downgrade from HTTPS to HTTP after a TLS failure.
 
-The current AI-PM reqwest/native-tls dependency is a compatibility candidate, not evidence that pinning is already implemented. The chosen transport implementation must pass the TLS acceptance suite before API ratification.
+The current Cognivance reqwest/native-tls dependency is a compatibility candidate, not evidence that pinning is already implemented. The chosen transport implementation must pass the TLS acceptance suite before API ratification.
 
 ## 5. Error contract
 
@@ -189,7 +189,7 @@ The public error model must preserve uncertainty and protocol meaning. Proposed 
 | `Validation` | Request violates a protocol invariant | Correct request; do not retry unchanged |
 | `IdempotencyConflict` | Same idempotency key reused with different semantic body | Stop; reconcile caller state |
 | `FencingConflict` | Expected binding epoch is stale | Reconcile; never blindly retry |
-| `NotFound` | Execution unknown to SEM | Reconcile with AI-PM business record |
+| `NotFound` | Execution unknown to SEM | Reconcile with Cognivance business record |
 | `RateLimited` | Authenticated signed 429 with valid Retry-After | Honor bounded Retry-After; preserve request identity |
 | `TransientService` | Authenticated signed retryable 5xx/service outcome | Caller-owned retry policy may retry same operation |
 | `Transport` | Connection failed before request transmission is known | Preserve transport stage where known |
@@ -199,7 +199,7 @@ The SDK must distinguish a definitive rejection from an ambiguous outcome. It mu
 
 ## 6. Retry and idempotency
 
-Default SDK behavior: **no automatic operation retry**. This keeps durable scheduling, backoff, attempt accounting and reconciliation with the AI-PM Outbox worker.
+Default SDK behavior: **no automatic operation retry**. This keeps durable scheduling, backoff, attempt accounting and reconciliation with the Cognivance Outbox worker.
 
 An optional bounded per-call retry helper may be considered later, but only if:
 - the response/error is explicitly classified safe to retry;
@@ -219,15 +219,15 @@ SEM owns:
 - event production, durable event identity and at-least-once delivery;
 - protocol fixtures for SEM-produced events.
 
-AI-PM owns:
+Cognivance owns:
 - callback route and service authentication;
 - signature/freshness/replay verification on ingress;
-- mapping execution_id to the exact AI-PM Run/attempt;
+- mapping execution_id to the exact Cognivance Run/attempt;
 - durable Inbox deduplication and per-execution sequence cursor;
 - atomic Inbox + infrastructure Run observation + cursor transaction;
 - ACK only after commit, and its retry/dead-letter policy.
 
-The SDK may re-export transport-neutral event models from `sem-protocol` if that does not couple AI-PM to SEM server implementation. Sharing signature-verification code is not assumed; decide only after D-04 closes and the two sides prove identical verification semantics.
+The SDK may re-export transport-neutral event models from `sem-protocol` if that does not couple Cognivance to SEM server implementation. Sharing signature-verification code is not assumed; decide only after D-04 closes and the two sides prove identical verification semantics.
 
 ## 8. Versioning and distribution
 
@@ -235,8 +235,8 @@ Proposed:
 - SDK package major version maps to Platform–SEM API major version.
 - SDK minor versions may add backward-compatible methods/types only when the wire contract permits them.
 - Breaking wire or public API changes require a major version.
-- AI-PM pins an exact SDK version in Cargo.toml/Cargo.lock; no floating branch dependency.
-- Internal Kellnr is the leading V1 distribution candidate because AI-PM already consumes internal Rust packages there. SEM CI publish/read access, immutable version policy, credentials and rollback must be verified before selecting it.
+- Cognivance pins an exact SDK version in Cargo.toml/Cargo.lock; no floating branch dependency.
+- Internal Kellnr is the leading V1 distribution candidate because Cognivance already consumes internal Rust packages there. SEM CI publish/read access, immutable version policy, credentials and rollback must be verified before selecting it.
 - Every SDK release must publish versioned protocol/schema compatibility metadata and run bilateral consumer compilation/contract tests.
 - No public crates.io publication is required for the internal-only V1 deployment.
 
@@ -255,7 +255,7 @@ Proposed:
 11. 200/304 conditional reads verify signed ETag and request-context binding; tampered ETag/If-None-Match reject; authenticated 404 is a signed structured response.
 12. Every authenticated application error (400/404/409/412/422/429/500) is signature-verified and bound to the originating request context; 401/early 413 are treated as unverified pre-authentication responses with no trusted correlation IDs.
 13. No automatic durable retry, Outbox access, DB access, Task transition or callback server exists in SDK.
-14. AI-PM compiles against the published immutable SDK version in bilateral CI.
+14. Cognivance compiles against the published immutable SDK version in bilateral CI.
 15. SEM CI verifies public API compatibility and package publication provenance.
 16. SDK docs include supported Rust/MSRV, runtime, TLS, registry and upgrade policy.
 
@@ -267,7 +267,7 @@ Proposed:
 - SEM CI access to internal Kellnr and immutable publish permissions.
 - Exact SDK and protocol crate/package names.
 - Exact public Rust type names, constructors, builder/config ergonomics and error source chain.
-- AI-PM application port and infrastructure adapter placement, confirmed against current source.
+- Cognivance application port and infrastructure adapter placement, confirmed against current source.
 - Bilateral CI mechanism and compatibility support window.
 
 **Disposition: proposed public API contract is now detailed enough for bilateral review, but remains Draft / Changes Required until the blockers and acceptance criteria close. No SDK implementation is authorized by this document.**
@@ -281,7 +281,7 @@ The following are hard blockers to API ratification, not optional post-ratificat
 2. **Conditional GET 304:** the candidate contract now requires ETag on both 200 and 304; 200 signs ETag, and 304 signs ETag plus the originating `If-None-Match` request header. Positive/negative vectors exist. Remaining blocker is ratification and live HTTP/client-cache behavior proof, not an unspecified ETag field.
 3. **Transport proof:** Tokio 1 + reqwest 0.12/native-tls remains a candidate. No integrated SEM workspace dependency resolution or certificate/public-key pin proof has run. Enterprise CA, explicit pin match, hostname mismatch, expiry, rotation and fail-closed tests are separate acceptance cases.
 4. **Distribution proof:** Kellnr is only a candidate. No SEM CI publish/read permission, immutable publication, credential handling or rollback proof exists.
-5. **Consumer proof:** no published immutable SDK has been consumed by AI-PM; no bilateral compile or fixture test exists.
+5. **Consumer proof:** no published immutable SDK has been consumed by Cognivance; no bilateral compile or fixture test exists.
 
 ## 12. SDK-to-wire traceability matrix (draft mapping)
 
@@ -297,7 +297,7 @@ This matrix maps the proposed API to the current D-04 candidate. It is intention
 
 - All authenticated responses, including error responses and 304, must have a precisely defined verification/correlation contract before a typed response is exposed as trusted.
 - The table's header names reflect the current OpenAPI draft. Candidate signed components and response-header names are specified in D-04; ratification and live middleware proof remain open.
-- SDK default remains **no automatic retry**. AI-PM owns durable retry scheduling. A future per-call helper must be explicitly invoked and bounded; no hidden retry may mask an ambiguous result.
+- SDK default remains **no automatic retry**. Cognivance owns durable retry scheduling. A future per-call helper must be explicitly invoked and bounded; no hidden retry may mask an ambiguous result.
 - The D-04 acceptance matrix currently includes H78–H88 for authenticated/pre-authentication error boundaries and signed 404 vectors. The SDK-specific mapping must be reconciled to the final case IDs after D-04 ratification; do not treat Draft IDs as normative.
 - The SDK API, package version and implementation remain Draft / NOT RATIFIED until all blockers and bilateral consumer tests pass.
 
@@ -306,7 +306,7 @@ This matrix maps the proposed API to the current D-04 candidate. It is intention
 
 This document was rechecked against:
 - SEM PR #3 protocol/response-contract head: `d4b31a0f8d1c344f858870fd9afbeb4e2b42f362` (CI #411 passed).
-- AI-PM PR #9 callback/Inbox contract head: `ecfc6eaaa7a76fe52282946615f1182d629fdd4a`.
+- Cognivance PR #9 callback/Inbox contract head: `ecfc6eaaa7a76fe52282946615f1182d629fdd4a`.
 - SEM PR #4 SDK document branch before this update: `a51edf41b853e281e7b5214287692f6fea5b930c`.
 
 The D-04 candidate now specifies authenticated signed application errors and unsigned pre-authentication 401/early-413 responses. The SDK error taxonomy and traceability table were updated to include `UnverifiedPreAuthentication`, direction-specific signed correlation, signed application 404/409/412/429/500, and the no-downgrade rule when response signing fails.
@@ -325,7 +325,7 @@ The SDK contract must preserve this distinction: authenticated 404 is a trusted 
 
 The current D-04 branch has signed 404 response vectors for both Platform GET and SEM callback directions and unsigned pre-authentication 401/early-413 fixtures. CI run #411 passed the OpenAPI, schema, crypto-vector, payload-fixture and independent Node JCS/Ed25519 checks. The SDK traceability table and error taxonomy now reflect these cases.
 
-This is still fixture/contract evidence only. The SDK remains unimplemented; live HTTP request-context association, durable nonce replay, response signer behavior, TLS pinning, integrated workspace build, Kellnr publication and AI-PM consumer compilation remain open.
+This is still fixture/contract evidence only. The SDK remains unimplemented; live HTTP request-context association, durable nonce replay, response signer behavior, TLS pinning, integrated workspace build, Kellnr publication and Cognivance consumer compilation remain open.
 
 
 ## 16. GET request identity cross-audit — 2026-11-25
