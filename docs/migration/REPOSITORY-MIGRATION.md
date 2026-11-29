@@ -1,16 +1,17 @@
 # SEM Repository Migration Record
 
 - Destination: `luqizheng/smark-sem`
+- Renamed: 2026-11-29 项目更名为 **cognivance-sem**（Cognivance 生态执行管理子系统）；GitHub 仓库名暂未改动
 - Source: `luqizheng/ai-pm`
 - Source branch for SEM-02E–02J documents: `docs/sem-02e-architecture-convergence`
 - Migration type: controlled repository-boundary extraction
 - Status: **Documentation baseline migrated; runtime implementation not yet migrated**
 
-> **Authority-boundary revision (2026-11-25):** The user-confirmed [SEM Authority Boundary and Execution Message Model](../architecture/SEM-AUTHORITY-BOUNDARY-AND-EXECUTION-MESSAGE-MODEL.md) supersedes earlier ownership statements in this migration record. SEM transports opaque execution messages and manages Runner/Harness runtime resources; AI-PM MCP remains the sole business context and Task mutation channel. The former SEM→Platform Claim/Lease/business-command proxy model is no longer normative.
+> **Authority-boundary revision (2026-11-25):** The user-confirmed [SEM Authority Boundary and Execution Message Model](../architecture/SEM-AUTHORITY-BOUNDARY-AND-EXECUTION-MESSAGE-MODEL.md) supersedes earlier ownership statements in this migration record. SEM transports opaque execution messages and manages Runner/Harness runtime resources; Platform MCP remains the sole business context and Task mutation channel. The former SEM→Platform Claim/Lease/business-command proxy model is no longer normative.
 
 ## Ownership after migration
 
-### Owned by smark-sem
+### Owned by cognivance-sem（GitHub 仓库名暂仍为 luqizheng/smark-sem）
 
 - SEM architecture and design decisions
 - SEM service API and Runner WSS protocol specifications
@@ -29,7 +30,7 @@
 - Platform-side transaction/locking changes required to make the new contract safe
 - Platform-side removal or fail-closed treatment of legacy Runner MCP claim/command paths
 
-SEM must not copy or reimplement Platform business authority. SEM receives execution requests and release instructions from AI-PM, and reports infrastructure delivery/process/cleanup facts through narrowly scoped infrastructure contracts. It must not call Platform Claim, Lease Renewal, business command ACK, Task transition, HIR or Barrier mutation operations.
+SEM must not copy or reimplement Platform business authority. SEM receives execution requests and release instructions from Cognivance, and reports infrastructure delivery/process/cleanup facts through narrowly scoped infrastructure contracts. It must not call Platform Claim, Lease Renewal, business command ACK, Task transition, HIR or Barrier mutation operations.
 
 ## Documents migrated in this initial pass
 
@@ -66,7 +67,7 @@ Do not mechanically move `apps/ai-pm-worker`, `crates/pm-application`, `crates/p
 ## Safety constraints
 
 - No shared database and no SEM direct Platform PostgreSQL connection.
-- AI-PM remains the only authority for Task/business Run state, approvals, HIR/Barrier and business completion.
+- Cognivance remains the only authority for Task/business Run state, approvals, HIR/Barrier and business completion.
 - SEM owns Runner connectivity, opaque prompt delivery, process/runtime/resource management and infrastructure observations only.
 - Runner WSS is the only Runner control channel; Harness retains Platform MCP for business operations.
 - No distributed transaction.

@@ -6,42 +6,42 @@
 
 ## 1. Binding ownership rules
 
-1. AI-PM Platform is the sole authority for Project, Task, Task status, business Run state, requirements, acceptance criteria, approvals, HIR, Barrier, business commands/results, retry/successor decisions and business audit.
+1. Cognivance Platform is the sole authority for Project, Task, Task status, business Run state, requirements, acceptance criteria, approvals, HIR, Barrier, business commands/results, retry/successor decisions and business audit.
 2. SEM is an independent execution-message transport and runtime-management service. It receives opaque execution requests/prompts, routes them to infrastructure-eligible Runners, coordinates delivery/release messages, records Runner-reported process/resource facts, and reports infrastructure status.
-3. Harness obtains Task context and performs all business reads/writes directly through independently authenticated AI-PM MCP. SEM never supplies business context and never mutates business state.
-4. AI-PM decides when a Task is complete/cancelled and explicitly instructs SEM to release the associated execution resources. SEM forwards the release instruction; Runner Supervisor performs local cleanup and reports process facts through SEM. Cleanup does not decide Task completion.
-5. Runner checks/starts the Harness and injects the prompt. Runner reports delivery/process/resource facts to SEM. Harness MCP operations go directly to AI-PM.
+3. Harness obtains Task context and performs all business reads/writes directly through independently authenticated Platform MCP. SEM never supplies business context and never mutates business state.
+4. Cognivance decides when a Task is complete/cancelled and explicitly instructs SEM to release the associated execution resources. SEM forwards the release instruction; Runner Supervisor performs local cleanup and reports process facts through SEM. Cleanup does not decide Task completion.
+5. Runner checks/starts the Harness and injects the prompt. Runner reports delivery/process/resource facts to SEM. Harness MCP operations go directly to Cognivance.
 6. Platform and SEM are separate deployable services, separate repositories and separate PostgreSQL databases. SEM has no Platform DB credentials or direct SQL access.
 7. A Task lifecycle and a SEM Execution lifecycle are separate state machines. Opaque execution/correlation IDs associate them without making SEM a mirror of Task/Run state.
 8. No shared filesystem, shared SQL, distributed transaction, or second business authority.
 
 ## 2. Canonical communication paths
 
-- AI-PM Platform Outbox → authenticated, versioned HTTPS → SEM Inbox: execution request, opaque prompt body/reference, release/stop instruction and explicitly scoped infrastructure control.
+- Cognivance Platform Outbox → authenticated, versioned HTTPS → SEM Inbox: execution request, opaque prompt body/reference, release/stop instruction and explicitly scoped infrastructure control.
 - SEM ↔ Runner Supervisor over authenticated WSS: prompt delivery, transport receipt, Harness launch request, release/stop request, heartbeat, resource telemetry, process identity/exit observations and cleanup result.
-- Harness ↔ AI-PM MCP: Task lookup, project/requirement/design context, progress, Task state transitions, business interactions and business result submission.
-- SEM → AI-PM infrastructure reporting API: delivery, process and resource/cleanup observations only. It must not be a proxy for Platform Claim, Lease Renewal, Task transition, business command ACK, HIR, Barrier or business-result mutation.
+- Harness ↔ Platform MCP: Task lookup, project/requirement/design context, progress, Task state transitions, business interactions and business result submission.
+- SEM → Cognivance infrastructure reporting API: delivery, process and resource/cleanup observations only. It must not be a proxy for Platform Claim, Lease Renewal, Task transition, business command ACK, HIR, Barrier or business-result mutation.
 - RabbitMQ remains an existing separate single-instance service without clustering. It is not required for correctness and is not an authority. It may be considered later for non-authoritative wake-up acceleration only.
 
-## 3. AI-PM-owned code in ai-pm
+## 3. Cognivance-owned code in ai-pm
 
-AI-PM retains:
+Cognivance retains:
 - Public product APIs, authentication, authorization, Project/Task/requirements/design domain services and PostgreSQL.
 - All Task status transitions, business Run/approval/governance semantics, HIR, Barrier, retry/successor and business result validation.
-- AI-PM MCP tools used by Harness for context retrieval and business operations.
+- Platform MCP tools used by Harness for context retrieval and business operations.
 - Transactional Outbox producer and authenticated Platform-side ingress/reporting endpoints.
 - Business audit/event records and the decision that a Task is complete.
 
 Existing implementation mapping is **not yet approved**. The following source areas require a fresh ownership audit rather than a mechanical migration:
 - Run dispatch/claim modules: determine which parts are true business authorization/state transitions and which are legacy process scheduling. Business authority stays in Platform; SEM must not become a proxy that independently grants it.
 - Run executor and Worker loops: separate Platform business transitions/audit/outbox from local Harness process spawn/monitor/terminate responsibilities.
-- WorkerCommand and Runner MCP tools: classify each operation as business state mutation or infrastructure transport/runtime control. Preserve business operations in AI-PM; move only infrastructure control to SEM/Runner.
-- Interaction, Continuation, HIR and Barrier: retain all business semantics in AI-PM. SEM receives only explicit infrastructure instructions and reports facts.
+- WorkerCommand and Runner MCP tools: classify each operation as business state mutation or infrastructure transport/runtime control. Preserve business operations in Cognivance; move only infrastructure control to SEM/Runner.
+- Interaction, Continuation, HIR and Barrier: retain all business semantics in Cognivance. SEM receives only explicit infrastructure instructions and reports facts.
 - Runner/Harness integration: preserve Harness business MCP access; remove the assumption that Runner must poll Platform MCP for dispatch/control.
 
 No code or migration changes are authorized until this mapping is reviewed.
 
-## 4. SEM-owned code in smark-sem
+## 4. SEM-owned code in cognivance-sem
 
 | Proposed module | Owns | Explicitly does not own |
 |---|---|---|
@@ -68,9 +68,9 @@ Runner Supervisor owns:
 - OS process identity and exact process-exit observation.
 - CPU, memory and workspace-volume resource sampling.
 - Local disposable workspace lifecycle.
-- Installing/configuring the AI-PM MCP integration for Harness, without impersonating a user or reusing SEM credentials.
+- Installing/configuring the Platform MCP integration for Harness, without impersonating a user or reusing SEM credentials.
 
-Harness owns execution of the prompt and interacts with AI-PM business capabilities only through authenticated AI-PM MCP. The MCP identity must be scoped and authorized by AI-PM on every operation.
+Harness owns execution of the prompt and interacts with Cognivance business capabilities only through authenticated Platform MCP. The MCP identity must be scoped and authorized by Cognivance on every operation.
 
 Runner/Harness must not:
 - Treat SEM transport ACK as Task status or business completion.
@@ -93,9 +93,9 @@ Names and exact table count are candidates, not approved DDL. SEM must not persi
 
 ## 7. Lifecycle and failure boundaries
 
-- AI-PM Task completion is committed by AI-PM through its business rules/MCP; it then sends SEM a release instruction.
+- Cognivance Task completion is committed by Cognivance through its business rules/MCP; it then sends SEM a release instruction.
 - SEM release is idempotent and generation-fenced. It asks Runner to stop/close the exact Harness process, waits for the configured graceful window, escalates if policy permits, and reports cleanup outcome.
-- Natural process exit or non-zero exit is reported as infrastructure evidence. AI-PM decides the business consequence.
+- Natural process exit or non-zero exit is reported as infrastructure evidence. Cognivance decides the business consequence.
 - Runner disconnect or missing heartbeat means infrastructure uncertainty, not proven process death.
 - Task completed while SEM is still releasing is valid. SEM failed while Task remains non-terminal is also valid.
 - Workspaces are disposable/rebuildable and are not backed up. Workspace loss is not process-exit evidence.

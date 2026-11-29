@@ -4,42 +4,42 @@
 
 ## 1. Current architecture direction
 
-SEM is an independently deployable infrastructure service in the AI-PM dependency stack. It transports opaque execution messages and manages Runner/Harness runtime infrastructure. It does **not** own or interpret AI-PM business workflows.
+SEM is an independently deployable infrastructure service in the Cognivance dependency stack. It transports opaque execution messages and manages Runner/Harness runtime infrastructure. It does **not** own or interpret Cognivance business workflows.
 
-- AI-PM owns Project, Task, business Run/attempt, business authorization, Task transitions, review/acceptance, and the decision that a runtime is no longer needed.
+- Cognivance owns Project, Task, business Run/attempt, business authorization, Task transitions, review/acceptance, and the decision that a runtime is no longer needed.
 - SEM owns its execution delivery ledger, Runner registration/connectivity, capability and supervision metadata, resource telemetry/reservations, binding epochs, and infrastructure delivery/release observations.
 - Runner Supervisor owns local Harness process launch, process identity, stop/termination and positive process-exit observation.
-- Harness obtains business context and performs business operations directly through AI-PM MCP. Harness must not obtain Task context or mutate Task state through SEM.
-- SEM treats prompt/body and AI-PM authorization bootstrap material as opaque bytes. It may enforce transport/routing/size/encryption/retention constraints but must not parse business meaning or turn business payload fields into dispatch authority.
-- **smark-sem provides and owns the supported SEM SDK; AI-PM consumes that SDK.** AI-PM must not maintain a parallel SEM HTTP client or duplicate protocol/authentication/retry models.
+- Harness obtains business context and performs business operations directly through Platform MCP. Harness must not obtain Task context or mutate Task state through SEM.
+- SEM treats prompt/body and Cognivance authorization bootstrap material as opaque bytes. It may enforce transport/routing/size/encryption/retention constraints but must not parse business meaning or turn business payload fields into dispatch authority.
+- **cognivance-sem provides and owns the supported SEM SDK; Cognivance consumes that SDK.** Cognivance must not maintain a parallel SEM HTTP client or duplicate protocol/authentication/retry models.
 
 ## 2. Ownership boundary
 
 | Concern | Authority |
 |---|---|
-| Task / Requirement / Project / approval / acceptance / HIR / business audit | AI-PM |
-| Business Run/attempt and authorization_generation | AI-PM |
+| Task / Requirement / Project / approval / acceptance / HIR / business audit | Cognivance |
+| Business Run/attempt and authorization_generation | Cognivance |
 | SEM execution_id, delivery/release ledger and binding_epoch | SEM |
 | Runner registration, capability, supervision mode and resource telemetry | SEM |
 | Local process identity, process start/exit evidence and local stop lifecycle | Runner Supervisor |
-| Harness Task context, progress and result submission | AI-PM MCP |
-| SEM API, wire schemas, SDK source/releases and compatibility | smark-sem |
-| AI-PM Outbox, callback ingress, Inbox transaction and business mapping | AI-PM |
+| Harness Task context, progress and result submission | Platform MCP |
+| SEM API, wire schemas, SDK source/releases and compatibility | cognivance-sem |
+| Platform Outbox, callback ingress, Inbox transaction and business mapping | Cognivance |
 | Prompt/body business meaning | Opaque to SEM |
 
-SEM must not connect to or share the AI-PM PostgreSQL database. SEM has its own database for infrastructure facts only. No Task, Requirement, approval, HIR, Barrier or business Run state is mirrored into SEM.
+SEM must not connect to or share the Cognivance PostgreSQL database. SEM has its own database for infrastructure facts only. No Task, Requirement, approval, HIR, Barrier or business Run state is mirrored into SEM.
 
 ## 3. Confirmed deployment and operating constraints
 
-- AI-PM ↔ SEM: versioned HTTP or HTTPS service contract over the company private network; HTTPS is optional and supports enterprise CA or explicitly trusted self-signed certificates. No public internet ingress. Durable Outbox/Inbox and idempotent reconciliation remain mandatory.
+- Cognivance ↔ SEM: versioned HTTP or HTTPS service contract over the company private network; HTTPS is optional and supports enterprise CA or explicitly trusted self-signed certificates. No public internet ingress. Durable Outbox/Inbox and idempotent reconciliation remain mandatory.
 - Platform↔SEM message schemas are transport-independent. HTTPS clients must validate an explicitly configured trust chain or certificate/public-key pin; self-signed certificates are supported, but disabling verification is not.
 - HTTP is allowed only on a restricted internal network and has no wire confidentiality; authentication, request integrity, replay defense and audit remain mandatory. Sensitive fields requiring confidentiality need HTTPS or application-layer protection.
 - Runner registration and WSS accept enterprise CA or explicitly pinned self-signed server certificates. Certificate lifecycle and trust distribution are D-09 requirements.
-- AI-PM's Outbox worker calls SEM through the cognivance-sem-owned Rust SDK; the SDK does not own/poll the Outbox or make business retry decisions.
-- SEM → AI-PM infrastructure events use an AI-PM-owned callback endpoint. SEM owns the event schema and conformance fixtures; AI-PM owns callback ingress, durable Inbox transaction and ACK-after-commit.
+- Cognivance's Outbox worker calls SEM through the cognivance-sem-owned Rust SDK; the SDK does not own/poll the Outbox or make business retry decisions.
+- SEM → Cognivance infrastructure events use an Cognivance-owned callback endpoint. SEM owns the event schema and conformance fixtures; Cognivance owns callback ingress, durable Inbox transaction and ACK-after-commit.
 - Runner ↔ SEM: authenticated persistent WSS connection for delivery and infrastructure observations.
 - The two services use independent databases; no cross-database transaction is assumed.
-- Platform Outbox has one authoritative consumer in AI-PM. SEM does not consume the Platform database directly.
+- Platform Outbox has one authoritative consumer in Cognivance. SEM does not consume the Platform database directly.
 - RabbitMQ already exists as a separate single-instance service without clustering. It is not a required authority or correctness dependency for SEM; it may only be considered later for non-authoritative wake-up/notification acceleration.
 - Runner supervision defaults to **unattended**. A supervised mode is optional and must be explicit.
 - Runner reports CPU, memory and workspace-volume capacity/availability; SEM uses fresh telemetry plus its own reservations for admission/concurrency.
@@ -54,10 +54,10 @@ SEM must not connect to or share the AI-PM PostgreSQL database. SEM has its own 
 These documents are the active design-review set. They are still drafts and must be reconciled before implementation.
 
 1. [SEM Authority Boundary and Execution Message Model](../SEM-AUTHORITY-BOUNDARY-AND-EXECUTION-MESSAGE-MODEL.md) — service responsibility and opaque business payload boundary.
-1.1. [SEM SDK and Consumer Integration Contract](../sem-sdk-and-consumer-integration-contract-draft.md) — SEM-owned SDK, AI-PM consumption, transport, retries, versioning and callback boundary.
+1.1. [SEM SDK and Consumer Integration Contract](../sem-sdk-and-consumer-integration-contract-draft.md) — SEM-owned SDK, Cognivance consumption, transport, retries, versioning and callback boundary.
 1.1.1. [D-12 SEM SDK Public API Design](../sem-sdk-public-api-design-draft.md) — proposed three-operation Rust client, typed errors, signing, idempotency, conditional reads, release fencing and acceptance criteria.
 1.1.2. [SEM SDK Source Compatibility Audit](../sem-sdk-source-compatibility-audit.md) — source-verified workspace/runtime/HTTP/TLS/registry findings.
-1.2. [Runner Enrollment and Cryptographic Identity Draft](../runner-enrollment-and-cryptographic-identity-draft.md) — Runner proof of possession, AI-PM trust record and WSS identity.
+1.2. [Runner Enrollment and Cryptographic Identity Draft](../runner-enrollment-and-cryptographic-identity-draft.md) — Runner proof of possession, Cognivance trust record and WSS identity.
 1.3. [Delegated Harness Grant and Credential Broker Draft](../delegated-harness-grant-and-credential-broker-draft.md) — exact attempt grant, one-time bootstrap, short-lived MCP token and local broker.
 1.4. [Runner Host Isolation and Permanent-Loss Recovery Draft](../runner-host-isolation-and-permanent-loss-recovery-draft.md) — Linux-only V1 process containment using host systemd + cgroup v2; permanent host loss uses visible alerting, quarantine and auditable on-site operator intervention (no cloud/BMC integration).
 2. [Platform–SEM Execution Message Protocol Draft](../../protocol/PLATFORM-SEM-EXECUTION-MESSAGE-PROTOCOL-DRAFT.md) — bilateral message directions, envelopes, delivery and release.
@@ -95,7 +95,7 @@ Older SEM-02E–02J, V1 domain/state/security/recovery/runbook/testing and Proto
 
 Development may begin only after:
 - all required design packages above are complete;
-- AI-PM and SEM contracts are reviewed together and have no unresolved ownership or wire-level contradictions;
+- Cognivance and SEM contracts are reviewed together and have no unresolved ownership or wire-level contradictions;
 - security and failure-recovery invariants have explicit acceptance tests;
 - SDK public API, release/version compatibility and bilateral consumer CI are approved;
 - implementation sequence, rollback/forward-recovery strategy and operational readiness criteria are approved;
