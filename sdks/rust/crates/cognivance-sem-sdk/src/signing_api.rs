@@ -10,7 +10,7 @@ use crate::error::SemSdkError;
 /// headers for one outgoing request.
 #[derive(Debug, Clone)]
 pub struct OutgoingRequestContext {
-    pub method: &'static str,
+    pub method: String,
     pub authority: String,
     pub path: String,
     /// Ordered `(header_name, header_value)` pairs covered by the profile.
@@ -59,4 +59,64 @@ pub trait HttpMessageVerifier: Send + Sync {
         &self,
         context: &IncomingResponseContext,
     ) -> Result<VerifiedResponse, SemSdkError>;
+}
+
+/// Everything the verifier needs to authenticate one incoming request
+/// (server side of the D-04 request profile).
+#[derive(Debug, Clone)]
+pub struct IncomingRequestContext {
+    pub method: String,
+    pub authority: String,
+    pub path: String,
+    /// Raw request header values (`Signature`, `Signature-Input`,
+    /// `Content-Digest`, `Content-Type`, `Idempotency-Key`,
+    /// `X-SEM-Message-ID`, optional `If-None-Match`).
+    pub request_headers: Vec<(String, String)>,
+    /// Raw request body bytes (verbatim, before any parsing).
+    pub body: Vec<u8>,
+}
+
+/// Verification success: the request is authentic under the resolved key.
+pub struct VerifiedRequest {
+    pub key_id: String,
+}
+
+/// Server-side counterpart of [`HttpMessageVerifier`]: authenticates incoming
+/// platform requests before any body parsing. Fail-closed on every mismatch.
+pub trait HttpRequestVerifier: Send + Sync {
+    fn verify_request(
+        &self,
+        context: &IncomingRequestContext,
+    ) -> Result<VerifiedRequest, SemSdkError>;
+}
+
+/// Everything the server needs to produce signed response headers for the
+/// response to one verified request (D-04 response profile binds both sides).
+#[derive(Debug, Clone)]
+pub struct OutgoingResponseContext {
+    pub status: u16,
+    /// Exact response body bytes about to be sent.
+    pub body: Vec<u8>,
+    /// Response `Content-Type` (ignored for 304, which carries `etag`).
+    pub content_type: String,
+    /// `ETag` value for 304 responses.
+    pub etag: Option<String>,
+    /// `X-SEM-Request-Id` response value — must echo the request's
+    /// `Idempotency-Key` (client-side correlation is enforced).
+    pub request_id: String,
+    /// The verified originating request (source of the `;req` components).
+    pub request: IncomingRequestContext,
+}
+
+/// Signed response header values, ready to attach in profile order.
+pub struct SignedResponseParts {
+    /// `X-SEM-Request-Id` (server-generated correlation id).
+    pub request_id: String,
+    pub content_digest: String,
+    pub signature: String,
+    pub signature_input: String,
+    /// Present unless status is 304.
+    pub content_type: Option<String>,
+    /// Present only for 304.
+    pub etag: Option<String>,
 }

@@ -38,8 +38,9 @@ use crate::headers::{
     MESSAGE_ID_HEADER, REQUEST_ID_RESPONSE_HEADER, SIGNATURE_HEADER, SIGNATURE_INPUT_HEADER,
 };
 use crate::signing_api::{
-    HttpMessageSigner, HttpMessageVerifier, IncomingResponseContext, OutgoingRequestContext,
-    SignedHeaders, VerifiedResponse,
+    HttpMessageSigner, HttpMessageVerifier, HttpRequestVerifier, IncomingRequestContext,
+    IncomingResponseContext, OutgoingRequestContext, OutgoingResponseContext, SignedHeaders,
+    SignedResponseParts, VerifiedRequest, VerifiedResponse,
 };
 
 pub const ALG_ED25519: &str = "ed25519";
@@ -551,6 +552,259 @@ impl HttpMessageVerifier for Ed25519ResponseVerifier {
     }
 }
 
+// ---------------------------------------------------------------------------
+// server-side request verification (mirror of Ed25519ResponseVerifier)
+// ---------------------------------------------------------------------------
+
+/// Server-side authenticator for platform requests under the D-04 request
+/// profile. Mirrors [`Ed25519ResponseVerifier`] fail-closed rules: missing or
+/// unparsable signature, unsupported alg, expired/forever-future params,
+/// profile-byte mismatch, digest mismatch, unknown key or bad Ed25519
+/// signature are all hard errors, and the body must not be trusted before
+/// [`Ed25519RequestVerifier::verify_request`] returns `Ok`.
+pub struct Ed25519RequestVerifier {
+    keys: Arc<dyn PeerKeyResolver>,
+    clock: Clock,
+}
+
+impl Ed25519RequestVerifier {
+    pub fn new(keys: Arc<dyn PeerKeyResolver>) -> Self {
+        Self {
+            keys,
+            clock: Arc::new(default_unix_time),
+        }
+    }
+
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+}
+
+impl HttpRequestVerifier for Ed25519RequestVerifier {
+    fn verify_request(
+        &self,
+        context: &IncomingRequestContext,
+    ) -> Result<VerifiedRequest, SemSdkError> {
+        let signature_b64 = header_value(&context.request_headers, SIGNATURE_HEADER)
+            .ok_or_else(|| SemSdkError::Protocol("request missing Signature header".to_string()))?;
+        let signature_input = header_value(&context.request_headers, SIGNATURE_INPUT_HEADER)
+            .ok_or_else(|| {
+                SemSdkError::Protocol("request missing Signature-Input header".to_string())
+            })?;
+
+        let params = parse_signature_params(&signature_input)?;
+        if params.alg != ALG_ED25519 {
+            return Err(SemSdkError::Protocol(format!(
+                "unsupported signature alg {:?}",
+                params.alg
+            )));
+        }
+        let now = (self.clock)();
+        if params.expires < now {
+            return Err(SemSdkError::Protocol(
+                "signature params expired".to_string(),
+            ));
+        }
+        if params.created > now.saturating_add(60) {
+            return Err(SemSdkError::Protocol(
+                "signature params created in the future".to_string(),
+            ));
+        }
+
+        let if_none_match = header_value(&context.request_headers, IF_NONE_MATCH_HEADER);
+        let components = request_profile(if_none_match.as_deref());
+
+        // Byte-identical canonical reconstruction: any covered-component or
+        // parameter difference is a profile violation.
+        let canonical_params = signature_params_value(&components, &params);
+        if signature_input != canonical_params {
+            return Err(SemSdkError::Protocol(format!(
+                "Signature-Input does not match the D-04 request profile: got {signature_input}, expected {canonical_params}"
+            )));
+        }
+
+        // The request digest must cover the exact received body bytes.
+        let request_digest = header_value(&context.request_headers, CONTENT_DIGEST_HEADER)
+            .ok_or_else(|| {
+                SemSdkError::Protocol("request missing Content-Digest header".to_string())
+            })?;
+        verify_content_digest(&request_digest, &context.body)?;
+
+        let base = server_request_base(context, &components, &canonical_params)?;
+        let key = self.keys.resolve(&params.key_id)?;
+        let signature_bytes = BASE64
+            .decode(signature_b64.trim())
+            .map_err(|e| SemSdkError::Protocol(format!("Signature header is not base64: {e}")))?;
+        let signature = Signature::from_slice(&signature_bytes)
+            .map_err(|e| SemSdkError::Protocol(format!("Signature header is not 64 bytes: {e}")))?;
+        key.verify(base.as_bytes(), &signature).map_err(|_| {
+            SemSdkError::Protocol("request signature verification failed".to_string())
+        })?;
+        Ok(VerifiedRequest {
+            key_id: params.key_id,
+        })
+    }
+}
+
+/// Server-side response signer: mirror of [`Ed25519RequestSigner`], producing
+/// the D-04 response profile headers a [`Ed25519ResponseVerifier`] client will
+/// accept. The response base binds the received request (via the `;req`
+/// components), so the caller must pass the verified request context back in.
+pub struct Ed25519ResponseSigner {
+    key: SigningKey,
+    key_id: String,
+    clock: Clock,
+    nonce: NonceProvider,
+}
+
+impl std::fmt::Debug for Ed25519ResponseSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ed25519ResponseSigner")
+            .field("key_id", &self.key_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Ed25519ResponseSigner {
+    pub fn new(signing_key_base64: &str, key_id: &str) -> Result<Self, SemSdkError> {
+        let seed = decode_key_base64(signing_key_base64)?;
+        let key =
+            SigningKey::from_bytes(seed.as_slice().try_into().map_err(|_| {
+                SemSdkError::Configuration("signing key must be 32 bytes".to_string())
+            })?);
+        Ok(Self {
+            key,
+            key_id: key_id.to_string(),
+            clock: Arc::new(default_unix_time),
+            nonce: Arc::new(random_nonce),
+        })
+    }
+
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn with_nonce_provider(mut self, nonce: NonceProvider) -> Self {
+        self.nonce = nonce;
+        self
+    }
+
+    pub fn sign_response(
+        &self,
+        context: &OutgoingResponseContext,
+    ) -> Result<SignedResponseParts, SemSdkError> {
+        let is_304 = context.status == 304;
+        let components = response_profile(is_304);
+        let created = (self.clock)();
+        let params = SignatureParams {
+            created,
+            expires: created.saturating_add(DEFAULT_SIGNATURE_TTL_SECONDS),
+            nonce: (self.nonce)(),
+            key_id: self.key_id.clone(),
+            alg: ALG_ED25519.to_string(),
+        };
+        let params_value = signature_params_value(&components, &params);
+
+        let request_id = context.request_id.clone();
+        let content_digest_value = content_digest(&context.body);
+        let etag = if is_304 { context.etag.clone() } else { None };
+        let content_type = if is_304 {
+            None
+        } else {
+            Some(context.content_type.clone())
+        };
+
+        // Assemble the header set the client will receive, in profile order,
+        // then reuse the shared response base builder over it.
+        let mut response_headers = vec![
+            (
+                CONTENT_DIGEST_HEADER.to_string(),
+                content_digest_value.clone(),
+            ),
+            (REQUEST_ID_RESPONSE_HEADER.to_string(), request_id.clone()),
+        ];
+        if is_304 {
+            response_headers.push((
+                ETAG_HEADER.to_string(),
+                etag.clone().ok_or_else(|| {
+                    SemSdkError::Protocol("304 response requires an ETag".to_string())
+                })?,
+            ));
+        } else {
+            response_headers.push((
+                CONTENT_TYPE_HEADER.to_string(),
+                content_type.clone().unwrap_or_default(),
+            ));
+        }
+
+        let covered_header_values = covered_request_header_values(&context.request);
+        let virtual_ctx = IncomingResponseContext {
+            status: context.status,
+            response_headers,
+            body: context.body.clone(),
+            request: OutgoingRequestContext {
+                method: context.request.method.clone(),
+                authority: context.request.authority.clone(),
+                path: context.request.path.clone(),
+                covered_header_values,
+                body: context.request.body.clone(),
+            },
+        };
+        let base = response_base(&virtual_ctx, &components, &params_value)?;
+        let signature = self.key.sign(base.as_bytes());
+        Ok(SignedResponseParts {
+            request_id,
+            content_digest: content_digest_value,
+            signature: BASE64.encode(signature.to_bytes()),
+            signature_input: params_value,
+            content_type,
+            etag,
+        })
+    }
+}
+
+/// Extracts the request-side covered header values (`idempotency-key`,
+/// `x-sem-message-id`, optional `if-none-match`) from a received request, in
+/// the order the client's request profile covers them.
+fn covered_request_header_values(request: &IncomingRequestContext) -> Vec<(String, String)> {
+    let mut values = Vec::new();
+    for name in [IDEMPOTENCY_KEY, MESSAGE_ID_HEADER, IF_NONE_MATCH_HEADER] {
+        if let Some(value) = header_value(&request.request_headers, name) {
+            values.push((name.to_string(), value));
+        }
+    }
+    values
+}
+
+/// Signature base for a received request. Covered header values are taken
+/// verbatim from the received headers (the digest has already been verified
+/// against the body); a missing covered header is fail-closed.
+fn server_request_base(
+    context: &IncomingRequestContext,
+    components: &[Component],
+    params_value: &str,
+) -> Result<String, SemSdkError> {
+    let mut lines = Vec::new();
+    for component in components {
+        let value = match component {
+            Component::Method | Component::ReqMethod => context.method.clone(),
+            Component::Authority | Component::ReqAuthority => context.authority.clone(),
+            Component::Path | Component::ReqPath => context.path.clone(),
+            Component::ResHeader { name, .. } | Component::ReqHeader { name, .. } => {
+                header_value(&context.request_headers, name).ok_or_else(|| {
+                    SemSdkError::Protocol(format!("request is missing covered header {name}"))
+                })?
+            }
+            Component::Status => unreachable!("status is response-only"),
+        };
+        lines.push(base_line(&component.id(), &value));
+    }
+    lines.push(format!("\"@signature-params\": {params_value}"));
+    Ok(lines.join("\n"))
+}
+
 /// Parses the fixed D-04 `Signature-Input` format:
 /// `( “id” … );created=N;expires=N;nonce="b64";keyid="id";alg="ed25519"`.
 fn parse_signature_params(value: &str) -> Result<SignatureParams, SemSdkError> {
@@ -611,7 +865,7 @@ mod tests {
 
     fn request_context_from_vector(v: &Value) -> OutgoingRequestContext {
         OutgoingRequestContext {
-            method: "POST",
+            method: "POST".to_string(),
             authority: v["http"]["authority"].as_str().unwrap().to_string(),
             path: v["http"]["path"].as_str().unwrap().to_string(),
             covered_header_values: vec![
@@ -787,7 +1041,11 @@ mod tests {
             response_headers,
             body: resp["body"].as_str().unwrap().as_bytes().to_vec(),
             request: OutgoingRequestContext {
-                method: if section == "http_304" { "GET" } else { "POST" },
+                method: if section == "http_304" {
+                    "GET".to_string()
+                } else {
+                    "POST".to_string()
+                },
                 authority: req["authority"].as_str().unwrap().to_string(),
                 path: req["path"].as_str().unwrap().to_string(),
                 covered_header_values: request_covered,

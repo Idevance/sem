@@ -159,7 +159,7 @@ impl SemClient {
         }
 
         let request_context = sa::OutgoingRequestContext {
-            method: "GET",
+            method: "GET".to_string(),
             authority,
             path,
             covered_header_values: covered,
@@ -261,7 +261,7 @@ impl SemClient {
             .map_err(|e| SemSdkError::Protocol(format!("envelope serialization failed: {e}")))?;
         let content_digest = crate::signing::content_digest(&body);
         let request_context = sa::OutgoingRequestContext {
-            method: "POST",
+            method: "POST".to_string(),
             authority: authority_of(&self.base_url),
             path: path.to_string(),
             covered_header_values: vec![
