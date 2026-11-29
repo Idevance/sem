@@ -1,4 +1,5 @@
 # Rust
+/target
 target/
 
 # Node
@@ -7,3 +8,10 @@ dist/
 
 # pnpm
 .pnpm-store/
+
+# 环境与日志
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
