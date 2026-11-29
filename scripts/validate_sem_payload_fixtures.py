@@ -309,9 +309,7 @@ resolution_bad_disposition["payload"]["disposition"] = "release_uncertain"
 expect_invalid(platform_validator, resolution_bad_disposition, "host-isolation resolution with non-D-03 disposition")
 resolution_inconclusive = json.loads(json.dumps(resolution_event))
 resolution_inconclusive["payload"]["disposition"] = "inspection_inconclusive"
-resolution_inconclusive["payload"].pop("launch_id", None)
-resolution_inconclusive["payload"].pop("containment_id", None)
-expect_valid(platform_validator, resolution_inconclusive, "host-isolation inspection_inconclusive resolution")
+expect_valid(platform_validator, resolution_inconclusive, "host-isolation inspection_inconclusive resolution (complete record copy)")
 for leaked_field, leaked_value in (
     ("stop_fence_id", "dddddddd-dddd-4ddd-8ddd-dddddddddddd"),
     ("process_exit_evidence_id", "cccccccc-cccc-4ccc-8ccc-cccccccccccc"),
@@ -328,6 +326,23 @@ expect_invalid(platform_validator, resolution_zero_epoch, "host-isolation resolu
 resolution_empty_boot = json.loads(json.dumps(resolution_event))
 resolution_empty_boot["payload"]["boot_id"] = ""
 expect_invalid(platform_validator, resolution_empty_boot, "host-isolation resolution with empty boot_id")
+
+# R2-P1 (D07-F01..F03): launch_id, containment_id and reason are mandatory
+# exact copies of the D-03 resolution record for every disposition.
+expect_valid(platform_validator, resolution_event, "host-isolation resolution complete positive")
+for missing_field in ("launch_id", "containment_id", "reason"):
+    resolution_missing = json.loads(json.dumps(resolution_event))
+    del resolution_missing["payload"][missing_field]
+    expect_invalid(platform_validator, resolution_missing, f"host-isolation resolution without {missing_field} (D07)")
+inconclusive_missing_reason = json.loads(json.dumps(resolution_inconclusive))
+del inconclusive_missing_reason["payload"]["reason"]
+expect_invalid(platform_validator, inconclusive_missing_reason, "inspection_inconclusive resolution without reason (requiredness is disposition-independent)")
+resolution_empty_reason = json.loads(json.dumps(resolution_event))
+resolution_empty_reason["payload"]["reason"] = ""
+expect_invalid(platform_validator, resolution_empty_reason, "host-isolation resolution with empty reason")
+resolution_empty_containment = json.loads(json.dumps(resolution_event))
+resolution_empty_containment["payload"]["containment_id"] = ""
+expect_invalid(platform_validator, resolution_empty_containment, "host-isolation resolution with empty containment_id")
 
 # Direction confusion: WSS frames are not SEM callback events and vice versa.
 for runner_item in data["runner_messages"]:

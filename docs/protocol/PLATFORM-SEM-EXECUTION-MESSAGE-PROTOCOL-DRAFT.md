@@ -736,7 +736,7 @@ The AI-PM execution projection carries `host_isolation_disposition_id`, but none
 ### Authority and object model
 
 - The disposition is created ONLY by an authenticated SEM operator holding the dedicated `runner.quarantine.resolve` capability, against an already unreachable/quarantined Runner host (D-03). Runners, project users and AI-PM business agents can never create it.
-- The durable object is the SEM append-only resolution record with immutable `resolution_id`, operator identity, disposition (`host_physically_isolated` | `inspection_inconclusive`), the exact affected `execution_id + binding_epoch (+ launch_id + containment_id)` set, timestamps and a non-empty reason. Corrections are new superseding records; no in-place edits.
+- The durable object is the SEM append-only resolution record with immutable `resolution_id`, operator identity, disposition (`host_physically_isolated` | `inspection_inconclusive`), the exact affected `execution_id + binding_epoch + launch_id + containment_id` set, timestamps and a non-empty reason. Corrections are new superseding records; no in-place edits.
 - The event is a per-execution REFERENCE to that record — one event per affected execution binding, sharing the same `resolution_id`, so it enters the per-execution Inbox cursor contract. A multi-execution resolution produces one event per execution; SEM-side emission is idempotent per (resolution_id, execution_id).
 
 ### The four facts that must not be conflated
@@ -765,7 +765,7 @@ stateDiagram-v2
 
 ### Event semantics (normative for the schema branch)
 
-- Payload fields: `resolution_id`, `disposition` (`host_physically_isolated` | `inspection_inconclusive`), the exact fenced host tuple (`runner_id`, `runner_key_version`, `boot_id`, `supervisor_instance_id`), `binding_epoch` (the affected binding of THIS execution), optional `launch_id`/`containment_id` when the record lists them, `resolved_at`, optional `reason`. No process-exit, stop-fence or capacity-release fields; the schema rejects them.
+- Payload fields: `resolution_id`, `disposition` (`host_physically_isolated` | `inspection_inconclusive`), the exact fenced host tuple (`runner_id`, `runner_key_version`, `boot_id`, `supervisor_instance_id`), `binding_epoch` (the affected binding of THIS execution), `launch_id`/`containment_id` (exact copies of the record's affected identity set), `resolved_at`, and a non-empty `reason` copied from the operator attestation. All of these are REQUIRED for every disposition — the D-03 record always names them, so a partial copy is invalid. No process-exit, stop-fence or capacity-release fields; the schema rejects them.
 - AI-PM applies the resolution ONLY when: the envelope `execution_id` maps to its projection row, `payload.binding_epoch` equals the projection's current `binding_epoch`, and the fenced tuple equals the projection's current binding tuple exactly. A resolution for an older boot/key/supervisor or an older epoch can never match a newer binding — this is the anti-misuse rule.
 - `disposition = inspection_inconclusive` is recorded as an observation only: quarantine and reservation remain, no `host_isolated` transition, no rebind permission.
 - `disposition = host_physically_isolated` allows the AI-PM projection to record `host_isolated` with `host_isolation_disposition_id = resolution_id`; it does NOT release capacity (SEM keeps old-host capacity unschedulable until fresh re-enrollment) and does NOT authorize a replacement business attempt (new attempts are new execution_ids under AI-PM policy).
@@ -776,7 +776,7 @@ stateDiagram-v2
 
 - `json-schema/platform-sem-v1.schema.yaml`: seventh event branch `HostIsolationResolutionAppliedEvent` + payload with the D-03 disposition enum.
 - `tests/protocol/fixtures/payload-fixtures-v1.json`: positive `host_physically_isolated` fixture (with launch/containment/reason).
-- Validator: rejects missing `resolution_id`/`binding_epoch`, non-D-03 disposition values, leaked process-exit/stop-fence/capacity fields, epoch 0, empty boot_id; accepts `inspection_inconclusive`; direction-confusion coverage applies.
+- Validator: rejects missing `resolution_id`/`binding_epoch`, missing `launch_id`/`containment_id`/`reason` (D07-F01..F03; required for every disposition, including `inspection_inconclusive`), empty `reason`/`containment_id`, non-D-03 disposition values, leaked process-exit/stop-fence/capacity fields, epoch 0, empty boot_id; accepts a complete `inspection_inconclusive` event (structural validation only — it never authorizes rebind); direction-confusion coverage applies.
 - D04 matrix: §4.6 cases H108..H113.
 
 ### OPEN items (explicitly not decided this round)

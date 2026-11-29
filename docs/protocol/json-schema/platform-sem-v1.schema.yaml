@@ -371,9 +371,14 @@ $defs:
       NOT process-exit evidence, NOT a capacity release and NOT an AI-PM
       rebind authorization by itself: it proves only that the resolution was
       recorded and confirmed by SEM. Whether rebind is permitted remains an
-      AI-PM decision over its own projection. inspection_inconclusive must
-      never clear quarantine and never authorizes rebind.
-    required: [resolution_id, disposition, runner_id, runner_key_version, boot_id, supervisor_instance_id, binding_epoch, resolved_at]
+      AI-PM decision over its own projection. `launch_id`, `containment_id`
+      and `reason` are mandatory exact copies of the D-03 resolution record
+      fields for every disposition: the D-03 record always names the exact
+      affected launch/containment identity set and carries a non-empty
+      operator reason, so an incomplete copy is not a valid event.
+      inspection_inconclusive must never clear quarantine and never
+      authorizes rebind.
+    required: [resolution_id, disposition, runner_id, runner_key_version, boot_id, supervisor_instance_id, binding_epoch, launch_id, containment_id, resolved_at, reason]
     properties:
       resolution_id: { type: string, format: uuid }
       disposition: { enum: [host_physically_isolated, inspection_inconclusive] }

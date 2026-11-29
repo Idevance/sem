@@ -177,9 +177,18 @@ if "execution.host_isolation_resolution_applied" not in event_names:
     raise SystemExit("execution.host_isolation_resolution_applied must be a SEM event type")
 resolution_event = platform["$defs"]["HostIsolationResolutionAppliedPayload"]
 for field in ("resolution_id", "disposition", "runner_id", "runner_key_version", "boot_id",
-              "supervisor_instance_id", "binding_epoch", "resolved_at"):
+              "supervisor_instance_id", "binding_epoch", "launch_id", "containment_id",
+              "resolved_at", "reason"):
     if field not in resolution_event.get("required", []):
         raise SystemExit(f"host-isolation resolution event must require {field}")
+resolution_props = resolution_event.get("properties", {})
+if resolution_props.get("containment_id", {}).get("minLength") != 1:
+    raise SystemExit("host-isolation containment_id must be a non-empty string")
+reason_props = resolution_props.get("reason", {})
+if reason_props.get("minLength") != 1 or reason_props.get("maxLength") != 512:
+    raise SystemExit("host-isolation reason must be a non-empty string of at most 512 chars")
+if resolution_props.get("launch_id", {}).get("format") != "uuid":
+    raise SystemExit("host-isolation launch_id must be a UUID")
 resolution_forbidden = {"stop_fence_id", "process_exit_evidence_id", "process_identity",
                         "exit_evidence", "exit_code", "exit_signal", "dispatch_fence_id"}
 if resolution_forbidden & set(resolution_event.get("properties", {})):

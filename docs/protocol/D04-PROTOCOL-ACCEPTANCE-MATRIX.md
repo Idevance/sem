@@ -134,6 +134,7 @@ Enforced by [validate_sem_payload_fixtures.py](../../scripts/validate_sem_payloa
 | D04-F22 | Non-BINDING error carrying `binding_epoch` (R2-02) | Schema rejects; epoch is exclusive to BINDING_ALREADY_ESTABLISHED |
 | D04-F23 | Non-BINDING error carrying `binding_epoch=0` (R2-02) | Schema rejects |
 | D04-F24 | Host-isolation resolution event missing `resolution_id`/`binding_epoch`, non-D-03 disposition value, epoch 0, empty `boot_id`, or carrying process-exit/stop-fence/capacity fields (R2-05) | Schema rejects; see §4.6 for scenario-level cases |
+| D04-F25 | Host-isolation resolution event missing `launch_id`, `containment_id` or `reason` (D07-F01..F03), or with an empty `reason`/`containment_id`; requiredness applies to every disposition including `inspection_inconclusive` (R2-P1) | Schema rejects; a complete event (any disposition) validates structurally, which never authorizes rebind |
 
 ## 3. Runner↔SEM WSS contract cases
 
@@ -228,7 +229,7 @@ Enforced by [validate_sem_payload_fixtures.py](../../scripts/validate_sem_payloa
 - Enforce three-sequence namespace separation: WSS `message_sequence`, Runner journal `journal_id + event_sequence` and AI-PM `execution_event_sequence` must never share a schema surface; ACK echoes `execution_event_sequence` only.
 - Enforce direction separation: every Runner WSS frame must fail the SEM callback schema and every SEM event must fail the Runner WSS schema (D04-F09/F10).
 - Cross-check the OpenAPI release path, shared schema `$ref`s (the release request is a `$ref`, not an inline copy), conditional `BINDING_ALREADY_ESTABLISHED` error constraints and snapshot tombstone state against the JSON Schema single source of truth.
-- Enforce the R2 conditional contracts: unbound release forbids `stop_policy`/binding identity, bound release requires `binding_epoch >= 1` plus a well-formed `stop_policy` (D04-F11..F13); the 409 conditional epoch/class/retryability contract and its epoch exclusivity (D04-F14..F23); the seventh-event D-03 resolution shape (D04-F24, H108..H113).
+- Enforce the R2 conditional contracts: unbound release forbids `stop_policy`/binding identity, bound release requires `binding_epoch >= 1` plus a well-formed `stop_policy` (D04-F11..F13); the 409 conditional epoch/class/retryability contract and its epoch exclusivity (D04-F14..F23); the seventh-event D-03 resolution shape including mandatory `launch_id`/`containment_id`/`reason` copies (D04-F24, D04-F25, H108..H113).
 - Run the documentation gate (`validate_sem_docs.py`): internal link resolution, D04-H case-ID uniqueness, and schema/protocol/register event-catalogue agreement.
 - Run contract compatibility checks for additive optional fields, required-field changes and major-version negotiation.
 - Run cross-repository contract fixtures against AI-PM Outbox/Inbox adapters before implementation is considered ready.
