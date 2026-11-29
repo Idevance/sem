@@ -10,7 +10,9 @@ servers:
   - url: https://sem.internal.example
     description: HTTPS with explicitly configured trust; HTTP deployment may override the scheme.
 security:
-  - platformRequestSignature: []
+  - httpMessageSignature: []
+    httpMessageSignatureInput: []
+    contentDigestHeader: []
 tags:
   - name: Executions
   - name: SEM Events
@@ -35,16 +37,24 @@ paths:
       responses:
         '202':
           description: Request durably accepted or exact duplicate.
+          headers:
+            Content-Digest: { required: true, schema: { type: string } }
+            Signature-Input: { required: true, schema: { type: string } }
+            Signature: { required: true, schema: { type: string } }
+            X-SEM-Request-Id:
+              required: true
+              description: Echo of the authenticated request_id (Idempotency-Key), not message_id.
+              schema: { type: string, format: uuid }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ExecutionAcceptanceEnvelope' }
-        '400': { $ref: '#/components/responses/InvalidRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '409': { $ref: '#/components/responses/IdempotencyConflict' }
-        '413': { $ref: '#/components/responses/PayloadTooLarge' }
-        '422': { $ref: '#/components/responses/Unprocessable' }
-        '429': { $ref: '#/components/responses/RateLimited' }
-        '500': { $ref: '#/components/responses/ServerError' }
+        '400': { $ref: '#/components/responses/SignedPlatformError' }
+        '401': { $ref: '#/components/responses/PreAuthenticationError' }
+        '409': { $ref: '#/components/responses/SignedPlatformError' }
+        '413': { $ref: '#/components/responses/PreAuthenticationError' }
+        '422': { $ref: '#/components/responses/SignedPlatformError' }
+        '429': { $ref: '#/components/responses/SignedPlatformRateLimitError' }
+        '500': { $ref: '#/components/responses/SignedPlatformError' }
   /internal/sem/v1/executions/{execution_id}:
     get:
       tags: [Executions]
@@ -59,18 +69,58 @@ paths:
           in: header
           required: false
           schema: { type: string }
+        - $ref: '#/components/parameters/MessageId'
+        - $ref: '#/components/parameters/RequestId'
       responses:
         '200':
           description: Current infrastructure snapshot; never a business Task status.
           headers:
-            ETag: { schema: { type: string } }
+            ETag:
+              required: true
+              description: Entity tag validator; included as a covered component in the signed 200 snapshot response.
+              schema: { type: string }
+            Content-Digest: { required: true, schema: { type: string } }
+            Signature-Input: { required: true, schema: { type: string } }
+            Signature: { required: true, schema: { type: string } }
+            X-SEM-Request-Id:
+              required: true
+              description: Echo of the authenticated request_id (Idempotency-Key), not message_id.
+              schema: { type: string, format: uuid }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ExecutionSnapshotEnvelope' }
-        '304': { description: Snapshot unchanged. }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '404': { description: Execution identifier is unknown to SEM. }
-        '500': { $ref: '#/components/responses/ServerError' }
+        '304':
+          description: >-
+            The selected representation is unchanged. This response has no
+            message content. ETag MUST echo the current validator for the
+            selected representation. The response is authenticated and signed
+            under the same SEM response-signature profile as a 200 response;
+            Content-Digest is computed over the empty message content. This
+            response remains Draft until D-04 signed-response profile ratification.
+          headers:
+            ETag:
+              required: true
+              description: Exact current entity tag for the unchanged representation.
+              schema: { type: string }
+            Content-Digest:
+              required: true
+              description: RFC 9530 digest of the empty response content.
+              schema: { type: string }
+            Signature-Input:
+              required: true
+              description: RFC 9421 response signature parameters; exact covered components remain D-04 ratification blocker.
+              schema: { type: string }
+            Signature:
+              required: true
+              description: RFC 9421 Ed25519 response signature.
+              schema: { type: string }
+            X-SEM-Request-Id:
+              required: true
+              description: Echo of the authenticated request_id (Idempotency-Key), not message_id.
+              schema: { type: string, format: uuid }
+        '401': { $ref: '#/components/responses/PreAuthenticationError' }
+        '404': { $ref: '#/components/responses/SignedPlatformError' }
+        '500': { $ref: '#/components/responses/SignedPlatformError' }
   /internal/sem/v1/executions/{execution_id}/release:
     post:
       tags: [Executions]
@@ -95,33 +145,42 @@ paths:
       responses:
         '202':
           description: Release intent durably accepted or exact duplicate.
+          headers:
+            Content-Digest: { required: true, schema: { type: string } }
+            Signature-Input: { required: true, schema: { type: string } }
+            Signature: { required: true, schema: { type: string } }
+            X-SEM-Request-Id:
+              required: true
+              description: Echo of the authenticated request_id (Idempotency-Key), not message_id.
+              schema: { type: string, format: uuid }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ReleaseAcceptanceEnvelope' }
-        '400': { $ref: '#/components/responses/InvalidRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '404': { description: Execution identifier is unknown to SEM. }
-        '409': { $ref: '#/components/responses/IdempotencyConflict' }
-        '412':
-          description: Expected binding epoch does not match current binding.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ProtocolErrorEnvelope' }
-        '422': { $ref: '#/components/responses/Unprocessable' }
-        '500': { $ref: '#/components/responses/ServerError' }
+        '400': { $ref: '#/components/responses/SignedPlatformError' }
+        '401': { $ref: '#/components/responses/PreAuthenticationError' }
+        '404': { $ref: '#/components/responses/SignedPlatformError' }
+        '409': { $ref: '#/components/responses/SignedPlatformError' }
+        '412': { $ref: '#/components/responses/SignedPlatformError' }
+        '413': { $ref: '#/components/responses/PreAuthenticationError' }
+        '422': { $ref: '#/components/responses/SignedPlatformError' }
+        '500': { $ref: '#/components/responses/SignedPlatformError' }
   /internal/ai-pm/v1/sem-events:
     post:
+      servers:
+        - url: https://ai-pm.internal.example
+          description: AI-PM callback ingress; HTTP is allowed only on the approved private network.
       tags: [SEM Events]
       operationId: receiveSemInfrastructureEvent
       summary: Receive one SEM infrastructure event in AI-PM
       description: >-
-        SEM delivers events at least once. AI-PM durably deduplicates by event_id
+        SEM delivers events at least once. The Idempotency-Key header MUST equal the event_id in the authenticated envelope. AI-PM durably deduplicates by event_id
         and applies only infrastructure observations to its own Run policy. This
         endpoint must never permit SEM to directly mutate Task status.
       parameters:
         - name: Idempotency-Key
           in: header
           required: true
+          description: MUST be covered by the request signature and equal the event_id in a valid callback envelope. Error correlation uses this authenticated header value, never an unverified body field.
           schema: { type: string, format: uuid }
       requestBody:
         required: true
@@ -131,24 +190,46 @@ paths:
       responses:
         '200':
           description: Event durably accepted or exact duplicate.
+          headers:
+            Content-Digest: { required: true, schema: { type: string } }
+            Signature-Input: { required: true, schema: { type: string } }
+            Signature: { required: true, schema: { type: string } }
+            X-SEM-Event-Id:
+              required: true
+              description: Echo of the authenticated callback event_id.
+              schema: { type: string, format: uuid }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/EventAcknowledgementEnvelope' }
-        '400': { $ref: '#/components/responses/InvalidRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '409': { $ref: '#/components/responses/IdempotencyConflict' }
-        '422': { $ref: '#/components/responses/Unprocessable' }
-        '500': { $ref: '#/components/responses/ServerError' }
+        '400': { $ref: '#/components/responses/SignedCallbackError' }
+        '401': { $ref: '#/components/responses/PreAuthenticationError' }
+        '404': { $ref: '#/components/responses/SignedCallbackError' }
+        '409': { $ref: '#/components/responses/SignedCallbackError' }
+        '413': { $ref: '#/components/responses/PreAuthenticationError' }
+        '422': { $ref: '#/components/responses/SignedCallbackError' }
+        '429': { $ref: '#/components/responses/SignedCallbackRateLimitError' }
+        '500': { $ref: '#/components/responses/SignedCallbackError' }
 components:
   securitySchemes:
-    platformRequestSignature:
+    httpMessageSignature:
       type: apiKey
       in: header
       name: Signature
       description: >-
-        Placeholder for the bilateral request-signature profile. Exact algorithm,
-        canonicalization, key identifiers, timestamp/nonce headers and rotation
-        are D-01/D-09 decisions. This placeholder is not an implementation spec.
+        RFC 9421 HTTP Message Signature value. V1 uses Ed25519. The signature
+        covers the request components and Content-Digest defined by the D-04
+        cryptographic profile decision. This is an API documentation representation,
+        not a replacement for RFC 9421 signature verification.
+    httpMessageSignatureInput:
+      type: apiKey
+      in: header
+      name: Signature-Input
+      description: RFC 9421 signature parameters including created, expires, nonce, keyid and alg.
+    contentDigestHeader:
+      type: apiKey
+      in: header
+      name: Content-Digest
+      description: RFC 9530 digest of the exact HTTP message content.
   parameters:
     MessageId:
       name: X-SEM-Message-Id
@@ -159,36 +240,75 @@ components:
       name: Idempotency-Key
       in: header
       required: true
+      description: UUID value MUST be covered by the request signature and byte-for-byte equal the canonical lowercase request_id (Platform request) or event_id (valid callback envelope). Signed error correlation echoes this exact authenticated header value.
       schema: { type: string, format: uuid }
   responses:
-    InvalidRequest:
-      description: Invalid envelope or field constraints.
+    SignedPlatformError:
+      description: >-
+        Authenticated application response. MUST carry Content-Digest, Signature-Input,
+        Signature and exactly one X-SEM-Request-Id equal to the authenticated Idempotency-Key/request_id.
+        The body is ProtocolErrorEnvelope and the response signature is bound to the exact originating request context.
+      headers:
+        Content-Digest: { required: true, schema: { type: string } }
+        Signature-Input: { required: true, schema: { type: string } }
+        Signature: { required: true, schema: { type: string } }
+        X-SEM-Request-Id:
+          required: true
+          description: Exact authenticated request_id (Idempotency-Key); never message_id.
+          schema: { type: string, format: uuid }
       content: { application/json: { schema: { $ref: '#/components/schemas/ProtocolErrorEnvelope' } } }
-    Unauthorized:
-      description: Request authentication failed.
+    SignedCallbackError:
+      description: >-
+        Authenticated callback response. MUST carry Content-Digest, Signature-Input,
+        Signature and exactly one X-SEM-Event-Id equal to the authenticated Idempotency-Key. A valid event has the same event_id; on a signed validation error the header value remains the sole correlation source.
+        The body is ProtocolErrorEnvelope and the response signature is bound to the exact originating request context.
+      headers:
+        Content-Digest: { required: true, schema: { type: string } }
+        Signature-Input: { required: true, schema: { type: string } }
+        Signature: { required: true, schema: { type: string } }
+        X-SEM-Event-Id:
+          required: true
+          description: Exact authenticated Idempotency-Key; never an unverified body event_id.
+          schema: { type: string, format: uuid }
       content: { application/json: { schema: { $ref: '#/components/schemas/ProtocolErrorEnvelope' } } }
-    IdempotencyConflict:
-      description: An idempotency key was reused with a different canonical payload.
+    PreAuthenticationError:
+      description: >-
+        Failure before a trustworthy authenticated request context exists (invalid/missing signature,
+        unknown key, stale/replayed nonce, or an early body-size rejection before full-body digest
+        verification). No protocol signature headers or request/event correlation headers are present;
+        the body MUST NOT contain message_id, in_reply_to, request_id or event_id.
+      content: { application/json: { schema: { $ref: '#/components/schemas/PreAuthenticationErrorEnvelope' } } }
+    SignedPlatformRateLimitError:
+      description: Authenticated Platform request rate limit. Same signature/correlation requirements as SignedPlatformError; Retry-After is mandatory.
+      headers:
+        Content-Digest: { required: true, schema: { type: string } }
+        Signature-Input: { required: true, schema: { type: string } }
+        Signature: { required: true, schema: { type: string } }
+        X-SEM-Request-Id: { required: true, schema: { type: string, format: uuid } }
+        Retry-After:
+          required: true
+          description: HTTP-date or delay-seconds as defined by HTTP semantics.
+          schema: { type: string }
       content: { application/json: { schema: { $ref: '#/components/schemas/ProtocolErrorEnvelope' } } }
-    PayloadTooLarge:
-      description: Request exceeds configured payload limit.
-      content: { application/json: { schema: { $ref: '#/components/schemas/ProtocolErrorEnvelope' } } }
-    Unprocessable:
-      description: Request is structurally valid but violates protocol invariants.
-      content: { application/json: { schema: { $ref: '#/components/schemas/ProtocolErrorEnvelope' } } }
-    RateLimited:
-      description: Request rate limit exceeded.
-      headers: { Retry-After: { schema: { type: integer, minimum: 0 } } }
-      content: { application/json: { schema: { $ref: '#/components/schemas/ProtocolErrorEnvelope' } } }
-    ServerError:
-      description: Transient server failure; retry with the same idempotency key.
+    SignedCallbackRateLimitError:
+      description: Authenticated SEM callback rate limit. Same signature/correlation requirements as SignedCallbackError; Retry-After is mandatory.
+      headers:
+        Content-Digest: { required: true, schema: { type: string } }
+        Signature-Input: { required: true, schema: { type: string } }
+        Signature: { required: true, schema: { type: string } }
+        X-SEM-Event-Id: { required: true, schema: { type: string, format: uuid } }
+        Retry-After:
+          required: true
+          description: HTTP-date or delay-seconds as defined by HTTP semantics.
+          schema: { type: string }
       content: { application/json: { schema: { $ref: '#/components/schemas/ProtocolErrorEnvelope' } } }
   schemas:
     BaseEnvelope:
       type: object
-      required: [message_id, schema_version, message_type, occurred_at, payload]
+      required: [message_id, request_id, schema_version, message_type, occurred_at, payload]
       properties:
         message_id: { type: string, format: uuid }
+        request_id: { type: string, format: uuid, pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' }
         schema_version: { const: 1 }
         message_type: { type: string }
         occurred_at: { type: string, format: date-time }
@@ -196,12 +316,7 @@ components:
         payload: { type: object }
       additionalProperties: false
     ExecutionRequestedEnvelope:
-      allOf:
-        - $ref: '#/components/schemas/BaseEnvelope'
-        - type: object
-          properties:
-            message_type: { const: execution.requested }
-            payload: { $ref: '#/components/schemas/ExecutionRequest' }
+      $ref: '../json-schema/platform-sem-v1.schema.yaml#/$defs/ExecutionRequestedEnvelope'
     ExecutionRequest:
       type: object
       required: [execution_id, prompt, harness_profile, runner_requirements]
@@ -228,18 +343,13 @@ components:
       required: [message_id, request_id, execution_id, acceptance, accepted_at]
       properties:
         message_id: { type: string, format: uuid }
-        request_id: { type: string, format: uuid }
+        request_id: { type: string, format: uuid, pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' }
         execution_id: { type: string, format: uuid }
         acceptance: { enum: [accepted, duplicate] }
         accepted_at: { type: string, format: date-time }
       additionalProperties: false
     ExecutionReleaseRequestedEnvelope:
-      allOf:
-        - $ref: '#/components/schemas/BaseEnvelope'
-        - type: object
-          properties:
-            message_type: { const: execution.release_requested }
-            payload: { $ref: '#/components/schemas/ExecutionReleaseRequest' }
+      $ref: '../json-schema/platform-sem-v1.schema.yaml#/$defs/ExecutionReleaseRequestedEnvelope'
     ExecutionReleaseRequest:
       type: object
       required: [execution_id, release_id, expected_binding_epoch, stop_policy]
@@ -260,25 +370,14 @@ components:
       required: [message_id, request_id, execution_id, release_id, acceptance, accepted_at]
       properties:
         message_id: { type: string, format: uuid }
-        request_id: { type: string, format: uuid }
+        request_id: { type: string, format: uuid, pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' }
         execution_id: { type: string, format: uuid }
         release_id: { type: string, format: uuid }
         acceptance: { enum: [accepted, duplicate] }
         accepted_at: { type: string, format: date-time }
       additionalProperties: false
     SemInfrastructureEventEnvelope:
-      type: object
-      required: [event_id, event_type, schema_version, occurred_at, event_sequence, payload]
-      properties:
-        event_id: { type: string, format: uuid }
-        event_type:
-          enum: [execution.binding_established, execution.delivery_status, harness.process_observed, execution.release_status, execution.infrastructure_uncertain]
-        schema_version: { const: 1 }
-        occurred_at: { type: string, format: date-time }
-        event_sequence: { type: integer, minimum: 1 }
-        correlation_id: { type: string, format: uuid }
-        payload: { type: object, minProperties: 1 }
-      additionalProperties: false
+      $ref: '../json-schema/platform-sem-v1.schema.yaml#/$defs/SemInfrastructureEventEnvelope'
     ExecutionSnapshotEnvelope:
       type: object
       required: [execution_id, infrastructure_state, observed_at, version]
@@ -292,12 +391,20 @@ components:
         version: { type: integer, minimum: 1 }
       additionalProperties: false
     EventAcknowledgementEnvelope:
+      $ref: '../json-schema/platform-sem-v1.schema.yaml#/$defs/EventAcknowledgementEnvelope'
+    PreAuthenticationErrorEnvelope:
       type: object
-      required: [event_id, disposition, acknowledged_at]
+      required: [error]
       properties:
-        event_id: { type: string, format: uuid }
-        disposition: { enum: [accepted, duplicate] }
-        acknowledged_at: { type: string, format: date-time }
+        error:
+          type: object
+          required: [code, class, retryable, detail]
+          properties:
+            code: { type: string }
+            class: { enum: [auth, protocol] }
+            retryable: { type: boolean }
+            detail: { type: string, maxLength: 160 }
+          additionalProperties: false
       additionalProperties: false
     ProtocolErrorEnvelope:
       type: object
@@ -314,5 +421,7 @@ components:
             retryable: { type: boolean }
             retry_after_ms: { type: [integer, 'null'], minimum: 0 }
             detail: { type: string, maxLength: 512 }
+            execution_id: { type: string, format: uuid }
+            expected_sequence: { type: integer, minimum: 1 }
           additionalProperties: false
       additionalProperties: false
