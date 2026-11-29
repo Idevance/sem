@@ -12,6 +12,19 @@ permissions:
 jobs:
   rust:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: sem_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -20,6 +33,9 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       - name: Test
+        env:
+          # sqlx::test 在此库服务器上按用例建临时库（_sqlx_test_%）
+          DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/sem_ci
         run: cargo test --workspace
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
