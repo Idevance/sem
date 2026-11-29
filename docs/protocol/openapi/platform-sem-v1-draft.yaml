@@ -3,8 +3,8 @@ info:
   title: Platform–SEM Internal Execution API
   version: 1.0.0-draft.1
   description: >-
-    Draft bilateral HTTP contract for Cognivance Platform and SEM. This API carries
-    opaque execution instructions and infrastructure facts only; Cognivance retains
+    Draft bilateral HTTP contract for AI-PM Platform and SEM. This API carries
+    opaque execution instructions and infrastructure facts only; AI-PM retains
     all business authority. HTTP and HTTPS use identical schemas.
 servers:
   - url: https://sem.internal.example
@@ -23,7 +23,7 @@ paths:
       operationId: submitExecutionRequest
       summary: Durably submit an opaque execution request
       description: >-
-        Cognivance sends this only after its own authorization and business decision.
+        AI-PM sends this only after its own authorization and business decision.
         A 202 response means SEM durably accepted the request; it does not mean
         a Runner was bound or a Harness started. Retries use the same request_id.
       parameters:
@@ -59,7 +59,7 @@ paths:
     get:
       tags: [Executions]
       operationId: getExecutionInfrastructureState
-      summary: Reconcile one opaque execution by its Cognivance identifier
+      summary: Reconcile one opaque execution by its AI-PM identifier
       parameters:
         - name: execution_id
           in: path
@@ -125,11 +125,27 @@ paths:
     post:
       tags: [Executions]
       operationId: requestExecutionRelease
-      summary: Persist a binding-fenced release instruction
+      summary: Persist a binding-fenced release instruction (tagged expected_binding)
       description: >-
-        Cognivance has already made the business decision to release. SEM validates
-        expected_binding_epoch and persists the release intent before forwarding.
-        A stale epoch must never stop a newer binding.
+        AI-PM has already made the business decision to release. The request
+        carries a tagged expected_binding condition: {state: unbound} for an
+        execution that AI-PM believes has no Runner binding, or {state: bound,
+        binding_epoch} for a known binding. SEM linearizes the release against
+        its single per-execution dispatch/release sequencer. Outcomes: (A)
+        unbound release wins: SEM persists a permanent released_unbound
+        dispatch-fence tombstone, returns 202 with
+        release_disposition=unbound_release_fenced and emits exactly one
+        execution.unbound_release_applied event; every later dispatch or bind
+        attempt for this execution_id fails closed. (B) Dispatch wins against
+        expected_binding=unbound: authenticated 409 BINDING_ALREADY_ESTABLISHED
+        carrying the actual binding_epoch; AI-PM must reconcile and submit a
+        normal bound release; no unbound-release event is emitted. (C) Ambiguous
+        result: an uncertain-class signed error retaining the execution identity
+        and reservation; an exact retry of the same release_id/body returns the
+        same terminal disposition. For bound releases a stale epoch is rejected
+        (412) and must never stop a newer binding. Duplicate release_id with an
+        identical canonical body is idempotent; a changed
+        expected_binding/stop_policy is 409 IDEMPOTENCY_CONFLICT.
       parameters:
         - name: execution_id
           in: path
@@ -164,16 +180,16 @@ paths:
         '413': { $ref: '#/components/responses/PreAuthenticationError' }
         '422': { $ref: '#/components/responses/SignedPlatformError' }
         '500': { $ref: '#/components/responses/SignedPlatformError' }
-  /internal/cognivance/v1/sem-events:
+  /internal/ai-pm/v1/sem-events:
     post:
       servers:
-        - url: https://cognivance.internal.example
-          description: Cognivance callback ingress; HTTP is allowed only on the approved private network.
+        - url: https://ai-pm.internal.example
+          description: AI-PM callback ingress; HTTP is allowed only on the approved private network.
       tags: [SEM Events]
       operationId: receiveSemInfrastructureEvent
-      summary: Receive one SEM infrastructure event in Cognivance
+      summary: Receive one SEM infrastructure event in AI-PM
       description: >-
-        SEM delivers events at least once. The Idempotency-Key header MUST equal the event_id in the authenticated envelope. Cognivance durably deduplicates by event_id
+        SEM delivers events at least once. The Idempotency-Key header MUST equal the event_id in the authenticated envelope. AI-PM durably deduplicates by event_id
         and applies only infrastructure observations to its own Run policy. This
         endpoint must never permit SEM to directly mutate Task status.
       parameters:
@@ -351,29 +367,18 @@ components:
     ExecutionReleaseRequestedEnvelope:
       $ref: '../json-schema/platform-sem-v1.schema.yaml#/$defs/ExecutionReleaseRequestedEnvelope'
     ExecutionReleaseRequest:
-      type: object
-      required: [execution_id, release_id, expected_binding_epoch, stop_policy]
-      properties:
-        execution_id: { type: string, format: uuid }
-        release_id: { type: string, format: uuid }
-        expected_binding_epoch: { type: integer, minimum: 1 }
-        stop_policy:
-          type: object
-          required: [mode, grace_period_seconds]
-          properties:
-            mode: { enum: [graceful_then_force, force] }
-            grace_period_seconds: { type: integer, minimum: 0, maximum: 3600 }
-          additionalProperties: false
+      $ref: '../json-schema/platform-sem-v1.schema.yaml#/$defs/ExecutionReleaseRequest'
       additionalProperties: false
     ReleaseAcceptanceEnvelope:
       type: object
-      required: [message_id, request_id, execution_id, release_id, acceptance, accepted_at]
+      required: [message_id, request_id, execution_id, release_id, acceptance, release_disposition, accepted_at]
       properties:
         message_id: { type: string, format: uuid }
         request_id: { type: string, format: uuid, pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' }
         execution_id: { type: string, format: uuid }
         release_id: { type: string, format: uuid }
         acceptance: { enum: [accepted, duplicate] }
+        release_disposition: { enum: [bound_release_accepted, unbound_release_fenced] }
         accepted_at: { type: string, format: date-time }
       additionalProperties: false
     SemInfrastructureEventEnvelope:
@@ -383,9 +388,9 @@ components:
       required: [execution_id, infrastructure_state, observed_at, version]
       properties:
         execution_id: { type: string, format: uuid }
-        infrastructure_state: { enum: [accepted, queued, reserved, bound, delivering, delivery_received, starting, running, release_requested, stopping, released, delivery_failed, start_failed, infrastructure_uncertain, cleanup_failed] }
-        binding_epoch: { type: integer, minimum: 1 }
-        runner_id: { type: string, format: uuid }
+        infrastructure_state: { enum: [accepted, queued, reserved, bound, delivering, delivery_received, starting, running, release_requested, stopping, released, released_unbound, delivery_failed, start_failed, infrastructure_uncertain, cleanup_failed] }
+        binding_epoch: { type: integer, minimum: 1, description: Omitted when infrastructure_state is released_unbound; no binding epoch exists for a fenced unbound execution. }
+        runner_id: { type: string, format: uuid, description: Omitted when infrastructure_state is released_unbound. }
         delivery_id: { type: string, format: uuid }
         observed_at: { type: string, format: date-time }
         version: { type: integer, minimum: 1 }
@@ -413,15 +418,35 @@ components:
         message_id: { type: string, format: uuid }
         in_reply_to: { type: string, format: uuid }
         error:
-          type: object
-          required: [code, class, retryable, detail]
-          properties:
-            code: { type: string }
-            class: { enum: [auth, protocol, conflict, admission, transient, uncertain, compatibility] }
-            retryable: { type: boolean }
-            retry_after_ms: { type: [integer, 'null'], minimum: 0 }
-            detail: { type: string, maxLength: 512 }
-            execution_id: { type: string, format: uuid }
-            expected_sequence: { type: integer, minimum: 1 }
-          additionalProperties: false
+          allOf:
+            - type: object
+              required: [code, class, retryable, detail]
+              properties:
+                code: { type: string, minLength: 1, maxLength: 64 }
+                class: { enum: [auth, protocol, conflict, admission, transient, uncertain, compatibility] }
+                retryable: { type: boolean }
+                retry_after_ms: { type: [integer, 'null'], minimum: 0 }
+                detail: { type: string, maxLength: 512 }
+                execution_id: { type: string, format: uuid }
+                expected_sequence: { type: integer, minimum: 1 }
+                binding_epoch:
+                  type: integer
+                  minimum: 1
+                  description: Only 409 BINDING_ALREADY_ESTABLISHED may carry it; never a zero placeholder.
+              additionalProperties: false
+            - if:
+                properties:
+                  code: { const: BINDING_ALREADY_ESTABLISHED }
+                required: [code]
+              then:
+                required: [execution_id, binding_epoch]
+                properties:
+                  class: { const: conflict }
+                  retryable: { const: false }
+                  binding_epoch: { type: integer, minimum: 1 }
+            - if:
+                required: [binding_epoch]
+              then:
+                properties:
+                  code: { const: BINDING_ALREADY_ESTABLISHED }
       additionalProperties: false

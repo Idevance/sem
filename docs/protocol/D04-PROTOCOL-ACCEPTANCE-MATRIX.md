@@ -95,13 +95,46 @@ The deterministic TEST-ONLY vectors live in [crypto-vectors-v1.json](../../tests
 
 ### 2.3 Executable payload-schema fixture coverage
 
-[Payload fixtures](../../tests/protocol/fixtures/payload-fixtures-v1.json) and [their validator](../../scripts/validate_sem_payload_fixtures.py) cover every current strict payload branch. The suite now contains 29 valid examples (20 Runner WSS messages, 2 Platform requests and 7 SEM infrastructure events). For each example it asserts rejection of an unknown top-level field, an unknown payload field and an empty payload missing required fields: 87 baseline negative mutations. Total baseline coverage: **116 positive/negative schema fixture assertions**, plus dedicated ACK and cross-field exit/uncertainty assertions in the validator. These are distinct from the scenario-level acceptance requirements below.
+[Payload fixtures](../../tests/protocol/fixtures/payload-fixtures-v1.json) and [their validator](../../scripts/validate_sem_payload_fixtures.py) cover every current strict payload branch. The suite now contains 32 valid examples (20 Runner WSS messages covering 19 message types, 3 Platform requests — execution request, bound release and unbound release — and 9 SEM infrastructure events covering all seven event types plus exited and unknown-exit process observations) plus 3 structured protocol-error examples. For each payload example it asserts rejection of an unknown top-level field, an unknown payload field and an empty payload missing required fields: 96 baseline negative mutations. Dedicated validator cases add tagged-release, sixth-event, host-isolation-resolution, conditional-error, release-acceptance, ACK-alias and direction-confusion assertions (see §2.5). These are distinct from the scenario-level acceptance requirements below.
 
 | Fixture group | Positive examples | Negative mutations | Coverage |
 |---|---:|---:|---|
-| Runner WSS application messages | 20 | 60 | Every post-handshake message type, including signal-terminated process exit |
-| Platform HTTP requests | 2 | 6 | Execution request and release request |
-| SEM infrastructure events | 7 | 21 | All five event types plus exited and unknown-exit process observations |
+| Runner WSS application messages | 20 (19 types) | 60 + journal/ACK specials | Every post-handshake message type, including signal-terminated process exit |
+| Platform HTTP requests | 3 | 9 + tagged-release specials | Execution request, bound release, unbound release |
+| SEM infrastructure events | 9 | 27 + tombstone/resolution-leak specials | All seven event types plus exited and unknown-exit process observations |
+| Structured protocol errors | 3 | 7 conditional cases (validator-constructed + fixtures) | BINDING_ALREADY_ESTABLISHED conditional contract (§2.5 D04-F14..F23) |
+
+### 2.5 Tagged release, sixth event, ACK-alias and direction-confusion validator cases
+
+Enforced by [validate_sem_payload_fixtures.py](../../scripts/validate_sem_payload_fixtures.py) and [validate_sem_contracts.py](../../scripts/validate_sem_contracts.py) on every CI run:
+
+| ID | Scenario | Expected result |
+|---|---|---|
+| D04-F01 | Release request uses legacy untagged `expected_binding_epoch` | Schema rejects; tagged `expected_binding` is the only accepted form |
+| D04-F02 | `expected_binding={state:unbound}` carries `binding_epoch` | Schema rejects; strict oneOf forbids the combination |
+| D04-F03 | `expected_binding={state:bound}` lacks `binding_epoch` or uses epoch 0 | Schema rejects |
+| D04-F04 | Unbound release request carries a Runner identity field | Schema rejects; no Runner identity may be fabricated |
+| D04-F05 | `execution.unbound_release_applied` payload carries binding_epoch, runner_id, boot_id, stop_fence_id, process_exit_evidence_id, launch_id or containment_id | Schema rejects; the tombstone proves dispatch fencing only |
+| D04-F06 | Sixth event missing `dispatch_fence_id` or with a disposition other than `released_unbound` | Schema rejects |
+| D04-F07 | Release acceptance response omits `release_disposition` or uses an unknown value | Schema rejects; outcome discriminator is mandatory |
+| D04-F08 | ACK echoes WSS `message_sequence` or Runner `journal_id` | Schema rejects; the ACK echoes `execution_event_sequence` only |
+| D04-F09 | Runner WSS frame validated against the SEM callback schema (any message type) | Schema rejects; wrong event direction |
+| D04-F10 | SEM infrastructure event validated against the Runner WSS schema (any event type) | Schema rejects; wrong event direction |
+| D04-F11 | Unbound release request carries `stop_policy` (R2-01) | Schema rejects; the unbound branch forbids stop semantics |
+| D04-F12 | Bound release request lacks `stop_policy` (R2-01) | Schema rejects; the bound branch requires it |
+| D04-F13 | `expected_binding` carries an unknown member, or the release request carries a Runner/process field (R2-01) | Schema rejects; both branches are additionalProperties:false |
+| D04-F14 | `BINDING_ALREADY_ESTABLISHED` with `binding_epoch=1` (R2-02) | Schema accepts; class pinned `conflict`, `retryable=false` |
+| D04-F15 | `BINDING_ALREADY_ESTABLISHED` with `binding_epoch>1` (R2-02) | Schema accepts |
+| D04-F16 | Ordinary error (e.g. `EVENT_SEQUENCE_GAP`) without `binding_epoch` (R2-02) | Schema accepts; no epoch may be fabricated |
+| D04-F17 | `BINDING_ALREADY_ESTABLISHED` missing `binding_epoch` (R2-02) | Schema rejects |
+| D04-F18 | `BINDING_ALREADY_ESTABLISHED` missing `execution_id` (R2-02) | Schema rejects |
+| D04-F19 | `BINDING_ALREADY_ESTABLISHED` with `binding_epoch=0` (R2-02) | Schema rejects; zero is never a placeholder |
+| D04-F20 | `BINDING_ALREADY_ESTABLISHED` with `class` other than `conflict` (R2-02) | Schema rejects |
+| D04-F21 | `BINDING_ALREADY_ESTABLISHED` with `retryable=true` (R2-02) | Schema rejects |
+| D04-F22 | Non-BINDING error carrying `binding_epoch` (R2-02) | Schema rejects; epoch is exclusive to BINDING_ALREADY_ESTABLISHED |
+| D04-F23 | Non-BINDING error carrying `binding_epoch=0` (R2-02) | Schema rejects |
+| D04-F24 | Host-isolation resolution event missing `resolution_id`/`binding_epoch`, non-D-03 disposition value, epoch 0, empty `boot_id`, or carrying process-exit/stop-fence/capacity fields (R2-05) | Schema rejects; see §4.6 for scenario-level cases |
+| D04-F25 | Host-isolation resolution event missing `launch_id`, `containment_id` or `reason` (D07-F01..F03), or with an empty `reason`/`containment_id`; requiredness applies to every disposition including `inspection_inconclusive` (R2-P1) | Schema rejects; a complete event (any disposition) validates structurally, which never authorizes rebind |
 
 ## 3. Runner↔SEM WSS contract cases
 
@@ -152,6 +185,10 @@ The deterministic TEST-ONLY vectors live in [crypto-vectors-v1.json](../../tests
 | D04-W43 | harness.started lacks exact process identity or systemd invocation ID | Reject; no started observation is accepted |
 | D04-W44 | harness.process_exited lacks cgroup populated=0 and exact invocation/evidence identity | Reject; execution remains uncertain |
 | D04-W45 | execution.release_applied reports stop_fenced only | SEM must not infer process exit or release capacity unless separate exit evidence is present |
+| D04-W46 | execution.release_applied reports process_stopped or already_exited without process_exit_evidence_id | Reject; a positive stop/exit disposition must reference exact durable exit evidence |
+| D04-W47 | execution.release_applied reports stop_fenced, stale_rejected or local_uncertain with process_exit_evidence_id | Reject; these dispositions must not masquerade as positive process-exit proof |
+| D04-W48 | process_stopped/already_exited release_applied references a different execution, binding or later/missing Runner process-exit journal event | Reject/quarantine; no release completion or capacity release until the exact earlier process-exit evidence is linked |
+| D04-W49 | stop_fenced is reported while a Harness invocation exists, a start/restart job is pending, or exact no-start proof is unavailable | Reject/mark local_uncertain; retain reservation/quarantine; a fence commit alone is not an effective no-start ACK |
 | D04-H33 | Each SEM event_type maps to exactly one strict payload schema | Contract validator fails on missing/duplicate event branch |
 | D04-H34 | SEM infrastructure event contains TaskStatus, approval or acceptance decision fields | Reject as authority-boundary violation |
 | D04-H35 | Duplicate event_id with identical canonical body reaches AI-PM Inbox | One durable event observation; duplicate ACK |
@@ -159,6 +196,11 @@ The deterministic TEST-ONLY vectors live in [crypto-vectors-v1.json](../../tests
 | D04-H37 | execution_event_sequence has a gap for execution_id | Do not advance cursor; request replay/reconciliation |
 | D04-H38 | AI-PM generic /api/v1/events endpoint receives SEM infrastructure event | Reject or remain outside SEM contract; it is not the SEM Inbox |
 | D04-H39 | SEM callback ACK is returned before AI-PM Inbox+observation transaction commits | Test fails; ACK must follow durable commit |
+| D04-H48 | Any Runner WSS frame is submitted to the SEM→AI-PM callback schema (or any SEM event to the Runner WSS schema) | Direction-confusion rejection in both directions, enforced per fixture by the payload validator (D04-F09/F10); the two frame families share no schema surface |
+| D04-H49 | ACK or event conflates the three sequence namespaces: Runner journal `event_sequence` (`runner_id+journal_id`), WSS connection-scoped `message_sequence`, AI-PM per-execution `execution_event_sequence` | Rejected; each namespace stays in its own schema. Positive and negative fixtures exist for all three; ACK echoing `message_sequence` or `journal_id` is a negative case (D04-F08) |
+| D04-H50 | Duplicate `event_id` reaches the callback with identical canonical body vs changed body | Identical body → one durable application + duplicate ACK; changed body → 409 IDEMPOTENCY_CONFLICT; both covered by fixtures and AI-PM INBOX-02/03/06 |
+| D04-H51 | Duplicate `execution_event_sequence` within one execution under a different event_id | 409 EVENT_SEQUENCE_CONFLICT; unique `(execution_id, execution_event_sequence)` index backstops; AI-PM INBOX-05/27 cover it concurrently |
+| D04-H107 | Event implies an illegal cross-event state transition (e.g. `execution.unbound_release_applied` after any binding, `execution.binding_established` after a `released_unbound` tombstone, a stale-epoch event overwriting a newer binding) | Semantic validation rejects or quarantines; JSON Schema validity alone is not acceptance; AI-PM projection cases INBOX-52/53/54, BIND-03..07/13, UNBOUND-03/04 are normative for this |
 
 ## 4. Cross-protocol consistency cases
 
@@ -182,6 +224,13 @@ The deterministic TEST-ONLY vectors live in [crypto-vectors-v1.json](../../tests
 - Ensure every HTTP operation has request, success, authentication, conflict and retryable failure response definitions.
 - Check that no schema introduces AI-PM Task/Requirement/Approval state into SEM-owned fields.
 - Check all durable Runner events carry journal_id + event_sequence and that transport message_sequence remains connection-scoped.
+- Enforce the tagged `expected_binding` release condition: strict unbound/bound oneOf, no legacy `expected_binding_epoch` alias on either side, `release_disposition` required on release acceptance, `binding_epoch` available on `BINDING_ALREADY_ESTABLISHED` errors, and `released_unbound` present in the execution snapshot states.
+- Enforce the sixth event `execution.unbound_release_applied`: one strict branch, tombstone payload forbids every Runner/binding/stop-fence/process-exit field, fixture and negative coverage present.
+- Enforce three-sequence namespace separation: WSS `message_sequence`, Runner journal `journal_id + event_sequence` and AI-PM `execution_event_sequence` must never share a schema surface; ACK echoes `execution_event_sequence` only.
+- Enforce direction separation: every Runner WSS frame must fail the SEM callback schema and every SEM event must fail the Runner WSS schema (D04-F09/F10).
+- Cross-check the OpenAPI release path, shared schema `$ref`s (the release request is a `$ref`, not an inline copy), conditional `BINDING_ALREADY_ESTABLISHED` error constraints and snapshot tombstone state against the JSON Schema single source of truth.
+- Enforce the R2 conditional contracts: unbound release forbids `stop_policy`/binding identity, bound release requires `binding_epoch >= 1` plus a well-formed `stop_policy` (D04-F11..F13); the 409 conditional epoch/class/retryability contract and its epoch exclusivity (D04-F14..F23); the seventh-event D-03 resolution shape including mandatory `launch_id`/`containment_id`/`reason` copies (D04-F24, D04-F25, H108..H113); the FIX3 emission-order precondition and envelope immutability (H114, H115); the FIX4 pre-append validation (failure consumes no event and no sequence) and post-append rejection retention (no substitute event_id, no sequence reuse, no automatic recovery) (H116, H117).
+- Run the documentation gate (`validate_sem_docs.py`): internal link resolution, D04-H case-ID uniqueness, and schema/protocol/register event-catalogue agreement.
 - Run contract compatibility checks for additive optional fields, required-field changes and major-version negotiation.
 - Run cross-repository contract fixtures against AI-PM Outbox/Inbox adapters before implementation is considered ready.
 
@@ -189,7 +238,7 @@ The deterministic TEST-ONLY vectors live in [crypto-vectors-v1.json](../../tests
 
 1. HTTP request authentication/signature algorithm, canonicalization, timestamp/nonce replay window, key ID and rotation.
 2. Exact endpoint ownership and route prefix alignment with the AI-PM server; callback URL registration and delivery authentication.
-3. Complete event payload schemas for binding, delivery status, process observation, release status and uncertainty.
+3. Complete event payload schemas for binding, delivery status, process observation, release status, uncertainty, the unbound-release tombstone and the host-isolation resolution reference: **seven schema branches exist as of 2026-11-29**; runtime event production and bilateral live callback interop remain open.
 4. WSS challenge transcript candidate (Ed25519 + JCS domain-separated bytes) requires ratification, signature test vectors, challenge TTL and key-rotation overlap.
 5. Full payload definitions for every WSS message, including replay snapshot, health probe/report, admission changes and release-applied evidence.
 6. Exact event-journal ACK/cursor request and response, retention, compaction and recovery behavior.
@@ -207,18 +256,18 @@ The deterministic TEST-ONLY vectors live in [crypto-vectors-v1.json](../../tests
 | ID | Scenario | Expected result |
 |---|---|---|
 | D04-H40 | SEM callback ACK echoes event sequence | ACK uses `execution_event_sequence` exactly; legacy `event_sequence` is rejected |
-| D04-H41 | Delivery/process/release/uncertainty event omits runner_key_version, boot_id or supervisor_instance_id | Strict schema rejects the event |
-| D04-H42 | Process observation is exited with both exit_code and exit_signal | Reject; exactly one exit-status discriminator is allowed |
-| D04-H43 | Process observation is exited without exact process identity or exit evidence | Reject; no process-exited fact is accepted |
-| D04-H44 | Release state is process_exited without process_exit_evidence_id | Reject; no release completion/capacity release |
-| D04-H45 | Evidence reference resolves to another execution/runner/boot/supervisor/binding/launch/containment | Semantic validation rejects or quarantines; cursor must not advance |
-| D04-H46 | Structurally valid event has stale binding_epoch | Reject/quarantine as stale; do not overwrite newer binding observation |
+| D04-H101 | Delivery/process/release/uncertainty event omits runner_key_version, boot_id or supervisor_instance_id | Strict schema rejects the event |
+| D04-H102 | Process observation is exited with both exit_code and exit_signal | Reject; exactly one exit-status discriminator is allowed |
+| D04-H103 | Process observation is exited without exact process identity or exit evidence | Reject; no process-exited fact is accepted |
+| D04-H104 | Release state is process_exited without process_exit_evidence_id | Reject; no release completion/capacity release |
+| D04-H105 | Evidence reference resolves to another execution/runner/boot/supervisor/binding/launch/containment | Semantic validation rejects or quarantines; cursor must not advance |
+| D04-H106 | Structurally valid event has stale binding_epoch | Reject/quarantine as stale; do not overwrite newer binding observation |
 | D04-H47 | exit_status_unknown has positive exact containment-empty evidence but no numeric status | Accept only as unknown process exit status; never infer exit code 0 or business success |
 
 
 ## 4.2 AI-PM Inbox transaction and concurrency acceptance cases
 
-These cases complement the wire/schema cases above. They are normative test requirements for the bilateral callback adapter, not evidence that the adapter or database migration exists. The detailed transaction algorithm and SQL candidate are in the AI-PM PR #9 document [SEM Callback Inbox — Exact DDL and Concurrency Design](https://github.com/luqizheng/ai-pm/blob/docs/sem-02e-architecture-convergence/docs/architecture/server-execution-management/sem-callback-inbox-ddl-and-concurrency-design.md).
+These cases complement the wire/schema cases above. They are normative test requirements for the bilateral callback adapter, not evidence that the adapter or database migration exists. The detailed transaction algorithm, canonical single-table execution projection, and SQL candidate are in the AI-PM PR #9 document [SEM Callback Inbox — Exact DDL and Concurrency Design](https://github.com/luqizheng/ai-pm/blob/docs/sem-02e-architecture-convergence/docs/architecture/server-execution-management/sem-callback-inbox-ddl-and-concurrency-design.md). That document now carries INBOX-01..INBOX-49 base Inbox cases, INBOX-50..INBOX-57 for the sixth event and projection races, INBOX-58..INBOX-71 (R2) for lock-order concurrency, eligible/last_event semantics and the host-isolation resolution event, BIND-01..BIND-14 binding-projection cases and UNBOUND-01..UNBOUND-10 unbound-release cases. The standalone 44-scenario harness (ephemeral database; no production migration) is green locally on PostgreSQL 16 and runs in the ai-pm `SEM Inbox PostgreSQL Contract Tests` GitHub Actions workflow; the production migration and callback route remain unimplemented.
 
 | ID | Scenario | Expected result |
 |---|---|---|
@@ -247,7 +296,7 @@ These cases complement the wire/schema cases above. They are normative test requ
 | D04-BI-23 | Non-SEM generic ingestion after migration | Existing project/source/idempotency semantics remain unchanged |
 | D04-BI-24 | Duplicate JSON member names or invalid JCS input | Reject before persistence or cursor movement |
 
-**Execution status:** specification only. Every case still requires a real PostgreSQL two-connection test where applicable, exact row-count/value assertions across Inbox + Run event + cursor, and bilateral CI execution. No test is marked passed by the presence of this matrix.
+**Execution status:** specification plus a standalone real-PostgreSQL acceptance harness on the AI-PM PR #9 branch (ephemeral database, two-connection concurrency, no production migration). The harness validates the candidate DDL and transaction algorithm; it is not the production adapter, not the ai-pm migrations, and not bilateral live HTTP integration. Cases without a harness result remain specification-only requirements. No test is marked passed by the presence of this matrix alone.
 
 
 ### 2.4 Signed-response and conditional-GET acceptance cases (Draft addendum)
@@ -338,3 +387,37 @@ These are protocol/fixture requirements. They do not prove that the production R
 | D04-H88 | Pre-authentication 401/early-413 response fixture | Python and Node assert no signature/correlation headers and a minimal error body with no message_id/in_reply_to/request_id/event_id |
 
 These cases define response-authentication classes only. They do not close D-04 P0-01 until deterministic signed-error vectors, OpenAPI validation, middleware ordering tests, and live HTTP/replay integration pass.
+
+| D04-H89 | execution.release_status reports requested, release_uncertain or stale_rejected before a stop fence exists and omits stop_fence_id | Accept; no fence may be fabricated before Runner durably records it |
+| D04-H90 | execution.release_status reports stop_fenced/termination_requested/process_exited/released/cleanup_failed without stop_fence_id | Reject; every post-fence state must reference the exact immutable stop-fence journal record |
+| D04-H91 | AI-PM requests release with expected binding `unbound` while SEM execution is queued and no Runner binding exists | Required future behavior: atomically fence dispatch and return a distinct unbound-release disposition; no Runner stop fence or process-exit evidence is fabricated |
+| D04-H92 | Unbound release races with Runner dispatch and dispatch linearizes first | Reject/reconcile with the actual bound epoch; require normal fenced release, never report released_unbound |
+| D04-H93 | Unbound release linearizes before dispatch, followed by delayed/late dispatch attempt | Reject all later assignment for that execution; durable unbound-release event remains replayable and idempotent |
+| D04-H94 | expected_binding=unbound wins the SEM dispatch/release sequencer | Persist immutable dispatch fence and emit execution.unbound_release_applied with no Runner/binding/process-exit fields |
+| D04-H95 | dispatch wins against expected_binding=unbound | Return BINDING_ALREADY_ESTABLISHED with actual binding tuple; emit no unbound-release event |
+| D04-H96 | delayed dispatch/requeue after released_unbound tombstone | Reject permanently for the same execution_id |
+| D04-H97 | response lost after durable unbound-release fence; exact retry | Return/replay the same release outcome and event identity |
+| D04-H98 | same release_id reused with changed expected_binding or stop_policy | 409 IDEMPOTENCY_CONFLICT; no mutation |
+| D04-H99 | duplicate execution.unbound_release_applied callback | AI-PM exact duplicate ACK; no projection rewrite |
+| D04-H100 | new AI-PM attempt uses a new execution_id after old released_unbound | New execution is independent; old tombstone remains scoped to old execution_id |
+
+**Case-ID integrity note (updated 2026-11-28):** The matrix contained a duplicated D04-H41..H46 block: the earlier IDs belong to HTTP cryptographic vectors, while the later six rows cover infrastructure identity/evidence validation. The latter rows are now uniquely numbered D04-H101..H106. D04-H89..H100 are the release-fence and unbound-release additions. D04-H48..H51 are now assigned to direction-confusion, three-sequence-namespace, duplicate-event-id and duplicate-sequence cases; D04-H107 covers illegal cross-event state transitions. All H-case identifiers are unique. Do not describe the H identifiers as contiguous.
+
+### 4.6 Host-isolation resolution event cases (R2-05; schema + harness level)
+
+The seventh event `execution.host_isolation_resolution_applied` references the D-03 append-only resolution record (protocol §7.3). One event per affected execution binding; the same `resolution_id` is shared across a multi-execution resolution.
+
+| ID | Scenario | Expected result |
+|---|---|---|
+| D04-H108 | SEM emits the resolution event per affected execution with `disposition=host_physically_isolated` and the exact fenced tuple (runner_id, key version, boot_id, supervisor_instance_id) + `binding_epoch` | AI-PM records `host_isolated` with `host_isolation_disposition_id=resolution_id` ONLY on exact execution+epoch+tuple match; the event itself is not process-exit evidence and releases no capacity |
+| D04-H109 | A resolution names an older boot/key/supervisor or an older `binding_epoch` than the projection's current binding | AI-PM must not apply it to the newer binding; the anti-misuse tuple match rejects; observation recorded, projection unchanged |
+| D04-H110 | `disposition=inspection_inconclusive` resolution event | Observation only; quarantine and reservations remain; no `host_isolated` transition; no rebind permission |
+| D04-H111 | Duplicate resolution event delivery (same event_id or a second resolution_id for the same epoch) | Inbox dedupe ACKs the exact duplicate without rewriting the projection; a different resolution_id updates the reference without regressing state; rebind permission remains an AI-PM decision |
+| D04-H112 | Resolution event lost/arrives late relative to a rebind attempt | Fail-closed: AI-PM cannot take the §7.2 case-9 rebind branch before the resolution event is durably received; SEM replays the event at-least-once until ACKed |
+| D04-H113 | Anyone other than an operator with `runner.quarantine.resolve` attempts to create a resolution (Runner, project user, AI-PM agent) | SEM-side rejection without state change (D-03); AI-PM treats any event referencing a nonexistent/inalid resolution as quarantined integrity failure |
+| D04-H114 | SEM appends `host_isolation_resolution_applied` (`host_physically_isolated`) for an execution whose durable `started` observation is absent or not ACK-contiguous (R2-P1-FIX3, scheme A) | Emission-precondition violation: SEM must not emit; the D-03 record stays a SEM-side audit object, the AI-PM cursor is not blocked, the projection stays `bound` fail-closed, business continues on new execution_ids |
+| D04-H115 | The same event_id is redelivered with any changed hash-relevant envelope field (`execution_event_sequence`, payload, `occurred_at`, `schema_version`) after durable acceptance, or a fresh event skips the next sequence (R2-P1-FIX3) | AI-PM answers the mutated envelope with `409 IDEMPOTENCY_CONFLICT` and the skipped sequence with `409 EVENT_SEQUENCE_GAP`; no writes, cursor unchanged; the only legal redelivery is the byte-identical envelope; a corrected disposition after an ACCEPTED event is a new superseding D-03 record whose event is a new event at the next contiguous sequence — an appended-but-un-ACKed event is never replaced (H116, H117) |
+| D04-H116 | A resolution candidate fails any §7.3 pre-append check: incomplete D-03 record, `disposition` inconsistent with the event type, missing/empty `launch_id`/`containment_id`/`reason`, `binding_epoch` not the execution's current binding, or — for `host_physically_isolated` — the durable `started` observation absent or not ACK-contiguous (R2-P1-FIX4) | Case A — refusal BEFORE append: no durable event is created, no `execution_event_sequence` is allocated, nothing is delivered to AI-PM; the defective record stays in the SEM audit trail; after correction (new superseding D-03 record) the event is appended for the FIRST time at the next sequence once all checks pass |
+| D04-H117 | An event ALREADY appended to the durable stream is answered by AI-PM with a non-success response (e.g. fail-closed launch/containment identity mismatch); a different event_id then targets the rejected event's sequence, or a later event targets the next sequence (R2-P1-FIX4) | Case B — the appended event keeps its `event_id`, sequence, payload and full envelope, un-ACKed; the byte-identical envelope is the only legal retry; no substitute event_id can occupy the taken sequence (single-assignment); the later event is answered `409 EVENT_SEQUENCE_GAP`; the AI-PM cursor does not advance; no automatic recovery — business continues on a NEW execution_id with its own sequence; the old execution's durable events are never modified, deleted or reused |
+
+**Status:** schema branches, fixtures and validator coverage are SCHEMA VALIDATED (CI); the scenario-level AI-PM application cases are contract requirements exercised by the ai-pm harness (DISPOSITION cases); SEM-side operator-resolution runtime is RUNTIME NOT IMPLEMENTED.

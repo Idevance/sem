@@ -4,19 +4,28 @@ on:
   pull_request:
     paths:
       - "docs/protocol/**"
+      - "docs/architecture/**"
+      - "README.md"
       - "scripts/validate_sem_contracts.py"
       - "scripts/validate_sem_crypto_vectors.py"
       - "scripts/validate_sem_payload_fixtures.py"
       - "scripts/validate_sem_jcs_vectors.mjs"
+      - "scripts/validate_sem_docs.py"
       - "tests/protocol/**"
       - ".github/workflows/sem-contracts.yml"
   push:
     branches:
       - docs/sem-d05-lifecycle-crash-consistency
+      - docs/d05-linux-proof-contract
     paths:
       - "docs/protocol/**"
+      - "docs/architecture/**"
+      - "README.md"
       - "scripts/validate_sem_contracts.py"
       - "scripts/validate_sem_crypto_vectors.py"
+      - "scripts/validate_sem_payload_fixtures.py"
+      - "scripts/validate_sem_jcs_vectors.mjs"
+      - "scripts/validate_sem_docs.py"
       - "tests/protocol/**"
       - ".github/workflows/sem-contracts.yml"
 
@@ -46,3 +55,5 @@ jobs:
         run: python scripts/validate_sem_payload_fixtures.py
       - name: Verify independent Node JCS and Ed25519 vectors
         run: node scripts/validate_sem_jcs_vectors.mjs
+      - name: Validate documentation structure and contract consistency
+        run: python scripts/validate_sem_docs.py

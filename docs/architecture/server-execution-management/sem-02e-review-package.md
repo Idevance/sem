@@ -101,7 +101,7 @@ Barrier 作用域 Task；唯一 active 约束；所有新 Run 行创建、claim�
 
 ## 7. Additional schema/protocol blockers found after the first rewrite
 
-The current migration baseline proves that the selected reuse direction is not a drop-in mapping. SEM-02F now proposes the concrete shape: `human_intervention` discriminator `record_kind=action|hir`; typed E6 anchors on `human_consultation`; `notification_recipient` as a child of the existing project Feed; Task Barrier table; and Platform process identity registry. See [SEM-02F](./sem-02f-executable-physical-and-protocol-contracts.md) and [schema gap register](./sem-02e-schema-and-protocol-gap-register.md).
+The current migration baseline proves that the selected reuse direction is not a drop-in mapping. SEM-02F now proposes the concrete shape: `human_intervention` discriminator `record_kind=action|hir`; typed E6 anchors on `human_consultation`; `notification_recipient` as a child of the existing project Feed; Task Barrier table; and Platform process identity registry. See [SEM-02F](./sem-02f-executable-physical-and-protocol-contracts.md) and [schema gap register](https://github.com/luqizheng/ai-pm/blob/docs/sem-02e-architecture-convergence/docs/architecture/server-execution-management/sem-02e-schema-and-protocol-gap-register.md).
 
 Platform-side active process-sequence fencing remains a P0 approval item. SEM-02F specifies the candidate registry, active sequence pointer, continuation reservation and process-bound Lease Renewal contract; exact migration DDL, API schemas and lock order still need review.
 
