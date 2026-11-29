@@ -1,6 +1,7 @@
 # SEM Repository Migration Record
 
 - Destination: `luqizheng/smark-sem`
+- Renamed: 2026-11-29 项目更名为 **cognivance-sem**（Cognivance 生态执行管理子系统）；GitHub 仓库名暂未改动
 - Source: `luqizheng/ai-pm`
 - Source branch for SEM-02E–02J documents: `docs/sem-02e-architecture-convergence`
 - Migration type: controlled repository-boundary extraction
@@ -8,7 +9,7 @@
 
 ## Ownership after migration
 
-### Owned by smark-sem
+### Owned by cognivance-sem（GitHub 仓库名暂仍为 luqizheng/smark-sem）
 
 - SEM architecture and design decisions
 - SEM service API and Runner WSS protocol specifications

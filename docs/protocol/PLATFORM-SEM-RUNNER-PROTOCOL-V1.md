@@ -2,7 +2,7 @@
 
 - Contract version: **1.0**
 - Status: **Normative architecture contract for implementation; wire-level schemas are specified here, but no implementation is claimed complete.**
-- Owners: Platform API/event producer in luqizheng/ai-pm; SEM API/WSS gateway in luqizheng/smark-sem; Runner Supervisor client in the Runner codebase.
+- Owners: Platform API/event producer in luqizheng/ai-pm; SEM API/WSS gateway in luqizheng/smark-sem (Cognivance SEM, project name `cognivance-sem`); Runner Supervisor client in the Runner codebase.
 - Authority: Platform owns business execution authority. SEM owns Runner transport and execution-side observations.
 - Related baseline: SEM-02E–02J, service-protocol-security-and-persistence.md, CROSS-REPOSITORY-CODE-OWNERSHIP.md.
 
@@ -24,7 +24,7 @@
 ### 2.1 Version rules
 
 - HTTP base path: /internal/v1.
-- WSS subprotocol: smark.runner.v1.
+- WSS subprotocol: cognivance.runner.v1 (renamed from `smark.runner.v1` and unified with the JSON Schema `const` during the 2026-11-29 Cognivance rebrand; no implementation exists yet, so there is no wire-compatibility burden).
 - Every event/message contains schema_version: 1.
 - Backward-compatible additions may add optional fields within major version 1.
 - Changing field meaning, authority, ordering, requiredness, or state-transition semantics requires a new major protocol version.
@@ -133,7 +133,7 @@ Request:
       "request_id": "uuid",
       "device_id": "uuid",
       "credential_proof": "opaque proof",
-      "requested_protocol": "smark.runner.v1"
+      "requested_protocol": "cognivance.runner.v1"
     }
 
 Response:
@@ -143,7 +143,7 @@ Response:
       "ticket_id": "uuid",
       "expires_at": "RFC3339 UTC",
       "wss_url": "wss://sem.example/runner/v1/connect",
-      "protocol": "smark.runner.v1"
+      "protocol": "cognivance.runner.v1"
     }
 
 Rules:
@@ -360,7 +360,7 @@ There is no SEM API that creates, decides, closes or overrides HIR, Execution Ba
 ### 5.1 Connection
 
 - Endpoint: wss://<sem-host>/runner/v1/connect
-- Subprotocol: smark.runner.v1
+- Subprotocol: cognivance.runner.v1
 - Authentication: one-time Platform-issued Ticket in the Authorization header, never URL query parameters.
 - SEM validates ticket audience, signature, kid, exp, nbf, scope and jti; consumes jti atomically.
 - Connection identity comes from the validated ticket, not payload runner_id/device_id.
@@ -509,6 +509,6 @@ Both repositories must run shared contract fixtures. Required tests:
 - Platform API endpoints, event producers and Platform transaction changes: luqizheng/ai-pm.
 - SEM HTTPS API, Inbox, WSS gateway, session/dispatch/process modules and SEM database: luqizheng/smark-sem.
 - Runner ticket acquisition, WSS client, process supervisor and evidence spool: Runner client code (currently located in ai-pm until a deliberate extraction decision).
-- Shared fixtures can live under smark-sem/docs/protocol/fixtures and be consumed by Platform CI; no third protocol repository is required for V1.
+- Shared fixtures can live under cognivance-sem/docs/protocol/fixtures and be consumed by Platform CI; no third protocol repository is required for V1.
 
 This contract is the cross-repository implementation baseline. It does not close SEM-02J's Platform transaction audit, approve a lock order, or authorize Phase 0. Platform must complete those prerequisites before implementing state-mutating endpoints.

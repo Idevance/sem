@@ -1,7 +1,7 @@
 # Cross-Repository Code Ownership and Migration Plan
 
 - Status: Architecture baseline for implementation planning; no runtime code moved.
-- Repositories: luqizheng/ai-pm (Platform) and luqizheng/smark-sem (SEM).
+- Repositories: luqizheng/ai-pm (Cognivance Platform) and luqizheng/smark-sem (Cognivance SEM; project name `cognivance-sem`).
 - Source inventory baseline: ai-pm master as inspected during this migration.
 - This document supersedes older worker-role notes wherever they imply that SEM is merely an ai-pm-worker role or shares the Platform process/database.
 
@@ -13,7 +13,7 @@
 4. Runner Supervisor ↔ SEM WSS is the only Runner control channel after cutover. Harness ↔ Platform MCP remains the project/business channel.
 5. A Platform API response can authorize a state transition only when the Platform transaction has committed it. SEM transport ACKs and Runner ACKs are not substitutes for Platform business state.
 6. No shared filesystem, shared SQL, distributed transaction, or second Run/Lease authority.
-7. Existing source code is not moved mechanically. Platform SQL transaction logic remains in ai-pm; SEM process and connection logic is reimplemented behind the new service contract in smark-sem.
+7. Existing source code is not moved mechanically. Platform SQL transaction logic remains in ai-pm; SEM process and connection logic is reimplemented behind the new service contract in cognivance-sem.
 
 ## 2. Platform-owned code in ai-pm
 
@@ -31,7 +31,7 @@
 
 Platform code remains in ai-pm even when a SEM operation triggers it. SEM calls Platform APIs; it does not import Platform crates or reuse Platform database adapters.
 
-## 3. SEM-owned code in smark-sem
+## 3. SEM-owned code in cognivance-sem
 
 The following are new SEM modules, not copied Platform modules.
 
@@ -82,7 +82,7 @@ Runner must not:
 | crates/pm-application/src/worker_command.rs | Keep in Platform. Add transport-facing API; SEM records delivery facts, Platform decides business ACK state. |
 | apps/ai-pm-worker/src/main.rs | Keep Platform loops and sole Outbox consumer. Remove SEM execution loops only after new SEM service is deployed and cutover gates pass. |
 | crates/pm-mcp | Keep Harness business MCP. Runner control tools become fail-closed/deprecated and are removed after all clients migrate. |
-| Platform migrations | Never migrate into smark-sem. SEM gets a separate schema/migration chain for its own seven tables. |
+| Platform migrations | Never migrate into cognivance-sem. SEM gets a separate schema/migration chain for its own seven tables. |
 
 ## 6. SEM-local persistence boundary
 
@@ -103,7 +103,7 @@ Runner resource snapshots and reservations live in runner_connection and dispatc
 1. Close SEM-02J Platform transaction audit, including full migration/constraint inventory, canonical lock order and deterministic concurrency tests.
 2. Approve the bilateral protocol contract in this repository and corresponding Platform API ownership in ai-pm.
 3. Implement Platform service endpoints and Outbox producer/handler in ai-pm; add Platform-side API/transaction tests.
-4. Implement SEM modular monolith, SEM DB and WSS gateway in smark-sem; add SEM-local tests.
+4. Implement SEM modular monolith, SEM DB and WSS gateway in cognivance-sem; add SEM-local tests.
 5. Implement Runner Supervisor WSS client and local process evidence in the Runner codebase (currently under ai-pm until separately extracted).
 6. Pass bilateral contract tests, crash-window tests, E1–E6 safety tests, duplicate/reorder/reconnect tests, resource reservation races and negative authority tests.
 7. Enable SEM dispatch for a controlled environment. Verify Platform Outbox remains single-consumer and old Runner MCP control paths fail closed.

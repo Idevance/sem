@@ -1,11 +1,12 @@
-> **迁移说明**：本目录已迁入独立仓库 `luqizheng/smark-sem`。源仓库 `luqizheng/ai-pm` 保留原始副本作为迁移期间的历史记录；后续 SEM 专属文档以 smark-sem 为维护主仓库。Platform 侧实现、Migration 和事务审计对象仍归 ai-pm。
+> **迁移说明**：本目录已迁入独立仓库 `luqizheng/smark-sem`。源仓库 `luqizheng/ai-pm` 保留原始副本作为迁移期间的历史记录；后续 SEM 专属文档以 cognivance-sem 为维护主仓库。Platform 侧实现、Migration 和事务审计对象仍归 ai-pm。
+> **更名说明（2026-11-29）**：项目更名为 **cognivance-sem**（Cognivance 生态执行管理子系统）；GitHub 仓库名暂仍为 `luqizheng/smark-sem`。
 
 # Server Execution Management Architecture V1
 
 - 状态：**Design In Progress — SEM-02J Changes Required / Audit In Progress**
 - 架构收敛主文档：[SEM-02E 全量架构收敛基线](./sem-02e-architecture-convergence.md)
 - 评审包：[SEM-02E Review Package](./sem-02e-review-package.md)
-- 维护仓库：`luqizheng/smark-sem`（SEM 专属文档主仓库）
+- 维护仓库：`luqizheng/smark-sem`（Cognivance SEM 专属文档主仓库，项目名 cognivance-sem）
 - 当前工作仅限架构文档；未修改业务代码、Migration、API、WSS、Dockerfile、Compose 或 Worker/Runner 主循环；Phase 0 未启动。
 
 ## 一句话架构

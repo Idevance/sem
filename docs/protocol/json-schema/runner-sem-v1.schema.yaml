@@ -7,7 +7,7 @@ description: >-
 type: object
 required: [protocol, schema_version, message_id, message_type, runner_id, connection_id, session_generation, message_sequence, occurred_at, payload]
 properties:
-  protocol: { const: sem.runner.v1 }
+  protocol: { const: cognivance.runner.v1 }
   schema_version: { const: 1 }
   message_id: { type: string, format: uuid }
   message_type:

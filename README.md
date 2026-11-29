@@ -1,6 +1,13 @@
-# smark-sem
+# cognivance-sem
 
-Standalone Server Execution Management (SEM) service for the AI-PM platform.
+> **Cognivance SEM** — Server Execution Management。
+> *Intelligence that moves ideas forward. — 让智能推动构想走向实现。*
+>
+> Cognivance 生态：主平台 **Cognivance**（`luqizheng/ai-pm`）· 执行管理 **cognivance-sem**（本仓库，
+> GitHub 仓库名暂为 `luqizheng/smark-sem`，2026-11-29 项目更名）· 制品服务 **cognivance-artifact-service**
+> （`luqizheng/smark-artifact-service`）。
+
+Standalone Server Execution Management (SEM) service for the Cognivance platform.
 
 ## Repository boundary
 
@@ -13,7 +20,7 @@ This repository owns the execution infrastructure:
 - SEM-local persistence and recovery
 - Platform–SEM integration contracts and SEM architecture documentation
 
-The AI-PM Platform remains authoritative for Project, Task, Run, Lease, Generation, Human Intervention/Consultation, business commands, and audit state. SEM must not connect to or share the Platform PostgreSQL database.
+The Cognivance Platform remains authoritative for Project, Task, Run, Lease, Generation, Human Intervention/Consultation, business commands, and audit state. SEM must not connect to or share the Platform PostgreSQL database.
 
 ## Integration
 
