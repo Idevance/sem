@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use axum::routing::get;
-use axum::{Json, Router};
+use axum::Router;
 use sqlx::PgPool;
 
 use cognivance_sem_protocol::{
