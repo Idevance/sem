@@ -448,7 +448,9 @@ fn serde_disposition(s: &str) -> Result<ReleaseDisposition, SemApiError> {
 
 struct SemApiError {
     status: StatusCode,
-    envelope: ProtocolErrorEnvelope,
+    // Box：ProtocolErrorEnvelope 近 170 字节，直接内联会触发 clippy::result_large_err
+    //（-D warnings 下为 error）；此错误即转 Response，堆分配无碍。
+    envelope: Box<ProtocolErrorEnvelope>,
 }
 
 impl SemApiError {
@@ -505,7 +507,7 @@ impl SemApiError {
     fn error(status: StatusCode, code: &str, class: ProtocolErrorClass, detail: &str) -> Self {
         Self {
             status,
-            envelope: ProtocolErrorEnvelope {
+            envelope: Box::new(ProtocolErrorEnvelope {
                 message_id: None,
                 in_reply_to: None,
                 error: ProtocolError {
@@ -518,13 +520,13 @@ impl SemApiError {
                     expected_sequence: None,
                     binding_epoch: None,
                 },
-            },
+            }),
         }
     }
 }
 
 impl IntoResponse for SemApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(self.envelope)).into_response()
+        (self.status, Json(*self.envelope)).into_response()
     }
 }
