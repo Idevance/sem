@@ -1489,7 +1489,7 @@ dependencies = [
 
 [[package]]
 name = "sem-application"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "sem-domain",
@@ -1500,7 +1500,7 @@ dependencies = [
 
 [[package]]
 name = "sem-domain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1509,7 +1509,7 @@ dependencies = [
 
 [[package]]
 name = "sem-infrastructure"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "chrono",
@@ -1529,7 +1529,7 @@ dependencies = [
 
 [[package]]
 name = "sem-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -1538,7 +1538,7 @@ dependencies = [
 
 [[package]]
 name = "sem-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sem-infrastructure",
  "sqlx",
