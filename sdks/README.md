@@ -18,6 +18,11 @@ Design documents:
   reintegration plan and source-compatibility audit on the same branch.
 - Ops read API: D-13 — `docs/architecture/sem-ops-read-api-design-draft.md`.
 - Frontend SDK: D-14 — `docs/architecture/sem-sdk-frontend-design-draft.md`.
+- **Consumer integration**: [docs/integration/sem-sdks-integration-guide.md](../docs/integration/sem-sdks-integration-guide.md)
+  (dependency pins, client construction, error handling, display rules).
+- **Publishing**: `scripts/publish-internal.sh` → Kellnr (crates) /
+  Verdaccio (npm) / internal docker registry (guarded: no server image yet);
+  public-publishing roadmap in [plan.md](../plan.md).
 
 ## Build and test
 

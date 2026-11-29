@@ -9,7 +9,9 @@ rust-version = "1.85"
 license = "MIT"
 
 [workspace.dependencies]
-sem-protocol = { path = "crates/sem-protocol", version = "0.1.0" }
+# registry 字段仅在 cargo publish 打包时生效(本地/CI 走 path);
+# 与 .cargo/config.toml 的 [registries.kellnr] 对应。
+sem-protocol = { path = "crates/sem-protocol", version = "0.1.0", registry = "kellnr" }
 chrono = { version = "0.4", features = ["serde"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
 serde = { version = "1", features = ["derive"] }

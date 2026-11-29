@@ -46,7 +46,8 @@ The SEM-02E–02J architecture and transaction-audit documents have been copied 
 - docs/migration/ — repository-boundary migration record
 - docs/protocol/ — [Platform–SEM–Runner Protocol V1](docs/protocol/PLATFORM-SEM-RUNNER-PROTOCOL-V1.md); OpenAPI/JSON-Schema drafts (including the ops read surface draft)
 - sdks/ — Draft SDK packages (Rust workspace + TypeScript ops client); see [sdks/README.md](sdks/README.md)
-- scripts/ — CI validators (protocol contract and ops schema)
+- docs/integration/ — consumer integration guide ([SEM SDK 集成指南](docs/integration/sem-sdks-integration-guide.md))
+- scripts/ — CI validators and [internal publishing](scripts/publish-internal.sh) (Kellnr / Verdaccio / internal docker registry; public publishing is planned in [plan.md](plan.md), not implemented)
 - src/ — SEM modular-monolith implementation (not yet migrated/created)
 - tests/ — SEM unit, integration, contract, and concurrency tests
 
