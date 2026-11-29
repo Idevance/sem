@@ -1,13 +1,13 @@
 [package]
-name = "sem-sdk"
-description = "Supported Rust client for AI-PM to SEM Platform-to-SEM operations (Draft skeleton; see docs/architecture/sem-sdk-public-api-design-draft.md on PR #4)."
+name = "cognivance-sem-sdk"
+description = "Supported Rust client for the Cognivance Platform to SEM operations (Draft skeleton; see docs/architecture/sem-sdk-public-api-design-draft.md on PR #4)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-sem-protocol = { workspace = true }
+cognivance-sem-protocol = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -21,7 +21,7 @@
 #   --dry-run   只执行打包/校验,不做真正的 publish/push
 #   --skip-checks  跳过"未提交改动/工作区干净"守卫(默认开启,发布必须干净)
 #
-# Docker 现状守卫: smark-sem 尚无服务端实现(骨架 PR#1 未合入),
+# Docker 现状守卫: cognivance-sem 尚无服务端实现(骨架 PR#1 未合入),
 # docker/ 目录暂无 Dockerfile —— docker 子命令会明确报错引导,而不是默默跳过。
 
 set -euo pipefail
@@ -40,7 +40,7 @@ KELLNR_INDEX="sparse+http://192.168.2.12:16444/api/v1/crates/"
 VERDACCIO_REGISTRY="http://192.168.2.12:14873/"
 DOCKER_REGISTRY_DOMAIN="zhcoder-docker-registry.com:8000"
 DOCKER_REGISTRY_IP="192.168.2.182:8000"
-DOCKER_REPO="smark-sem"
+DOCKER_REPO="cognivance-sem"
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -81,21 +81,21 @@ publish_rust() {
   export CARGO_REGISTRY_KELLNR_TOKEN="${CARGO_REGISTRY_KELLNR_TOKEN:-$KELLNR_TOKEN}"
 
   # 发布必须在 sdks/rust 工作区内执行,依赖其 .cargo/config.toml 中的
-  # [registries.kellnr] 定义(sparse index,与 ai-pm 消费侧一致)。
+  # [registries.kellnr] 定义(sparse index,与主平台消费侧一致)。
   cd "$RUST_WS"
   local dry=""
   [ "${DRY_RUN:-0}" = "1" ] && dry="--dry-run"
 
   # 顺序不可换:sem-sdk 依赖 sem-protocol,registry 上必须先有它。
   log "publishing sem-protocol $dry"
-  cargo publish --registry kellnr -p sem-protocol $dry
+  cargo publish --registry kellnr -p cognivance-sem-protocol $dry
   log "publishing sem-sdk $dry"
-  cargo publish --registry kellnr -p sem-sdk $dry
+  cargo publish --registry kellnr -p cognivance-sem-sdk $dry
   log "rust done (version $version)"
 }
 
 # ---------------------------------------------------------------------------
-# npm: @smark-sem/ops-client -> Verdaccio
+# npm: @cognivance-sem/ops-client -> Verdaccio
 # ---------------------------------------------------------------------------
 publish_npm() {
   log "npm -> Verdaccio ($VERDACCIO_REGISTRY)"
@@ -127,7 +127,7 @@ publish_npm() {
     echo "//192.168.2.12:14873/:_authToken=$SEM_NPM_TOKEN"
     echo "always-auth=true"
   } > "$NPMRC_TMP"
-  log "publishing @smark-sem/ops-client $dry"
+  log "publishing @cognivance-sem/ops-client $dry"
   npm publish --registry "$VERDACCIO_REGISTRY" --userconfig "$NPMRC_TMP" --access public $dry
   rm -f "$NPMRC_TMP"
   log "npm done (version $version)"

@@ -1,5 +1,5 @@
 [package]
-name = "sem-protocol"
+name = "cognivance-sem-protocol"
 description = "Canonical wire-level models for the Platform-SEM execution message protocol (Draft, six-event baseline)."
 version.workspace = true
 edition.workspace = true

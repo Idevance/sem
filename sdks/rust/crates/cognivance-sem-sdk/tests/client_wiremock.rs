@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use sem_sdk::{
+use cognivance_sem_sdk::{
     BoundReleaseRequest, Ed25519RequestSigner, Ed25519ResponseVerifier, ExecutionRead,
     ExecutionReleaseRequest, ExecutionRequest, ExpectedBindingBound, ExpectedBindingUnbound,
     FencingConflict, GetExecutionRequest, Prompt, ReleaseExecutionRequest, RunnerRequirements,
@@ -107,7 +107,7 @@ fn signed_response_dynamic(
     use ed25519_dalek::{Signature, Signer, SigningKey};
 
     let key = SigningKey::from_bytes(
-        sem_sdk::signing::decode_key_base64(&vector_str(
+        cognivance_sem_sdk::signing::decode_key_base64(&vector_str(
             "http_response",
             "test_private_seed_base64",
         ))
@@ -116,7 +116,7 @@ fn signed_response_dynamic(
         .try_into()
         .unwrap(),
     );
-    let body_digest = sem_sdk::signing::content_digest(body.as_bytes());
+    let body_digest = cognivance_sem_sdk::signing::content_digest(body.as_bytes());
     let is_304 = status == 304;
     let mut covered = format!(
         "(\"@status\" \"content-digest\";sf \"x-sem-request-id\" \"{}\"",
@@ -148,7 +148,7 @@ fn signed_response_dynamic(
     lines.push(format!("\"@path\";req: {request_path}"));
     lines.push(format!(
         "\"content-digest\";req;sf: {}",
-        sem_sdk::signing::content_digest(request_body)
+        cognivance_sem_sdk::signing::content_digest(request_body)
     ));
     if let Some(inm) = if_none_match {
         lines.push(format!("\"if-none-match\";req: {inm}"));

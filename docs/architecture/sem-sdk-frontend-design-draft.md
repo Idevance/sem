@@ -1,8 +1,8 @@
 # D-14 — SEM Frontend SDK Design (Draft)
 
 - Status: **DRAFT / ARCHITECTURE REVIEW — NOT IMPLEMENTATION-AUTHORIZING**
-- Owner: `smark-sem` (smark-sem provides and owns the SDK)
-- Consumer: browser frontends (first consumer: AI-PM `ai-frontend`); Node ≥ 18 supported for tooling/tests
+- Owner: `cognivance-sem` (cognivance-sem provides and owns the SDK)
+- Consumer: browser frontends (first consumer: Cognivance `ai-frontend`); Node ≥ 18 supported for tooling/tests
 - Surface baseline: [SEM Ops Read API design](./sem-ops-read-api-design-draft.md) (D-13); [OpenAPI draft](../protocol/openapi/sem-ops-v1-draft.yaml)
 - Rust sibling: D-12 — *SEM Rust SDK Public API Design (Draft)* on PR #4
   (`docs/architecture/sem-sdk-public-api-design-draft.md` at
@@ -15,7 +15,7 @@ authorize implementation, or authorize merging any PR.
 
 ## 1. Package
 
-- npm scope/package: **`@smark-sem/ops-client`**
+- npm scope/package: **`@cognivance-sem/ops-client`**
 - Location in this repository: `sdks/typescript/ops-client/`
 - Distribution: private registry first (same topology as the Rust SDK's
   Kellnr candidate); no public npm publishing is required for V1.
@@ -80,7 +80,7 @@ All API errors extend `SemOpsApiError` which carries `status`,
 `problemType`, `problemTitle`, `problemDetail` (parsed from the
 `application/problem+json` body; non-JSON bodies degrade to raw text).
 
-## 5. Consumption seam (AI-PM frontend, informational)
+## 5. Consumption seam (Cognivance frontend, informational)
 
 - `VITE_SEM_OPS_BASE` (or equivalent) holds the SEM ops base URL; it must not
   reuse the Platform `/api` base because auth audiences differ.

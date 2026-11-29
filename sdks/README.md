@@ -7,9 +7,9 @@ passes its tests and CI, and is expected to change with the protocol.
 
 | Package | Consumer | Direction | Status |
 |---|---|---|---|
-| `sdks/rust/crates/sem-sdk` (published as `smark-sem-sdk`) | AI-PM backend (`pm-infrastructure` adapter over the `pm-application` port) | Platform → SEM, server-to-server, RFC 9421/9530 Ed25519 signed | Draft skeleton |
+| `sdks/rust/crates/cognivance-sem-sdk` (published as `cognivance-sem-sdk`) | Cognivance platform backend (`pm-infrastructure` adapter over the `pm-application` port) | Platform → SEM, server-to-server, RFC 9421/9530 Ed25519 signed | Draft skeleton |
 | `sdks/rust/crates/sem-protocol` | both Rust packages | canonical wire models (single source; never duplicated in the SDK) | Draft skeleton |
-| `sdks/typescript/ops-client` (`@smark-sem/ops-client`) | browser frontends (first: AI-PM `ai-frontend`) | Frontend → SEM **ops read API** (direct), bearer JWT, GET-only | Draft skeleton |
+| `sdks/typescript/ops-client` (`@cognivance-sem/ops-client`) | browser frontends (first: Cognivance `ai-frontend`) | Frontend → SEM **ops read API** (direct), bearer JWT, GET-only | Draft skeleton |
 
 Design documents:
 
@@ -66,7 +66,7 @@ moves. All seeds in those fixtures are TEST-ONLY deterministic material.
   its implementation proof is a D-12 open item; the skeleton only models the
   configuration.
 - Distribution (private registry, exact-version pinning) is not set up yet;
-  AI-PM must consume via a pinned source/path reference until then.
+  Cognivance must consume via a pinned source/path reference until then.
 - **MSRV 1.85 pinning lives in `sdks/rust/Cargo.lock`**: current transitive
   releases of `url`/`idna`/`uuid`/`wiremock` require newer rustc (1.86–1.89),
   so the lockfile pins `url 2.5.4`, `idna 1.0.3`, `idna_adapter 1.1.0`
@@ -76,7 +76,7 @@ moves. All seeds in those fixtures are TEST-ONLY deterministic material.
 
 ## Scope boundaries (enforced by tests/review, not by convention)
 
-- The SDKs contain no AI-PM domain models, SQL, business transitions, retry
+- The SDKs contain no Cognivance domain models, SQL, business transitions, retry
   policies or callback servers.
 - The ops read surface never exposes Claim/Lease/Run/Generation/HIR/Task
   semantics, and never collapses the six Runner status dimensions into a

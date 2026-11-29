@@ -1,5 +1,5 @@
 /**
- * `@smark-sem/ops-client` — read-only client for the SEM Ops Read API
+ * `@cognivance-sem/ops-client` — read-only client for the SEM Ops Read API
  * (D-13/D-14 drafts).
  *
  * Transport-only by design: the SDK never obtains/stores/refreshes tokens
