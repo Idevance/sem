@@ -1,6 +1,13 @@
-# smark-sem
+# cognivance-sem
 
-Standalone Server Execution Management (SEM) service for the AI-PM platform.
+> **Cognivance SEM** — Server Execution Management。
+> *Intelligence that moves ideas forward. — 让智能推动构想走向实现。*
+>
+> Cognivance 生态：主平台 **Cognivance**（`luqizheng/ai-pm`）· 执行管理 **cognivance-sem**（本仓库，
+> GitHub 仓库名暂为 `luqizheng/smark-sem`，2026-11-29 项目更名）· 制品服务 **cognivance-artifact-service**
+> （`luqizheng/smark-artifact-service`）。
+
+Standalone Server Execution Management (SEM) service for the Cognivance platform.
 
 ## Repository boundary
 
@@ -13,17 +20,17 @@ This repository owns the execution infrastructure:
 - SEM-local persistence and recovery
 - Platform–SEM integration contracts, the supported Rust SDK and SEM architecture documentation
 
-The AI-PM Platform remains authoritative for Project, Task, Run/business execution state, approvals, HIR/Barrier, business commands, business results and audit state. SEM is an execution-message transport and runtime manager: it routes opaque prompts, coordinates Runner runtime commands, records Runner-reported infrastructure observations and releases SEM-side reservations when instructed by AI-PM. Runner Supervisor owns local Harness process start/stop and OS process identity. SEM must not connect to or share the Platform PostgreSQL database, mirror business state, or interpret prompt content.
+The Cognivance Platform remains authoritative for Project, Task, Run/business execution state, approvals, HIR/Barrier, business commands, business results and audit state. SEM is an execution-message transport and runtime manager: it routes opaque prompts, coordinates Runner runtime commands, records Runner-reported infrastructure observations and releases SEM-side reservations when instructed by Cognivance. Runner Supervisor owns local Harness process start/stop and OS process identity. SEM must not connect to or share the Platform PostgreSQL database, mirror business state, or interpret prompt content.
 
 ## Integration
 
-- AI-PM's durable Outbox worker calls SEM through the **Rust SDK provided and versioned by smark-sem**. AI-PM owns Outbox persistence, business authorization and durable retry scheduling; the SDK owns typed SEM API calls, transport/authentication primitives and protocol compatibility.
-- AI-PM → SEM uses the versioned HTTP/HTTPS service contract over the company private network. HTTP is permitted only on the restricted internal network; HTTPS supports enterprise CA or explicitly pinned self-signed certificates. Certificate verification must never be disabled.
-- SEM → AI-PM reports infrastructure delivery, process and cleanup facts through an AI-PM-owned callback endpoint. SEM owns the event schema and shared conformance fixtures; AI-PM owns callback authentication, Inbox transaction, Run observation and ACK-after-commit.
+- Cognivance's durable Outbox worker calls SEM through the **Rust SDK provided and versioned by cognivance-sem**. Cognivance owns Outbox persistence, business authorization and durable retry scheduling; the SDK owns typed SEM API calls, transport/authentication primitives and protocol compatibility.
+- Cognivance → SEM uses the versioned HTTP/HTTPS service contract over the company private network. HTTP is permitted only on the restricted internal network; HTTPS supports enterprise CA or explicitly pinned self-signed certificates. Certificate verification must never be disabled.
+- SEM → Cognivance reports infrastructure delivery, process and cleanup facts through an Cognivance-owned callback endpoint. SEM owns the event schema and shared conformance fixtures; Cognivance owns callback authentication, Inbox transaction, Run observation and ACK-after-commit.
 - SEM ↔ Runner uses authenticated persistent WSS (opaque prompt delivery, runtime control, process/resource observations).
-- Harness → AI-PM MCP for all project/task context, business state transitions and business results. SEM does not provide business context or call business Claim/Lease/Task/HIR/Barrier APIs.
+- Harness → Cognivance MCP for all project/task context, business state transitions and business results. SEM does not provide business context or call business Claim/Lease/Task/HIR/Barrier APIs.
 
-No distributed transaction and no shared database. Cross-service delivery is at-least-once, idempotent and reconciled. The SDK does not poll or own the AI-PM Outbox and does not make business retry decisions.
+No distributed transaction and no shared database. Cross-service delivery is at-least-once, idempotent and reconciled. The SDK does not poll or own the Cognivance Outbox and does not make business retry decisions.
 
 ## Current status
 
@@ -72,4 +79,4 @@ SEM-02E–02J and the original V1 domain/state/security/recovery designs are his
 
 Architecture and transaction contracts must be reviewed before implementation. The initial service should be a modular monolith, not a fleet of microservices.
 
-**Security review gate:** The protocol and companion contract drafts cover delegated Harness identity, a proposed Runner-bound bootstrap, independent AI-PM authorization-generation vs SEM binding-epoch fencing, uncertain-Runner quarantine, idempotent lifecycle messaging, and the distinction between delivery submission and Task completion. These are review requirements, not implemented features.
+**Security review gate:** The protocol and companion contract drafts cover delegated Harness identity, a proposed Runner-bound bootstrap, independent Cognivance authorization-generation vs SEM binding-epoch fencing, uncertain-Runner quarantine, idempotent lifecycle messaging, and the distinction between delivery submission and Task completion. These are review requirements, not implemented features.
