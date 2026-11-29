@@ -62,6 +62,12 @@ moves. All seeds in those fixtures are TEST-ONLY deterministic material.
   configuration.
 - Distribution (private registry, exact-version pinning) is not set up yet;
   AI-PM must consume via a pinned source/path reference until then.
+- **MSRV 1.85 pinning lives in `sdks/rust/Cargo.lock`**: current transitive
+  releases of `url`/`idna`/`uuid`/`wiremock` require newer rustc (1.86–1.89),
+  so the lockfile pins `url 2.5.4`, `idna 1.0.3`, `idna_adapter 1.1.0`
+  (keeps the icu 1.x chain, icu 2.x needs 1.88), `uuid 1.12.1` and
+  `wiremock 0.6.3`. A plain `cargo update` will break the 1.85 job — re-pin
+  in the same change that raises MSRV deliberately.
 
 ## Scope boundaries (enforced by tests/review, not by convention)
 
