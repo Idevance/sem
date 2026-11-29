@@ -3,7 +3,7 @@
 - Version: Draft 0.2
 - Status: Architecture review; not normative and not implementation-authorizing.
 - Owner: SEM (Runner transport, identity, admission and infrastructure delivery).
-- Companion: [Platform–SEM Execution Message Protocol Draft](../../protocol/PLATFORM-SEM-EXECUTION-MESSAGE-PROTOCOL-DRAFT.md).
+- Companion: [Platform–SEM Execution Message Protocol Draft](./PLATFORM-SEM-EXECUTION-MESSAGE-PROTOCOL-DRAFT.md).
 - Scope: Runner registration follow-up, authenticated WSS session, liveness, dispatch, delivery ACK, telemetry, reconnect and replay.
 - Machine-readable schemas: [Runner–SEM WSS v1 JSON Schema](./json-schema/runner-sem-v1.schema.yaml) and [Runner–SEM handshake JSON Schema](./json-schema/runner-sem-handshake-v1.schema.yaml).
 - Explicit non-goals: AI-PM business authorization, Task state, Harness MCP grant semantics, business retry policy, process-exit inference from connection state.

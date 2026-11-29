@@ -125,36 +125,34 @@ if event_names != event_branches:
     extra = sorted(event_branches - event_names)
     raise SystemExit(f"SEM event branch mismatch; missing={missing}, extra={extra}")
 
-# P0-07: the release request must use the strict tagged expected_binding
-# condition. The legacy untagged expected_binding_epoch field is rejected by
-# envelope additionalProperties:false; assert the schema really forbids it.
+# P0-07 (R2): the release request is a strict two-branch oneOf. The unbound
+# branch forbids stop_policy and any binding identity; the bound branch
+# requires binding_epoch >= 1 and a well-formed stop policy. Both reject
+# unknown fields. The legacy untagged expected_binding_epoch alias stays
+# rejected by envelope additionalProperties:false.
 release_request = platform["$defs"]["ExecutionReleaseRequest"]
-release_props = release_request.get("properties", {})
-if "expected_binding" not in release_props:
-    raise SystemExit("ExecutionReleaseRequest must require the tagged expected_binding condition")
-if release_request.get("required") is not None and "expected_binding" not in release_request["required"]:
-    raise SystemExit("expected_binding must be required on ExecutionReleaseRequest")
-if "expected_binding_epoch" in release_props:
-    raise SystemExit("legacy untagged expected_binding_epoch must not exist on ExecutionReleaseRequest")
-tagged = release_props["expected_binding"]
-if "oneOf" not in tagged:
-    raise SystemExit("expected_binding must be a strict oneOf")
-tagged_states = []
-for branch in tagged["oneOf"]:
-    state = branch.get("properties", {}).get("state", {}).get("const")
-    if not state:
-        raise SystemExit("each expected_binding branch must pin one state const")
-    if branch.get("additionalProperties") is not False:
-        raise SystemExit(f"expected_binding branch {state} must set additionalProperties:false")
-    tagged_states.append(state)
-if sorted(tagged_states) != ["bound", "unbound"]:
-    raise SystemExit(f"expected_binding states must be exactly unbound/bound, got {tagged_states}")
-bound_branch = next(b for b in tagged["oneOf"] if b["properties"]["state"]["const"] == "bound")
-if "binding_epoch" not in bound_branch.get("required", []):
-    raise SystemExit("bound branch must require binding_epoch >= 1")
-unbound_branch = next(b for b in tagged["oneOf"] if b["properties"]["state"]["const"] == "unbound")
-if "binding_epoch" in unbound_branch.get("properties", {}):
-    raise SystemExit("unbound branch must forbid binding_epoch")
+release_branch_refs = [item.get("$ref", "").rsplit("/", 1)[-1] for item in release_request.get("oneOf", [])]
+if sorted(release_branch_refs) != ["BoundReleaseRequest", "UnboundReleaseRequest"]:
+    raise SystemExit(f"ExecutionReleaseRequest must be a strict oneOf of Unbound/Bound, got {release_branch_refs}")
+unbound_request = platform["$defs"]["UnboundReleaseRequest"]
+bound_request = platform["$defs"]["BoundReleaseRequest"]
+if unbound_request.get("additionalProperties") is not False or bound_request.get("additionalProperties") is not False:
+    raise SystemExit("both release request branches must reject unknown top-level fields")
+unbound_props = unbound_request.get("properties", {})
+if "stop_policy" in unbound_props or "binding_epoch" in unbound_props:
+    raise SystemExit("unbound release request must forbid stop_policy and binding_epoch")
+unbound_binding = unbound_props.get("expected_binding", {})
+if unbound_binding.get("properties", {}).get("state", {}).get("const") != "unbound" or unbound_binding.get("additionalProperties") is not False:
+    raise SystemExit("unbound expected_binding must pin state=unbound and reject unknown members")
+if "stop_policy" not in bound_request.get("required", []):
+    raise SystemExit("bound release request must require stop_policy")
+bound_binding = bound_request.get("properties", {}).get("expected_binding", {})
+if bound_binding.get("properties", {}).get("binding_epoch", {}).get("minimum") != 1:
+    raise SystemExit("bound expected_binding must require binding_epoch >= 1")
+if bound_binding.get("additionalProperties") is not False:
+    raise SystemExit("bound expected_binding must reject unknown members")
+if "expected_binding_epoch" in unbound_props or "expected_binding_epoch" in bound_request.get("properties", {}):
+    raise SystemExit("legacy untagged expected_binding_epoch must not exist on either release branch")
 
 # P0-07: the sixth event must exist, be a distinct branch, and carry no
 # Runner/binding/process-exit identity at all.
@@ -173,6 +171,23 @@ if unbound_event.get("properties", {}).get("disposition", {}).get("const") != "r
 if "dispatch_fence_id" not in unbound_event.get("required", []):
     raise SystemExit("unbound release event must require dispatch_fence_id")
 
+# R2: the seventh event (host-isolation resolution) exists, references the
+# D-03 resolution record, and stays process-exit-free.
+if "execution.host_isolation_resolution_applied" not in event_names:
+    raise SystemExit("execution.host_isolation_resolution_applied must be a SEM event type")
+resolution_event = platform["$defs"]["HostIsolationResolutionAppliedPayload"]
+for field in ("resolution_id", "disposition", "runner_id", "runner_key_version", "boot_id",
+              "supervisor_instance_id", "binding_epoch", "resolved_at"):
+    if field not in resolution_event.get("required", []):
+        raise SystemExit(f"host-isolation resolution event must require {field}")
+resolution_forbidden = {"stop_fence_id", "process_exit_evidence_id", "process_identity",
+                        "exit_evidence", "exit_code", "exit_signal", "dispatch_fence_id"}
+if resolution_forbidden & set(resolution_event.get("properties", {})):
+    raise SystemExit("host-isolation resolution event must not carry process-exit/stop-fence identity")
+resolution_states = set(resolution_event.get("properties", {}).get("disposition", {}).get("enum", []))
+if resolution_states != {"host_physically_isolated", "inspection_inconclusive"}:
+    raise SystemExit("host-isolation resolution disposition enum must match the D-03 audit record")
+
 # Release acceptance must expose the release_disposition outcome discriminator.
 release_acceptance = platform["$defs"]["ReleaseAcceptanceEnvelope"]
 if "release_disposition" not in release_acceptance.get("required", []):
@@ -180,10 +195,31 @@ if "release_disposition" not in release_acceptance.get("required", []):
 if set(release_acceptance["properties"]["release_disposition"]["enum"]) != {"bound_release_accepted", "unbound_release_fenced"}:
     raise SystemExit("release_disposition enum must be bound_release_accepted/unbound_release_fenced")
 
-# 409 BINDING_ALREADY_ESTABLISHED must be able to carry the actual epoch.
-error_props = set(platform["$defs"]["ProtocolErrorEnvelope"]["properties"]["error"]["properties"])
-if "binding_epoch" not in error_props:
-    raise SystemExit("ProtocolErrorEnvelope.error must allow binding_epoch for BINDING_ALREADY_ESTABLISHED")
+# R2: 409 BINDING_ALREADY_ESTABLISHED is schema-conditioned, not description-only.
+error_schema = platform["$defs"]["ProtocolErrorEnvelope"]["properties"]["error"]
+error_variants = error_schema.get("allOf", [])
+if not error_variants:
+    raise SystemExit("ProtocolErrorEnvelope.error must express conditional constraints via allOf")
+conditional_blocks = [variant for variant in error_variants if isinstance(variant, dict) and "if" in variant]
+binding_required_block = next(
+    (v for v in conditional_blocks if v["if"].get("properties", {}).get("code", {}).get("const") == "BINDING_ALREADY_ESTABLISHED"),
+    None,
+)
+if binding_required_block is None:
+    raise SystemExit("BINDING_ALREADY_ESTABLISHED must have a conditional then-block")
+then = binding_required_block.get("then", {})
+if "binding_epoch" not in then.get("required", []) or "execution_id" not in then.get("required", []):
+    raise SystemExit("BINDING_ALREADY_ESTABLISHED must require execution_id and binding_epoch")
+if then.get("properties", {}).get("class", {}).get("const") != "conflict":
+    raise SystemExit("BINDING_ALREADY_ESTABLISHED must pin class=conflict")
+if then.get("properties", {}).get("retryable", {}).get("const") is not False:
+    raise SystemExit("BINDING_ALREADY_ESTABLISHED must pin retryable=false")
+epoch_only_block = next(
+    (v for v in conditional_blocks if "binding_epoch" in v.get("if", {}).get("required", [])),
+    None,
+)
+if epoch_only_block is None:
+    raise SystemExit("binding_epoch must be allowed only for BINDING_ALREADY_ESTABLISHED (if-then guard missing)")
 
 # D04 three-sequence separation: Runner journal event_sequence, WSS
 # connection-scoped message_sequence and AI-PM execution_event_sequence are
@@ -244,19 +280,22 @@ release_path = openapi["paths"]["/internal/sem/v1/executions/{execution_id}/rele
 request_ref = release_path["requestBody"]["content"]["application/json"]["schema"].get("$ref", "")
 if request_ref != "#/components/schemas/ExecutionReleaseRequestedEnvelope":
     raise SystemExit("release operation must reference the ExecutionReleaseRequestedEnvelope schema")
-for name in ("ExecutionReleaseRequestedEnvelope", "SemInfrastructureEventEnvelope", "EventAcknowledgementEnvelope"):
+for name in ("ExecutionReleaseRequestedEnvelope", "SemInfrastructureEventEnvelope", "EventAcknowledgementEnvelope", "ExecutionReleaseRequest"):
     ref = schemas.get(name, {}).get("$ref", "")
     if not ref.startswith("../json-schema/platform-sem-v1.schema.yaml#/"):
         raise SystemExit(f"OpenAPI {name} must reference the shared JSON Schema, got {ref!r}")
-openapi_release_request = schemas["ExecutionReleaseRequest"]
-if "expected_binding" not in openapi_release_request.get("properties", {}) or "expected_binding_epoch" in openapi_release_request.get("properties", {}):
-    raise SystemExit("OpenAPI ExecutionReleaseRequest must use the tagged expected_binding condition")
 if "released_unbound" not in schemas["ExecutionSnapshotEnvelope"]["properties"]["infrastructure_state"]["enum"]:
     raise SystemExit("ExecutionSnapshotEnvelope.infrastructure_state must include released_unbound")
 if "release_disposition" not in schemas["ReleaseAcceptanceEnvelope"].get("required", []):
     raise SystemExit("OpenAPI ReleaseAcceptanceEnvelope must require release_disposition")
-if "binding_epoch" not in schemas["ProtocolErrorEnvelope"]["properties"]["error"]["properties"]:
-    raise SystemExit("OpenAPI ProtocolErrorEnvelope.error must allow binding_epoch")
-print("openapi-ok: release path, shared schema refs, tagged release, snapshot tombstone state")
+openapi_error = schemas["ProtocolErrorEnvelope"]["properties"]["error"]
+openapi_conditional = [v for v in openapi_error.get("allOf", []) if isinstance(v, dict) and "if" in v]
+if not any(
+    v["if"].get("properties", {}).get("code", {}).get("const") == "BINDING_ALREADY_ESTABLISHED"
+    and "binding_epoch" in v.get("then", {}).get("required", [])
+    for v in openapi_conditional
+):
+    raise SystemExit("OpenAPI ProtocolErrorEnvelope.error must conditionally require binding_epoch on BINDING_ALREADY_ESTABLISHED")
+print("openapi-ok: release path, shared schema refs, tagged release, conditional 409, snapshot tombstone state")
 
 print(f"coverage-ok: {len(runner_types)} Runner WSS messages, {len(event_names)} SEM event payloads")

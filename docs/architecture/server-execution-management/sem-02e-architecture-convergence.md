@@ -248,7 +248,7 @@ Phase 0 不依赖 RabbitMQ，不依赖 Session Manager，不依赖 SEM 独立部
 
 ## 17. SEM-02E follow-up audit — additional blockers
 
-A read-only fetch of the current migration baseline and application source found that the three-table reuse direction needs a more precise schema contract. See [SEM-02E Schema and Protocol Gap Register](./sem-02e-schema-and-protocol-gap-register.md).
+A read-only fetch of the current migration baseline and application source found that the three-table reuse direction needs a more precise schema contract. See [SEM-02E Schema and Protocol Gap Register](https://github.com/luqizheng/ai-pm/blob/docs/sem-02e-architecture-convergence/docs/architecture/server-execution-management/sem-02e-schema-and-protocol-gap-register.md).
 
 - `governance.human_intervention` currently stores executed intervention actions (veto/rollback/freeze/unfreeze/mode_switch/policy_change/rollback_failed), not open HIR work items. Reuse remains the approved direction, but must preserve the distinction between HIR lifecycle and action history through a deliberate discriminator/refactor.
 - `governance.human_consultation` has four existing states and completeness CHECKs; E6 needs typed decision scope, HIR/Barrier/successor anchors and stronger non-null/unique integrity without weakening ordinary consultation behavior.

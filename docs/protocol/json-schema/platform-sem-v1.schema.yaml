@@ -58,24 +58,45 @@ $defs:
           message_type: { const: execution.release_requested }
           payload: { $ref: '#/$defs/ExecutionReleaseRequest' }
   ExecutionReleaseRequest:
+    oneOf:
+      - $ref: '#/$defs/UnboundReleaseRequest'
+      - $ref: '#/$defs/BoundReleaseRequest'
+  UnboundReleaseRequest:
     type: object
+    description: >-
+      Cancels an accepted execution that AI-PM asserts has no Runner binding.
+      No Runner process exists, so a stop policy is meaningless and forbidden:
+      stop_policy, binding_epoch and any Runner/process identity are rejected
+      by additionalProperties:false. The strict top-level shape is the
+      authority; no optional/ambiguous combination is accepted.
+    required: [execution_id, release_id, expected_binding]
+    properties:
+      execution_id: { type: string, format: uuid }
+      release_id: { type: string, format: uuid }
+      expected_binding:
+        type: object
+        required: [state]
+        properties:
+          state: { const: unbound }
+        additionalProperties: false
+    additionalProperties: false
+  BoundReleaseRequest:
+    type: object
+    description: >-
+      Releases a known binding. Requires the exact binding_epoch fence and a
+      well-formed stop policy; a missing or invalid stop policy invalidates
+      the request.
     required: [execution_id, release_id, expected_binding, stop_policy]
     properties:
       execution_id: { type: string, format: uuid }
       release_id: { type: string, format: uuid }
       expected_binding:
-        oneOf:
-          - type: object
-            required: [state]
-            properties:
-              state: { const: unbound }
-            additionalProperties: false
-          - type: object
-            required: [state, binding_epoch]
-            properties:
-              state: { const: bound }
-              binding_epoch: { type: integer, minimum: 1 }
-            additionalProperties: false
+        type: object
+        required: [state, binding_epoch]
+        properties:
+          state: { const: bound }
+          binding_epoch: { type: integer, minimum: 1 }
+        additionalProperties: false
       stop_policy:
         type: object
         required: [mode, grace_period_seconds]
@@ -92,12 +113,13 @@ $defs:
       - $ref: '#/$defs/ReleaseStatusEvent'
       - $ref: '#/$defs/InfrastructureUncertainEvent'
       - $ref: '#/$defs/UnboundReleaseAppliedEvent'
+      - $ref: '#/$defs/HostIsolationResolutionAppliedEvent'
   EventBase:
     type: object
     required: [event_id, schema_version, occurred_at, execution_id, execution_event_sequence, payload]
     properties:
       event_id: { type: string, format: uuid, pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' }
-      event_type: { enum: [execution.binding_established, execution.delivery_status, harness.process_observed, execution.release_status, execution.infrastructure_uncertain, execution.unbound_release_applied] }
+      event_type: { enum: [execution.binding_established, execution.delivery_status, harness.process_observed, execution.release_status, execution.infrastructure_uncertain, execution.unbound_release_applied, execution.host_isolation_resolution_applied] }
       schema_version: { const: 1 }
       occurred_at: { type: string, format: date-time }
       execution_id: { type: string, format: uuid }
@@ -327,6 +349,54 @@ $defs:
       disposition: { const: released_unbound }
       applied_at: { type: string, format: date-time }
     additionalProperties: false
+  HostIsolationResolutionAppliedEvent:
+    allOf:
+      - $ref: '#/$defs/EventBase'
+      - type: object
+        required: [event_type]
+        properties:
+          event_type: { const: execution.host_isolation_resolution_applied }
+          payload: { $ref: '#/$defs/HostIsolationResolutionAppliedPayload' }
+  HostIsolationResolutionAppliedPayload:
+    type: object
+    description: >-
+      Seventh SEM-to-Platform infrastructure event: authoritative notification
+      that an SEM operator with the dedicated runner.quarantine.resolve
+      capability recorded a durable, append-only host-isolation resolution
+      (D-03 audit record) and that this resolution is now the authorized
+      disposition reference for the affected execution binding. One event is
+      emitted per affected execution binding so it enters the per-execution
+      Inbox cursor contract; a resolution spanning several executions produces
+      one event per execution sharing the same resolution_id. This event is
+      NOT process-exit evidence, NOT a capacity release and NOT an AI-PM
+      rebind authorization by itself: it proves only that the resolution was
+      recorded and confirmed by SEM. Whether rebind is permitted remains an
+      AI-PM decision over its own projection. inspection_inconclusive must
+      never clear quarantine and never authorizes rebind.
+    required: [resolution_id, disposition, runner_id, runner_key_version, boot_id, supervisor_instance_id, binding_epoch, resolved_at]
+    properties:
+      resolution_id: { type: string, format: uuid }
+      disposition: { enum: [host_physically_isolated, inspection_inconclusive] }
+      runner_id: { type: string, format: uuid }
+      runner_key_version: { type: integer, minimum: 1 }
+      boot_id:
+        type: string
+        minLength: 1
+        description: The exact host boot incarnation the resolution fences; a newer boot or a different Runner identity never matches.
+      supervisor_instance_id: { type: string, format: uuid }
+      binding_epoch:
+        type: integer
+        minimum: 1
+        description: The exact affected binding of THIS execution. AI-PM applies the resolution only when its projection binding_epoch equals this value.
+      launch_id: { type: string, format: uuid }
+      containment_id: { type: string, minLength: 1 }
+      resolved_at: { type: string, format: date-time }
+      reason:
+        type: string
+        minLength: 1
+        maxLength: 512
+        description: Non-empty operator attestation reason copied from the D-03 resolution record.
+    additionalProperties: false
   ExecutionAcceptanceEnvelope:
     type: object
     required: [message_id, request_id, execution_id, acceptance, accepted_at]
@@ -379,24 +449,41 @@ $defs:
       message_id: { type: string, format: uuid }
       in_reply_to: { type: string, format: uuid }
       error:
-        type: object
-        required: [code, class, retryable, detail]
-        properties:
-          code: { type: string, minLength: 1, maxLength: 64 }
-          class: { enum: [auth, protocol, conflict, admission, transient, uncertain, compatibility] }
-          retryable: { type: boolean }
-          retry_after_ms: { type: [integer, 'null'], minimum: 0 }
-          detail: { type: string, maxLength: 512 }
-          execution_id: { type: string, format: uuid }
-          expected_sequence: { type: integer, minimum: 1 }
-          binding_epoch:
-            type: integer
-            minimum: 1
-            description: >-
-              Required on 409 BINDING_ALREADY_ESTABLISHED: the actual current
-              binding_epoch that won the dispatch/release sequencer against an
-              expected_binding=unbound release. AI-PM must reconcile and submit
-              a normal bound release with this epoch. Never present on an
-              accepted unbound release.
-        additionalProperties: false
+        allOf:
+          - type: object
+            required: [code, class, retryable, detail]
+            properties:
+              code: { type: string, minLength: 1, maxLength: 64 }
+              class: { enum: [auth, protocol, conflict, admission, transient, uncertain, compatibility] }
+              retryable: { type: boolean }
+              retry_after_ms: { type: [integer, 'null'], minimum: 0 }
+              detail: { type: string, maxLength: 512 }
+              execution_id: { type: string, format: uuid }
+              expected_sequence: { type: integer, minimum: 1 }
+              binding_epoch:
+                type: integer
+                minimum: 1
+                description: >-
+                  The actual current binding_epoch that won the dispatch/release
+                  sequencer against an expected_binding=unbound release. Only
+                  the 409 BINDING_ALREADY_ESTABLISHED error may carry it
+                  (conditional constraints below); AI-PM must reconcile and
+                  submit a normal bound release with this epoch. Epoch 0 is
+                  never a legal placeholder anywhere.
+            additionalProperties: false
+          - if:
+              properties:
+                code: { const: BINDING_ALREADY_ESTABLISHED }
+              required: [code]
+            then:
+              required: [execution_id, binding_epoch]
+              properties:
+                class: { const: conflict }
+                retryable: { const: false }
+                binding_epoch: { type: integer, minimum: 1 }
+          - if:
+              required: [binding_epoch]
+            then:
+              properties:
+                code: { const: BINDING_ALREADY_ESTABLISHED }
     additionalProperties: false

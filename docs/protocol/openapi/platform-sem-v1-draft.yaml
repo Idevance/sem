@@ -367,31 +367,7 @@ components:
     ExecutionReleaseRequestedEnvelope:
       $ref: '../json-schema/platform-sem-v1.schema.yaml#/$defs/ExecutionReleaseRequestedEnvelope'
     ExecutionReleaseRequest:
-      type: object
-      required: [execution_id, release_id, expected_binding, stop_policy]
-      properties:
-        execution_id: { type: string, format: uuid }
-        release_id: { type: string, format: uuid }
-        expected_binding:
-          oneOf:
-            - type: object
-              required: [state]
-              properties:
-                state: { const: unbound }
-              additionalProperties: false
-            - type: object
-              required: [state, binding_epoch]
-              properties:
-                state: { const: bound }
-                binding_epoch: { type: integer, minimum: 1 }
-              additionalProperties: false
-        stop_policy:
-          type: object
-          required: [mode, grace_period_seconds]
-          properties:
-            mode: { enum: [graceful_then_force, force] }
-            grace_period_seconds: { type: integer, minimum: 0, maximum: 3600 }
-          additionalProperties: false
+      $ref: '../json-schema/platform-sem-v1.schema.yaml#/$defs/ExecutionReleaseRequest'
       additionalProperties: false
     ReleaseAcceptanceEnvelope:
       type: object
@@ -442,16 +418,35 @@ components:
         message_id: { type: string, format: uuid }
         in_reply_to: { type: string, format: uuid }
         error:
-          type: object
-          required: [code, class, retryable, detail]
-          properties:
-            code: { type: string }
-            class: { enum: [auth, protocol, conflict, admission, transient, uncertain, compatibility] }
-            retryable: { type: boolean }
-            retry_after_ms: { type: [integer, 'null'], minimum: 0 }
-            detail: { type: string, maxLength: 512 }
-            execution_id: { type: string, format: uuid }
-            expected_sequence: { type: integer, minimum: 1 }
-            binding_epoch: { type: integer, minimum: 1, description: Actual current binding_epoch on 409 BINDING_ALREADY_ESTABLISHED. }
-          additionalProperties: false
+          allOf:
+            - type: object
+              required: [code, class, retryable, detail]
+              properties:
+                code: { type: string, minLength: 1, maxLength: 64 }
+                class: { enum: [auth, protocol, conflict, admission, transient, uncertain, compatibility] }
+                retryable: { type: boolean }
+                retry_after_ms: { type: [integer, 'null'], minimum: 0 }
+                detail: { type: string, maxLength: 512 }
+                execution_id: { type: string, format: uuid }
+                expected_sequence: { type: integer, minimum: 1 }
+                binding_epoch:
+                  type: integer
+                  minimum: 1
+                  description: Only 409 BINDING_ALREADY_ESTABLISHED may carry it; never a zero placeholder.
+              additionalProperties: false
+            - if:
+                properties:
+                  code: { const: BINDING_ALREADY_ESTABLISHED }
+                required: [code]
+              then:
+                required: [execution_id, binding_epoch]
+                properties:
+                  class: { const: conflict }
+                  retryable: { const: false }
+                  binding_epoch: { type: integer, minimum: 1 }
+            - if:
+                required: [binding_epoch]
+              then:
+                properties:
+                  code: { const: BINDING_ALREADY_ESTABLISHED }
       additionalProperties: false

@@ -204,39 +204,39 @@ The request carries a tagged expected-binding condition (P0-07). The bound form:
 }
 ~~~
 
-The unbound form cancels an accepted execution that AI-PM believes has no Runner binding:
+The unbound form cancels an accepted execution that AI-PM believes has no Runner binding. No Runner process exists, so it carries NO stop policy — graceful/forced stop semantics are meaningless without a process, and the strict schema rejects the field:
 
 ~~~json
 {
   "payload": {
     "execution_id": "uuid",
     "release_id": "uuid",
-    "expected_binding": { "state": "unbound" },
-    "stop_policy": { "mode": "force", "grace_period_seconds": 0 }
+    "expected_binding": { "state": "unbound" }
   }
 }
 ~~~
 
 Rules:
 - AI-PM sends this only after its own business decision (Task completed, cancelled, or otherwise no longer requiring this execution).
-- The schema uses a strict oneOf: `unbound` forbids `binding_epoch`; `bound` requires an integer `binding_epoch >= 1`. The legacy untagged `expected_binding_epoch` field is rejected by the envelope schema.
+- The schema is a strict two-branch oneOf (`UnboundReleaseRequest` / `BoundReleaseRequest`), not a shared field list: the unbound branch forbids `stop_policy`, `binding_epoch` and every Runner/process identity; the bound branch requires an integer `binding_epoch >= 1` AND a well-formed `stop_policy` (legal mode, `0 <= grace_period_seconds <= 3600`). Both branches reject unknown fields. The legacy untagged `expected_binding_epoch` alias is rejected by the envelope schema.
 - SEM linearizes every release against its single per-execution dispatch/release sequencer (§7.1); it never judges dispatch permission in two services or two transactions.
 - For bound releases SEM validates the exact execution_id and binding_epoch, deduplicates release_id, and forwards the stop request to the bound Runner.
 - Runner Supervisor owns the actual local graceful/forced process termination.
-- Repeated release requests with identical canonical bodies are idempotent; the same release_id with a changed expected_binding or stop policy is `409 IDEMPOTENCY_CONFLICT`.
+- Repeated release requests with identical canonical bodies are idempotent; the same release_id with a changed expected_binding or (for bound releases) stop policy is `409 IDEMPOTENCY_CONFLICT`.
 - A stale epoch is rejected and must never terminate a newer execution.
 - Release is not a Task transition and must not update business state.
 - Do not fabricate an epoch, a Runner identity, a stop fence or process-exit evidence for an unbound execution; the unbound outcome is expressed only through §7.1 and the execution.unbound_release_applied event.
 
 ## 8. SEM → AI-PM: infrastructure result
 
-Distinct infrastructure event types (the normative set is the six-way discriminated union in `json-schema/platform-sem-v1.schema.yaml`):
+Distinct infrastructure event types (the normative set is the seven-way discriminated union in `json-schema/platform-sem-v1.schema.yaml`):
 - execution.binding_established
 - execution.delivery_status
 - harness.process_observed
 - execution.release_status
 - execution.infrastructure_uncertain
 - execution.unbound_release_applied (P0-07 dispatch-fence tombstone; §7.1)
+- execution.host_isolation_resolution_applied (D-03 operator resolution reference; §7.3)
 
 ~~~json
 {
@@ -622,17 +622,13 @@ For `harness.process_observed` with `observation=exited`, the payload must conta
 
 The bound-only release request is insufficient for an accepted execution that has not yet received a Runner binding. Do not invent binding_epoch=0, a Runner identity, a stop_fence_id or process-exit evidence.
 
-### Request shape proposal
+### Request shape (ratified draft; §7 is the normative statement)
 
 ~~~json
 {
   "execution_id": "uuid",
   "release_id": "uuid",
-  "expected_binding": { "state": "unbound" },
-  "stop_policy": {
-    "mode": "graceful_then_force",
-    "grace_period_seconds": 30
-  }
+  "expected_binding": { "state": "unbound" }
 }
 ~~~
 
@@ -650,7 +646,7 @@ The bound form is:
 }
 ~~~
 
-The schema must use a strict oneOf: unbound forbids binding_epoch; bound requires integer binding_epoch >= 1. No optional/ambiguous combination is accepted.
+The schema is a strict two-branch oneOf: the unbound branch forbids `binding_epoch` AND `stop_policy` (no Runner process exists, so stop semantics are meaningless); the bound branch requires integer binding_epoch >= 1 AND a well-formed stop_policy. No optional/ambiguous combination is accepted. An unbound release that wins the sequencer is never retried with a stop policy, and a bound release without a stop policy is invalid.
 
 ### Linearization and outcomes
 
@@ -661,7 +657,7 @@ Dispatch and release MUST use one SEM-owned per-execution command sequencer/tran
 3. If unbound release wins, SEM atomically changes dispatch state to released_unbound and persists an immutable dispatch-fence record before returning success. Every later dispatch/bind attempt must fail closed against that fence. SEM emits a new Platform event execution.unbound_release_applied with execution_id, event_id/sequence, release_id, dispatch_fence_id and applied_at. It contains no Runner, binding_epoch, stop_fence_id or process-exit evidence.
 4. If dispatch wins, SEM returns authenticated 409 BINDING_ALREADY_ESTABLISHED with the actual binding_epoch and exact binding identity. It emits no unbound-release event. AI-PM reconciles and submits the normal bound release using that epoch.
 5. If the result is ambiguous, SEM returns/retains an uncertain result and does not claim either outcome. AI-PM retries the exact release_id/request body; SEM reconciles the sequencer's durable row and returns the same terminal disposition.
-6. Duplicate release_id + identical canonical body returns the original outcome. Same release_id with changed expected_binding/stop policy is IDEMPOTENCY_CONFLICT.
+6. Duplicate release_id + identical canonical body returns the original outcome. Same release_id with a changed expected_binding or (bound branch only) stop_policy is IDEMPOTENCY_CONFLICT.
 7. A release-wins tombstone is permanent for that execution_id. No later Runner assignment, requeue, or higher binding_epoch may resurrect it. A genuinely new AI-PM attempt uses a new execution_id.
 
 The dispatch-fence record is SEM durable state, not Runner stop-fence evidence. Its existence proves only that SEM will not dispatch this execution; it does not prove any Harness process exited.
@@ -732,3 +728,60 @@ Additional normative points:
 - Release and unbound-release handling (tombstone protection: a recorded `released_unbound` projection rejects every later binding event for the same execution_id regardless of epoch) is specified in §7.1 and the AI-PM DDL design §12.
 - The required lock order for every AI-PM callback transaction is: Run row → execution projection → Inbox event → Run observation → cursor CAS, committed atomically or not at all.
 - Concurrent race coverage required on the AI-PM side: concurrent first-bind, two epochs in flight, concurrent duplicate commits, old event after new, release-vs-binding, host-isolation-vs-rebind, and mid-transaction failure replay (INBOX-50+ and BIND/UNBOUND cases in the AI-PM PR #9 DDL design).
+
+## 7.3 Host-isolation resolution event contract (R2; design ratified at Draft level)
+
+The AI-PM execution projection carries `host_isolation_disposition_id`, but none of the six infrastructure events carried a trustworthy disposition reference: `execution.infrastructure_uncertain` is explicitly NOT such proof, and `execution.unbound_release_applied` must stay free of Runner identity. This section defines the seventh SEM→AI-PM infrastructure event, `execution.host_isolation_resolution_applied`, which carries a reference to the independent D-03 resolution record.
+
+### Authority and object model
+
+- The disposition is created ONLY by an authenticated SEM operator holding the dedicated `runner.quarantine.resolve` capability, against an already unreachable/quarantined Runner host (D-03). Runners, project users and AI-PM business agents can never create it.
+- The durable object is the SEM append-only resolution record with immutable `resolution_id`, operator identity, disposition (`host_physically_isolated` | `inspection_inconclusive`), the exact affected `execution_id + binding_epoch (+ launch_id + containment_id)` set, timestamps and a non-empty reason. Corrections are new superseding records; no in-place edits.
+- The event is a per-execution REFERENCE to that record — one event per affected execution binding, sharing the same `resolution_id`, so it enters the per-execution Inbox cursor contract. A multi-execution resolution produces one event per execution; SEM-side emission is idempotent per (resolution_id, execution_id).
+
+### The four facts that must not be conflated
+
+```mermaid
+stateDiagram-v2
+    [*] --> HostUnreachableQuarantined : Runner host unreachable / journal ambiguous (D-03)
+    HostUnreachableQuarantined --> HostUnreachableQuarantined : normal reconciliation fails or unavailable
+    HostUnreachableQuarantined --> ResolutionRecorded : operator with runner.quarantine.resolve records resolution (resolution_id)
+    HostUnreachableQuarantined --> ResolvedByReconciliation : normal reconciliation succeeds (no manual record)
+    ResolutionRecorded --> IsolationConfirmed : disposition = host_physically_isolated
+    ResolutionRecorded --> QuarantineRetained : disposition = inspection_inconclusive
+    IsolationConfirmed --> PerExecutionEventsEmitted : SEM emits one event per affected (execution_id, binding_epoch)
+    QuarantineRetained --> PerExecutionEventsEmitted : observation only; quarantine/reservations unchanged
+    PerExecutionEventsEmitted --> AIPMProjectionUpdated : AI-PM sets host_isolated ONLY on exact tuple+epoch match
+    AIPMProjectionUpdated --> RebindAllowed : AI-PM business decision allows rebind via §7.2 case 9 branch
+    note right of IsolationConfirmed : SEM confirms the RECORD, not the physical fact
+    note right of AIPMProjectionUpdated : AI-PM acceptance is its own durable projection state
+    note right of RebindAllowed : rebind permission is an AI-PM decision, never this event
+```
+
+1. **Host isolation happened** — a physical assertion attested by the operator; SEM does not verify it remotely.
+2. **Isolation authoritatively confirmed** — SEM accepted the append-only resolution record; the event proves exactly this fact and nothing more.
+3. **AI-PM accepted the disposition** — AI-PM's own durable projection state (`host_isolated` + `host_isolation_disposition_id`); its ACK proves receipt, not agreement.
+4. **Rebind is allowed** — an AI-PM decision over its projection (§7.2 case 9); never implied by the event.
+
+### Event semantics (normative for the schema branch)
+
+- Payload fields: `resolution_id`, `disposition` (`host_physically_isolated` | `inspection_inconclusive`), the exact fenced host tuple (`runner_id`, `runner_key_version`, `boot_id`, `supervisor_instance_id`), `binding_epoch` (the affected binding of THIS execution), optional `launch_id`/`containment_id` when the record lists them, `resolved_at`, optional `reason`. No process-exit, stop-fence or capacity-release fields; the schema rejects them.
+- AI-PM applies the resolution ONLY when: the envelope `execution_id` maps to its projection row, `payload.binding_epoch` equals the projection's current `binding_epoch`, and the fenced tuple equals the projection's current binding tuple exactly. A resolution for an older boot/key/supervisor or an older epoch can never match a newer binding — this is the anti-misuse rule.
+- `disposition = inspection_inconclusive` is recorded as an observation only: quarantine and reservation remain, no `host_isolated` transition, no rebind permission.
+- `disposition = host_physically_isolated` allows the AI-PM projection to record `host_isolated` with `host_isolation_disposition_id = resolution_id`; it does NOT release capacity (SEM keeps old-host capacity unschedulable until fresh re-enrollment) and does NOT authorize a replacement business attempt (new attempts are new execution_ids under AI-PM policy).
+- Duplicate delivery: the standard Inbox identity deduplicates the event. A second, different `resolution_id` for the same epoch updates the reference without regressing state; byte-identical resolution_id reuse on the SEM side is idempotent by D-03.
+- Ordering and loss: standard at-least-once replay plus the per-execution contiguous cursor. AI-PM cannot reach the rebind branch before the resolution event is durably received (fail-closed); if the event is lost, SEM replays it.
+
+### Machine-readable baseline (this branch)
+
+- `json-schema/platform-sem-v1.schema.yaml`: seventh event branch `HostIsolationResolutionAppliedEvent` + payload with the D-03 disposition enum.
+- `tests/protocol/fixtures/payload-fixtures-v1.json`: positive `host_physically_isolated` fixture (with launch/containment/reason).
+- Validator: rejects missing `resolution_id`/`binding_epoch`, non-D-03 disposition values, leaked process-exit/stop-fence/capacity fields, epoch 0, empty boot_id; accepts `inspection_inconclusive`; direction-confusion coverage applies.
+- D04 matrix: §4.6 cases H108..H113.
+
+### OPEN items (explicitly not decided this round)
+
+1. Whether SEM must additionally publish a host-scoped (non-execution-scoped) notification of `fenced_pending_recovery` capacity state to AI-PM for capacity accounting. AI-PM's current projection is execution-scoped and needs no such event; SEM's own ledger covers admission. Decision deferred.
+2. Whether AI-PM should expose an operator-facing surface for `inspection_inconclusive` resolutions (business/UI policy, not protocol).
+3. Whether a future AI-PM→SEM acknowledgement of accepted dispositions is needed beyond the standard signed callback ACK. Current evidence: the signed ACK plus durable projection suffice; deferred.
+4. Runtime event production (SEM operator resolution service, event emission wiring) is NOT IMPLEMENTED and remains a D-03 runtime item.

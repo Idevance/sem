@@ -125,6 +125,88 @@ unbound_with_runner = json.loads(json.dumps(unbound_release))
 unbound_with_runner["payload"]["runner_id"] = "55555555-5555-4555-8555-555555555555"
 expect_invalid(platform_validator, unbound_with_runner, "unbound release fabricating a Runner identity")
 
+# R2-01 negatives: stop_policy is branch-conditional, not a common required field.
+unbound_with_stop = json.loads(json.dumps(unbound_release))
+unbound_with_stop["payload"]["stop_policy"] = {"mode": "force", "grace_period_seconds": 0}
+expect_invalid(platform_validator, unbound_with_stop, "unbound release carrying stop_policy")
+bound_without_stop = json.loads(json.dumps(bound_release))
+del bound_without_stop["payload"]["stop_policy"]
+expect_invalid(platform_validator, bound_without_stop, "bound release missing stop_policy")
+bound_bad_stop_mode = json.loads(json.dumps(bound_release))
+bound_bad_stop_mode["payload"]["stop_policy"]["mode"] = "eventually"
+expect_invalid(platform_validator, bound_bad_stop_mode, "bound release with illegal stop mode")
+bound_bad_grace = json.loads(json.dumps(bound_release))
+bound_bad_grace["payload"]["stop_policy"]["grace_period_seconds"] = -1
+expect_invalid(platform_validator, bound_bad_grace, "bound release with negative grace period")
+unbound_unknown_binding_field = json.loads(json.dumps(unbound_release))
+unbound_unknown_binding_field["payload"]["expected_binding"] = {"state": "unbound", "hint": "x"}
+expect_invalid(platform_validator, unbound_unknown_binding_field, "expected_binding with unknown member")
+bound_unknown_binding_field = json.loads(json.dumps(bound_release))
+bound_unknown_binding_field["payload"]["expected_binding"] = {"state": "bound", "binding_epoch": 1, "note": "x"}
+expect_invalid(platform_validator, bound_unknown_binding_field, "bound expected_binding with unknown member")
+release_unknown_top = json.loads(json.dumps(bound_release))
+release_unknown_top["payload"]["supervisor_instance_id"] = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+expect_invalid(platform_validator, release_unknown_top, "release request carrying a Runner/process field")
+
+# R2-02: BINDING_ALREADY_ESTABLISHED conditional error contract.
+error_schema = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    **platform_schema["$defs"]["ProtocolErrorEnvelope"],
+}
+error_validator = Draft202012Validator(error_schema, format_checker=FORMAT)
+binding_error_base = {
+    "error": {
+        "code": "BINDING_ALREADY_ESTABLISHED",
+        "class": "conflict",
+        "retryable": False,
+        "detail": "dispatch won against the unbound release",
+        "execution_id": "22222222-2222-4222-8222-222222222222",
+        "binding_epoch": 1,
+    }
+}
+expect_valid(error_validator, binding_error_base, "BINDING_ALREADY_ESTABLISHED with epoch 1")
+binding_epoch_seven = json.loads(json.dumps(binding_error_base))
+binding_epoch_seven["error"]["binding_epoch"] = 7
+expect_valid(error_validator, binding_epoch_seven, "BINDING_ALREADY_ESTABLISHED with epoch > 1")
+plain_error = {
+    "error": {
+        "code": "EVENT_SEQUENCE_GAP",
+        "class": "conflict",
+        "retryable": True,
+        "retry_after_ms": 250,
+        "detail": "gap",
+        "execution_id": "11111111-1111-4111-8111-111111111111",
+        "expected_sequence": 5,
+    }
+}
+expect_valid(error_validator, plain_error, "ordinary error without binding_epoch")
+binding_missing_epoch = json.loads(json.dumps(binding_error_base))
+binding_missing_epoch["error"].pop("binding_epoch")
+expect_invalid(error_validator, binding_missing_epoch, "BINDING_ALREADY_ESTABLISHED missing binding_epoch")
+binding_missing_execution = json.loads(json.dumps(binding_error_base))
+binding_missing_execution["error"].pop("execution_id")
+expect_invalid(error_validator, binding_missing_execution, "BINDING_ALREADY_ESTABLISHED missing execution_id")
+binding_zero_epoch = json.loads(json.dumps(binding_error_base))
+binding_zero_epoch["error"]["binding_epoch"] = 0
+expect_invalid(error_validator, binding_zero_epoch, "BINDING_ALREADY_ESTABLISHED with epoch 0")
+binding_wrong_class = json.loads(json.dumps(binding_error_base))
+binding_wrong_class["error"]["class"] = "transient"
+expect_invalid(error_validator, binding_wrong_class, "BINDING_ALREADY_ESTABLISHED with wrong class")
+binding_retryable = json.loads(json.dumps(binding_error_base))
+binding_retryable["error"]["retryable"] = True
+expect_invalid(error_validator, binding_retryable, "BINDING_ALREADY_ESTABLISHED with retryable=true")
+forged_epoch_error = json.loads(json.dumps(plain_error))
+forged_epoch_error["error"]["binding_epoch"] = 1
+expect_invalid(error_validator, forged_epoch_error, "non-BINDING error fabricating binding_epoch")
+forged_zero_epoch_error = json.loads(json.dumps(plain_error))
+forged_zero_epoch_error["error"]["binding_epoch"] = 0
+expect_invalid(error_validator, forged_zero_epoch_error, "non-BINDING error with zero epoch placeholder")
+
+# Fixtures carry the same positives so CI exercises the committed file, not only
+# in-memory objects built here.
+for item in data.get("protocol_errors", []):
+    expect_valid(error_validator, item, f"protocol error fixture {item['error']['code']}")
+
 # Release acceptance response must expose the release_disposition outcome.
 release_acceptance_schema = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -209,6 +291,43 @@ for leaked_field, leaked_value in (
     unbound_leak = json.loads(json.dumps(unbound_event))
     unbound_leak["payload"][leaked_field] = leaked_value
     expect_invalid(platform_validator, unbound_leak, f"unbound release event carrying {leaked_field}")
+
+# R2-05: the host-isolation resolution event must reference the D-03 record,
+# stay process-exit-free, and reject malformed identity.
+resolution_event = next(
+    item for item in data["sem_events"]
+    if item["event_type"] == "execution.host_isolation_resolution_applied"
+)
+resolution_missing_id = json.loads(json.dumps(resolution_event))
+del resolution_missing_id["payload"]["resolution_id"]
+expect_invalid(platform_validator, resolution_missing_id, "host-isolation resolution without resolution_id")
+resolution_missing_epoch = json.loads(json.dumps(resolution_event))
+del resolution_missing_epoch["payload"]["binding_epoch"]
+expect_invalid(platform_validator, resolution_missing_epoch, "host-isolation resolution without binding_epoch")
+resolution_bad_disposition = json.loads(json.dumps(resolution_event))
+resolution_bad_disposition["payload"]["disposition"] = "release_uncertain"
+expect_invalid(platform_validator, resolution_bad_disposition, "host-isolation resolution with non-D-03 disposition")
+resolution_inconclusive = json.loads(json.dumps(resolution_event))
+resolution_inconclusive["payload"]["disposition"] = "inspection_inconclusive"
+resolution_inconclusive["payload"].pop("launch_id", None)
+resolution_inconclusive["payload"].pop("containment_id", None)
+expect_valid(platform_validator, resolution_inconclusive, "host-isolation inspection_inconclusive resolution")
+for leaked_field, leaked_value in (
+    ("stop_fence_id", "dddddddd-dddd-4ddd-8ddd-dddddddddddd"),
+    ("process_exit_evidence_id", "cccccccc-cccc-4ccc-8ccc-cccccccccccc"),
+    ("exit_code", 0),
+    ("dispatch_fence_id", "99999999-9999-4999-8999-999999999996"),
+    ("reservation_retained", True),
+):
+    resolution_leak = json.loads(json.dumps(resolution_event))
+    resolution_leak["payload"][leaked_field] = leaked_value
+    expect_invalid(platform_validator, resolution_leak, f"host-isolation resolution carrying {leaked_field}")
+resolution_zero_epoch = json.loads(json.dumps(resolution_event))
+resolution_zero_epoch["payload"]["binding_epoch"] = 0
+expect_invalid(platform_validator, resolution_zero_epoch, "host-isolation resolution with binding_epoch 0")
+resolution_empty_boot = json.loads(json.dumps(resolution_event))
+resolution_empty_boot["payload"]["boot_id"] = ""
+expect_invalid(platform_validator, resolution_empty_boot, "host-isolation resolution with empty boot_id")
 
 # Direction confusion: WSS frames are not SEM callback events and vice versa.
 for runner_item in data["runner_messages"]:

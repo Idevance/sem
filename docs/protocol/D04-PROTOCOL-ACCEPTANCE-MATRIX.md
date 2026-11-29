@@ -95,13 +95,14 @@ The deterministic TEST-ONLY vectors live in [crypto-vectors-v1.json](../../tests
 
 ### 2.3 Executable payload-schema fixture coverage
 
-[Payload fixtures](../../tests/protocol/fixtures/payload-fixtures-v1.json) and [their validator](../../scripts/validate_sem_payload_fixtures.py) cover every current strict payload branch. The suite now contains 31 valid examples (20 Runner WSS messages covering 19 message types, 3 Platform requests — execution request, bound release and unbound release — and 8 SEM infrastructure events covering all six event types plus exited and unknown-exit process observations). For each example it asserts rejection of an unknown top-level field, an unknown payload field and an empty payload missing required fields: 93 baseline negative mutations. Dedicated validator cases add tagged-release, sixth-event, release-acceptance, ACK-alias and direction-confusion assertions (see §2.5). These are distinct from the scenario-level acceptance requirements below.
+[Payload fixtures](../../tests/protocol/fixtures/payload-fixtures-v1.json) and [their validator](../../scripts/validate_sem_payload_fixtures.py) cover every current strict payload branch. The suite now contains 32 valid examples (20 Runner WSS messages covering 19 message types, 3 Platform requests — execution request, bound release and unbound release — and 9 SEM infrastructure events covering all seven event types plus exited and unknown-exit process observations) plus 3 structured protocol-error examples. For each payload example it asserts rejection of an unknown top-level field, an unknown payload field and an empty payload missing required fields: 96 baseline negative mutations. Dedicated validator cases add tagged-release, sixth-event, host-isolation-resolution, conditional-error, release-acceptance, ACK-alias and direction-confusion assertions (see §2.5). These are distinct from the scenario-level acceptance requirements below.
 
 | Fixture group | Positive examples | Negative mutations | Coverage |
 |---|---:|---:|---|
 | Runner WSS application messages | 20 (19 types) | 60 + journal/ACK specials | Every post-handshake message type, including signal-terminated process exit |
 | Platform HTTP requests | 3 | 9 + tagged-release specials | Execution request, bound release, unbound release |
-| SEM infrastructure events | 8 | 24 + tombstone-leak specials | All six event types plus exited and unknown-exit process observations |
+| SEM infrastructure events | 9 | 27 + tombstone/resolution-leak specials | All seven event types plus exited and unknown-exit process observations |
+| Structured protocol errors | 3 | 7 conditional cases (validator-constructed + fixtures) | BINDING_ALREADY_ESTABLISHED conditional contract (§2.5 D04-F14..F23) |
 
 ### 2.5 Tagged release, sixth event, ACK-alias and direction-confusion validator cases
 
@@ -119,6 +120,20 @@ Enforced by [validate_sem_payload_fixtures.py](../../scripts/validate_sem_payloa
 | D04-F08 | ACK echoes WSS `message_sequence` or Runner `journal_id` | Schema rejects; the ACK echoes `execution_event_sequence` only |
 | D04-F09 | Runner WSS frame validated against the SEM callback schema (any message type) | Schema rejects; wrong event direction |
 | D04-F10 | SEM infrastructure event validated against the Runner WSS schema (any event type) | Schema rejects; wrong event direction |
+| D04-F11 | Unbound release request carries `stop_policy` (R2-01) | Schema rejects; the unbound branch forbids stop semantics |
+| D04-F12 | Bound release request lacks `stop_policy` (R2-01) | Schema rejects; the bound branch requires it |
+| D04-F13 | `expected_binding` carries an unknown member, or the release request carries a Runner/process field (R2-01) | Schema rejects; both branches are additionalProperties:false |
+| D04-F14 | `BINDING_ALREADY_ESTABLISHED` with `binding_epoch=1` (R2-02) | Schema accepts; class pinned `conflict`, `retryable=false` |
+| D04-F15 | `BINDING_ALREADY_ESTABLISHED` with `binding_epoch>1` (R2-02) | Schema accepts |
+| D04-F16 | Ordinary error (e.g. `EVENT_SEQUENCE_GAP`) without `binding_epoch` (R2-02) | Schema accepts; no epoch may be fabricated |
+| D04-F17 | `BINDING_ALREADY_ESTABLISHED` missing `binding_epoch` (R2-02) | Schema rejects |
+| D04-F18 | `BINDING_ALREADY_ESTABLISHED` missing `execution_id` (R2-02) | Schema rejects |
+| D04-F19 | `BINDING_ALREADY_ESTABLISHED` with `binding_epoch=0` (R2-02) | Schema rejects; zero is never a placeholder |
+| D04-F20 | `BINDING_ALREADY_ESTABLISHED` with `class` other than `conflict` (R2-02) | Schema rejects |
+| D04-F21 | `BINDING_ALREADY_ESTABLISHED` with `retryable=true` (R2-02) | Schema rejects |
+| D04-F22 | Non-BINDING error carrying `binding_epoch` (R2-02) | Schema rejects; epoch is exclusive to BINDING_ALREADY_ESTABLISHED |
+| D04-F23 | Non-BINDING error carrying `binding_epoch=0` (R2-02) | Schema rejects |
+| D04-F24 | Host-isolation resolution event missing `resolution_id`/`binding_epoch`, non-D-03 disposition value, epoch 0, empty `boot_id`, or carrying process-exit/stop-fence/capacity fields (R2-05) | Schema rejects; see §4.6 for scenario-level cases |
 
 ## 3. Runner↔SEM WSS contract cases
 
@@ -220,7 +235,7 @@ Enforced by [validate_sem_payload_fixtures.py](../../scripts/validate_sem_payloa
 
 1. HTTP request authentication/signature algorithm, canonicalization, timestamp/nonce replay window, key ID and rotation.
 2. Exact endpoint ownership and route prefix alignment with the AI-PM server; callback URL registration and delivery authentication.
-3. Complete event payload schemas for binding, delivery status, process observation, release status, uncertainty and the unbound-release tombstone: **schema branches exist as of 2026-11-28**; runtime event production and bilateral live callback interop remain open.
+3. Complete event payload schemas for binding, delivery status, process observation, release status, uncertainty, the unbound-release tombstone and the host-isolation resolution reference: **seven schema branches exist as of 2026-11-29**; runtime event production and bilateral live callback interop remain open.
 4. WSS challenge transcript candidate (Ed25519 + JCS domain-separated bytes) requires ratification, signature test vectors, challenge TTL and key-rotation overlap.
 5. Full payload definitions for every WSS message, including replay snapshot, health probe/report, admission changes and release-applied evidence.
 6. Exact event-journal ACK/cursor request and response, retention, compaction and recovery behavior.
@@ -384,3 +399,18 @@ These cases define response-authentication classes only. They do not close D-04 
 | D04-H100 | new AI-PM attempt uses a new execution_id after old released_unbound | New execution is independent; old tombstone remains scoped to old execution_id |
 
 **Case-ID integrity note (updated 2026-11-28):** The matrix contained a duplicated D04-H41..H46 block: the earlier IDs belong to HTTP cryptographic vectors, while the later six rows cover infrastructure identity/evidence validation. The latter rows are now uniquely numbered D04-H101..H106. D04-H89..H100 are the release-fence and unbound-release additions. D04-H48..H51 are now assigned to direction-confusion, three-sequence-namespace, duplicate-event-id and duplicate-sequence cases; D04-H107 covers illegal cross-event state transitions. All H-case identifiers are unique. Do not describe the H identifiers as contiguous.
+
+### 4.6 Host-isolation resolution event cases (R2-05; schema + harness level)
+
+The seventh event `execution.host_isolation_resolution_applied` references the D-03 append-only resolution record (protocol §7.3). One event per affected execution binding; the same `resolution_id` is shared across a multi-execution resolution.
+
+| ID | Scenario | Expected result |
+|---|---|---|
+| D04-H108 | SEM emits the resolution event per affected execution with `disposition=host_physically_isolated` and the exact fenced tuple (runner_id, key version, boot_id, supervisor_instance_id) + `binding_epoch` | AI-PM records `host_isolated` with `host_isolation_disposition_id=resolution_id` ONLY on exact execution+epoch+tuple match; the event itself is not process-exit evidence and releases no capacity |
+| D04-H109 | A resolution names an older boot/key/supervisor or an older `binding_epoch` than the projection's current binding | AI-PM must not apply it to the newer binding; the anti-misuse tuple match rejects; observation recorded, projection unchanged |
+| D04-H110 | `disposition=inspection_inconclusive` resolution event | Observation only; quarantine and reservations remain; no `host_isolated` transition; no rebind permission |
+| D04-H111 | Duplicate resolution event delivery (same event_id or a second resolution_id for the same epoch) | Inbox dedupe ACKs the exact duplicate without rewriting the projection; a different resolution_id updates the reference without regressing state; rebind permission remains an AI-PM decision |
+| D04-H112 | Resolution event lost/arrives late relative to a rebind attempt | Fail-closed: AI-PM cannot take the §7.2 case-9 rebind branch before the resolution event is durably received; SEM replays the event at-least-once until ACKed |
+| D04-H113 | Anyone other than an operator with `runner.quarantine.resolve` attempts to create a resolution (Runner, project user, AI-PM agent) | SEM-side rejection without state change (D-03); AI-PM treats any event referencing a nonexistent/inalid resolution as quarantined integrity failure |
+
+**Status:** schema branches, fixtures and validator coverage are SCHEMA VALIDATED (CI); the scenario-level AI-PM application cases are contract requirements exercised by the ai-pm harness (DISPOSITION cases); SEM-side operator-resolution runtime is RUNTIME NOT IMPLEMENTED.
