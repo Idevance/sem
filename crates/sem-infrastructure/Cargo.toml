@@ -10,6 +10,17 @@ axum.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+sqlx.workspace = true
+url.workspace = true
+cognivance-sem-sdk.workspace = true
+cognivance-sem-protocol.workspace = true
 sem-application = { path = "../sem-application" }
 sem-domain = { path = "../sem-domain" }
 sem-protocol = { path = "../sem-protocol" }
+
+[dev-dependencies]
+sqlx = { workspace = true }
+tokio.workspace = true

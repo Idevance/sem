@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["apps/sem-server", "crates/sem-domain", "crates/sem-protocol", "crates/sem-application", "crates/sem-infrastructure"]
+# sdks/rust 是独立 workspace（自有 MSRV 锁文件与发布管线）；path 依赖其 crate
+# 时必须 exclude，否则其 workspace=true 继承会被错误解析到本根。
+exclude = ["sdks"]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,3 +22,10 @@ uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 async-trait = "0.1"
 thiserror = "2"
+url = "2"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-native-tls", "postgres", "migrate", "macros", "uuid", "chrono", "json"] }
+# 平台↔SEM 契约与 D-04 签名原语：与 SDK 同源（path 引用，含未发布的服务端
+# 验签/响应签名器；SDK 下次发版随 0.2.0 对齐）。exclude 的子树按外部 crate
+# 对待：path 依赖必须带 version。
+cognivance-sem-sdk = { path = "sdks/rust/crates/cognivance-sem-sdk", version = "0.1.0" }
+cognivance-sem-protocol = { path = "sdks/rust/crates/cognivance-sem-protocol", version = "0.1.0" }
