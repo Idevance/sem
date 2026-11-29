@@ -1,7 +1,10 @@
 $schema: https://json-schema.org/draft/2020-12/schema
 $id: https://schemas.internal.example/sem/platform/v1/message.schema.json
 title: Platform–SEM HTTP message schemas
-description: Draft JSON Schema definitions for Platform requests and SEM infrastructure events.
+description: >-
+  Draft request and infrastructure-event schemas. Event payloads are
+  discriminated by event_type and intentionally contain no Cognivance business
+  Task/Requirement/Approval status fields.
 oneOf:
   - $ref: '#/$defs/ExecutionRequestedEnvelope'
   - $ref: '#/$defs/ExecutionReleaseRequestedEnvelope'
@@ -12,7 +15,7 @@ $defs:
     required: [message_id, request_id, schema_version, message_type, occurred_at, payload]
     properties:
       message_id: { type: string, format: uuid }
-      request_id: { type: string, format: uuid }
+      request_id: { type: string, format: uuid, pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' }
       schema_version: { const: 1 }
       message_type: { type: string }
       occurred_at: { type: string, format: date-time }
@@ -43,7 +46,7 @@ $defs:
         type: object
         required: [capabilities, supervision_mode]
         properties:
-          capabilities: { type: array, items: { type: string }, uniqueItems: true }
+          capabilities: { type: array, items: { type: string, minLength: 1 }, uniqueItems: true }
           supervision_mode: { enum: [unattended, supervised] }
         additionalProperties: false
     additionalProperties: false
@@ -55,12 +58,45 @@ $defs:
           message_type: { const: execution.release_requested }
           payload: { $ref: '#/$defs/ExecutionReleaseRequest' }
   ExecutionReleaseRequest:
+    oneOf:
+      - $ref: '#/$defs/UnboundReleaseRequest'
+      - $ref: '#/$defs/BoundReleaseRequest'
+  UnboundReleaseRequest:
     type: object
-    required: [execution_id, release_id, expected_binding_epoch, stop_policy]
+    description: >-
+      Cancels an accepted execution that AI-PM asserts has no Runner binding.
+      No Runner process exists, so a stop policy is meaningless and forbidden:
+      stop_policy, binding_epoch and any Runner/process identity are rejected
+      by additionalProperties:false. The strict top-level shape is the
+      authority; no optional/ambiguous combination is accepted.
+    required: [execution_id, release_id, expected_binding]
     properties:
       execution_id: { type: string, format: uuid }
       release_id: { type: string, format: uuid }
-      expected_binding_epoch: { type: integer, minimum: 1 }
+      expected_binding:
+        type: object
+        required: [state]
+        properties:
+          state: { const: unbound }
+        additionalProperties: false
+    additionalProperties: false
+  BoundReleaseRequest:
+    type: object
+    description: >-
+      Releases a known binding. Requires the exact binding_epoch fence and a
+      well-formed stop policy; a missing or invalid stop policy invalidates
+      the request.
+    required: [execution_id, release_id, expected_binding, stop_policy]
+    properties:
+      execution_id: { type: string, format: uuid }
+      release_id: { type: string, format: uuid }
+      expected_binding:
+        type: object
+        required: [state, binding_epoch]
+        properties:
+          state: { const: bound }
+          binding_epoch: { type: integer, minimum: 1 }
+        additionalProperties: false
       stop_policy:
         type: object
         required: [mode, grace_period_seconds]
@@ -70,44 +106,344 @@ $defs:
         additionalProperties: false
     additionalProperties: false
   SemInfrastructureEventEnvelope:
+    oneOf:
+      - $ref: '#/$defs/BindingEstablishedEvent'
+      - $ref: '#/$defs/DeliveryStatusEvent'
+      - $ref: '#/$defs/ProcessObservedEvent'
+      - $ref: '#/$defs/ReleaseStatusEvent'
+      - $ref: '#/$defs/InfrastructureUncertainEvent'
+      - $ref: '#/$defs/UnboundReleaseAppliedEvent'
+      - $ref: '#/$defs/HostIsolationResolutionAppliedEvent'
+  EventBase:
     type: object
-    required: [event_id, event_type, schema_version, occurred_at, event_sequence, journal_id, payload]
+    required: [event_id, schema_version, occurred_at, execution_id, execution_event_sequence, payload]
     properties:
-      event_id: { type: string, format: uuid }
-      event_type: { enum: [execution.binding_established, execution.delivery_status, harness.process_observed, execution.release_status, execution.infrastructure_uncertain] }
+      event_id: { type: string, format: uuid, pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' }
+      event_type: { enum: [execution.binding_established, execution.delivery_status, harness.process_observed, execution.release_status, execution.infrastructure_uncertain, execution.unbound_release_applied, execution.host_isolation_resolution_applied] }
       schema_version: { const: 1 }
       occurred_at: { type: string, format: date-time }
-      event_sequence: { type: integer, minimum: 1 }
-      journal_id: { type: string, format: uuid }
+      execution_id: { type: string, format: uuid }
+      execution_event_sequence: { type: integer, minimum: 1 }
       correlation_id: { type: string, format: uuid }
-      payload: { type: object, minProperties: 1 }
+      payload: { type: object }
+    additionalProperties: false
+  BindingEstablishedEvent:
+    allOf:
+      - $ref: '#/$defs/EventBase'
+      - type: object
+        required: [event_type]
+        properties:
+          event_type: { const: execution.binding_established }
+          payload: { $ref: '#/$defs/BindingEstablishedPayload' }
+  BindingEstablishedPayload:
+    type: object
+    required: [binding_epoch, runner, delivery_id, reserved_capacity, established_at]
+    properties:
+      binding_epoch: { type: integer, minimum: 1 }
+      runner:
+        type: object
+        required: [runner_id, runner_key_version, boot_id, supervisor_instance_id]
+        properties:
+          runner_id: { type: string, format: uuid }
+          runner_key_version: { type: integer, minimum: 1 }
+          boot_id: { type: string, minLength: 1 }
+          supervisor_instance_id: { type: string, format: uuid }
+        additionalProperties: false
+      delivery_id: { type: string, format: uuid }
+      reserved_capacity:
+        type: object
+        required: [cpu_millicores, memory_bytes, workspace_bytes]
+        properties:
+          cpu_millicores: { type: integer, minimum: 0 }
+          memory_bytes: { type: integer, minimum: 0 }
+          workspace_bytes: { type: integer, minimum: 0 }
+        additionalProperties: false
+      established_at: { type: string, format: date-time }
+    additionalProperties: false
+  DeliveryStatusEvent:
+    allOf:
+      - $ref: '#/$defs/EventBase'
+      - type: object
+        required: [event_type]
+        properties:
+          event_type: { const: execution.delivery_status }
+          payload: { $ref: '#/$defs/DeliveryStatusPayload' }
+  DeliveryStatusPayload:
+    type: object
+    required: [delivery_id, binding_epoch, runner_id, runner_key_version, boot_id, supervisor_instance_id, delivery_state, observed_at]
+    properties:
+      delivery_id: { type: string, format: uuid }
+      binding_epoch: { type: integer, minimum: 1 }
+      runner_id: { type: string, format: uuid }
+      runner_key_version: { type: integer, minimum: 1 }
+      boot_id: { type: string, minLength: 1 }
+      supervisor_instance_id: { type: string, format: uuid }
+      delivery_state: { enum: [queued, sent, durably_received, delivery_failed, delivery_uncertain] }
+      supervisor_receipt_id: { type: string, format: uuid }
+      failure_code: { type: string, maxLength: 64 }
+      observed_at: { type: string, format: date-time }
+    additionalProperties: false
+  ProcessObservedEvent:
+    allOf:
+      - $ref: '#/$defs/EventBase'
+      - type: object
+        required: [event_type]
+        properties:
+          event_type: { const: harness.process_observed }
+          payload: { $ref: '#/$defs/ProcessObservedPayload' }
+  ProcessObservedPayload:
+    type: object
+    required: [binding_epoch, runner_id, runner_key_version, boot_id, supervisor_instance_id, launch_id, containment_id, observation, observed_at]
+    properties:
+      binding_epoch: { type: integer, minimum: 1 }
+      runner_id: { type: string, format: uuid }
+      runner_key_version: { type: integer, minimum: 1 }
+      boot_id: { type: string, minLength: 1 }
+      supervisor_instance_id: { type: string, format: uuid }
+      launch_id: { type: string, format: uuid }
+      containment_id: { type: string, minLength: 1 }
+      observation:
+        enum: [starting, started, start_failed, exited, exit_status_unknown]
+      process_identity:
+        type: object
+        required: [pid, process_start_identity, cgroup_path, systemd_invocation_id]
+        properties:
+          pid: { type: integer, minimum: 1 }
+          process_start_identity: { type: string, minLength: 1 }
+          cgroup_path: { type: string, minLength: 1 }
+          systemd_invocation_id: { type: string, minLength: 1 }
+        additionalProperties: false
+      exit_evidence:
+        type: object
+        required: [evidence_id, cgroup_populated, systemd_invocation_id]
+        properties:
+          evidence_id: { type: string, format: uuid }
+          cgroup_populated: { const: 0 }
+          systemd_invocation_id: { type: string, minLength: 1 }
+          exit_code: { type: integer }
+          exit_signal: { type: integer, minimum: 1 }
+        additionalProperties: false
+      failure_code: { type: string, maxLength: 64 }
+      observed_at: { type: string, format: date-time }
+    allOf:
+      - if: { properties: { observation: { const: started } }, required: [observation] }
+        then: { required: [process_identity] }
+      - if: { properties: { observation: { const: exited } }, required: [observation] }
+        then:
+          required: [process_identity, exit_evidence]
+          properties:
+            exit_evidence:
+              oneOf:
+                - required: [exit_code]
+                  not: { required: [exit_signal] }
+                - required: [exit_signal]
+                  not: { required: [exit_code] }
+      - if: { properties: { observation: { const: exit_status_unknown } }, required: [observation] }
+        then:
+          required: [exit_evidence]
+          properties:
+            exit_evidence:
+              not:
+                anyOf:
+                  - required: [exit_code]
+                  - required: [exit_signal]
+      - if: { properties: { observation: { const: start_failed } }, required: [observation] }
+        then: { required: [failure_code] }
+    additionalProperties: false
+  ReleaseStatusEvent:
+    allOf:
+      - $ref: '#/$defs/EventBase'
+      - type: object
+        required: [event_type]
+        properties:
+          event_type: { const: execution.release_status }
+          payload: { $ref: '#/$defs/ReleaseStatusPayload' }
+  ReleaseStatusPayload:
+    type: object
+    required: [release_id, binding_epoch, runner_id, runner_key_version, boot_id, supervisor_instance_id, release_state, observed_at]
+    properties:
+      release_id: { type: string, format: uuid }
+      binding_epoch: { type: integer, minimum: 1 }
+      runner_id: { type: string, format: uuid }
+      runner_key_version: { type: integer, minimum: 1 }
+      boot_id: { type: string, minLength: 1 }
+      supervisor_instance_id: { type: string, format: uuid }
+      release_state: { enum: [requested, stop_fenced, termination_requested, process_exited, released, cleanup_failed, release_uncertain, stale_rejected] }
+      stop_fence_id: { type: string, format: uuid }
+      process_exit_evidence_id: { type: string, format: uuid }
+      observed_at: { type: string, format: date-time }
+      failure_code: { type: string, maxLength: 64 }
+    allOf:
+      - if:
+          properties:
+            release_state: { enum: [stop_fenced, termination_requested, process_exited, released, cleanup_failed] }
+          required: [release_state]
+        then: { required: [stop_fence_id] }
+      - if: { properties: { release_state: { const: process_exited } }, required: [release_state] }
+        then: { required: [process_exit_evidence_id] }
+    additionalProperties: false
+  InfrastructureUncertainEvent:
+    allOf:
+      - $ref: '#/$defs/EventBase'
+      - type: object
+        required: [event_type]
+        properties:
+          event_type: { const: execution.infrastructure_uncertain }
+          payload: { $ref: '#/$defs/InfrastructureUncertainPayload' }
+  InfrastructureUncertainPayload:
+    type: object
+    required: [binding_epoch, uncertainty_code, uncertainty_scope, runner_id, runner_key_version, boot_id, supervisor_instance_id, since, reconciliation_required, reservation_retained]
+    properties:
+      binding_epoch: { type: integer, minimum: 1 }
+      uncertainty_code: { enum: [wss_disconnected, heartbeat_stale, supervisor_unavailable, delivery_ack_unknown, process_state_unknown, host_unreachable, journal_gap, evidence_conflict] }
+      uncertainty_scope: { enum: [delivery, process, release, runner_host, event_stream] }
+      runner_id:
+        type: string
+        format: uuid
+        description: Last authenticated Runner identity for this binding; do not infer current host reachability from this field.
+      runner_key_version:
+        type: integer
+        minimum: 1
+        description: Key version used by the last authenticated Runner session associated with this binding.
+      boot_id:
+        type: string
+        minLength: 1
+        description: Last authenticated boot identity observed for this binding; when host_unreachable, this is historical identity, not a claim that the host is currently reporting.
+      supervisor_instance_id:
+        type: string
+        format: uuid
+        description: Last authenticated Supervisor instance associated with this binding; when supervisor_unavailable or host_unreachable, this is the last-known instance.
+      since: { type: string, format: date-time }
+      reconciliation_required: { const: true }
+      reservation_retained:
+        const: true
+        description: SEM MUST keep the durable capacity reservation held until authoritative reconciliation or a separately authorized terminal disposition.
+      operator_action_required: { type: boolean }
+      evidence_refs: { type: array, maxItems: 64, items: { type: string, minLength: 1 } }
+    additionalProperties: false
+  UnboundReleaseAppliedEvent:
+    allOf:
+      - $ref: '#/$defs/EventBase'
+      - type: object
+        required: [event_type]
+        properties:
+          event_type: { const: execution.unbound_release_applied }
+          payload: { $ref: '#/$defs/UnboundReleaseAppliedPayload' }
+  UnboundReleaseAppliedPayload:
+    type: object
+    description: >-
+      Sixth SEM-to-Platform infrastructure event. Emitted only when an
+      expected_binding=unbound release wins the SEM per-execution
+      dispatch/release sequencer before any Runner binding existed. It is a
+      permanent dispatch-fence tombstone for this execution_id: no Runner
+      assignment, requeue, or binding_epoch may follow for the same
+      execution_id. It intentionally carries no runner_id, runner_key_version,
+      boot_id, supervisor_instance_id, binding_epoch, delivery_id, stop_fence_id
+      or process-exit evidence: none of those facts exist for an unbound
+      execution and none may be fabricated. It does not imply that any process
+      exited, because no process was ever started under this contract.
+    required: [release_id, dispatch_fence_id, disposition, applied_at]
+    properties:
+      release_id: { type: string, format: uuid }
+      dispatch_fence_id: { type: string, format: uuid }
+      disposition: { const: released_unbound }
+      applied_at: { type: string, format: date-time }
+    additionalProperties: false
+  HostIsolationResolutionAppliedEvent:
+    allOf:
+      - $ref: '#/$defs/EventBase'
+      - type: object
+        required: [event_type]
+        properties:
+          event_type: { const: execution.host_isolation_resolution_applied }
+          payload: { $ref: '#/$defs/HostIsolationResolutionAppliedPayload' }
+  HostIsolationResolutionAppliedPayload:
+    type: object
+    description: >-
+      Seventh SEM-to-Platform infrastructure event: authoritative notification
+      that an SEM operator with the dedicated runner.quarantine.resolve
+      capability recorded a durable, append-only host-isolation resolution
+      (D-03 audit record) and that this resolution is now the authorized
+      disposition reference for the affected execution binding. One event is
+      emitted per affected execution binding so it enters the per-execution
+      Inbox cursor contract; a resolution spanning several executions produces
+      one event per execution sharing the same resolution_id. This event is
+      NOT process-exit evidence, NOT a capacity release and NOT an AI-PM
+      rebind authorization by itself: it proves only that the resolution was
+      recorded and confirmed by SEM. Whether rebind is permitted remains an
+      AI-PM decision over its own projection. `launch_id`, `containment_id`
+      and `reason` are mandatory exact copies of the D-03 resolution record
+      fields for every disposition: the D-03 record always names the exact
+      affected launch/containment identity set and carries a non-empty
+      operator reason, so an incomplete copy is not a valid event.
+      inspection_inconclusive must never clear quarantine and never
+      authorizes rebind.
+    required: [resolution_id, disposition, runner_id, runner_key_version, boot_id, supervisor_instance_id, binding_epoch, launch_id, containment_id, resolved_at, reason]
+    properties:
+      resolution_id: { type: string, format: uuid }
+      disposition: { enum: [host_physically_isolated, inspection_inconclusive] }
+      runner_id: { type: string, format: uuid }
+      runner_key_version: { type: integer, minimum: 1 }
+      boot_id:
+        type: string
+        minLength: 1
+        description: The exact host boot incarnation the resolution fences; a newer boot or a different Runner identity never matches.
+      supervisor_instance_id: { type: string, format: uuid }
+      binding_epoch:
+        type: integer
+        minimum: 1
+        description: The exact affected binding of THIS execution. AI-PM applies the resolution only when its projection binding_epoch equals this value.
+      launch_id: { type: string, format: uuid }
+      containment_id: { type: string, minLength: 1 }
+      resolved_at: { type: string, format: date-time }
+      reason:
+        type: string
+        minLength: 1
+        maxLength: 512
+        description: Non-empty operator attestation reason copied from the D-03 resolution record.
     additionalProperties: false
   ExecutionAcceptanceEnvelope:
     type: object
     required: [message_id, request_id, execution_id, acceptance, accepted_at]
     properties:
       message_id: { type: string, format: uuid }
-      request_id: { type: string, format: uuid }
+      request_id: { type: string, format: uuid, pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' }
       execution_id: { type: string, format: uuid }
       acceptance: { enum: [accepted, duplicate] }
       accepted_at: { type: string, format: date-time }
     additionalProperties: false
   ReleaseAcceptanceEnvelope:
     type: object
-    required: [message_id, request_id, execution_id, release_id, acceptance, accepted_at]
+    required: [message_id, request_id, execution_id, release_id, acceptance, release_disposition, accepted_at]
     properties:
       message_id: { type: string, format: uuid }
-      request_id: { type: string, format: uuid }
+      request_id: { type: string, format: uuid, pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' }
       execution_id: { type: string, format: uuid }
       release_id: { type: string, format: uuid }
       acceptance: { enum: [accepted, duplicate] }
+      release_disposition:
+        enum: [bound_release_accepted, unbound_release_fenced]
+        description: >-
+          bound_release_accepted: the release linearized against an existing
+          binding (or a fenced bound release) and follows the normal
+          execution.release_status path. unbound_release_fenced: an
+          expected_binding=unbound release won the dispatch/release sequencer;
+          SEM persists the permanent dispatch fence and emits exactly one
+          execution.unbound_release_applied event. A duplicate response echoes
+          the original disposition. Dispatch-wins against an unbound release is
+          never a 202; it is 409 BINDING_ALREADY_ESTABLISHED with the actual
+          binding_epoch. An ambiguous linearization result is an uncertain-class
+          signed error, never a guessed disposition.
       accepted_at: { type: string, format: date-time }
     additionalProperties: false
   EventAcknowledgementEnvelope:
     type: object
-    required: [event_id, disposition, acknowledged_at]
+    required: [event_id, execution_id, execution_event_sequence, contiguous_through_sequence, disposition, acknowledged_at]
     properties:
-      event_id: { type: string, format: uuid }
+      event_id: { type: string, format: uuid, pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' }
+      execution_id: { type: string, format: uuid }
+      execution_event_sequence: { type: integer, minimum: 1 }
+      contiguous_through_sequence: { type: integer, minimum: 0 }
       disposition: { enum: [accepted, duplicate] }
       acknowledged_at: { type: string, format: date-time }
     additionalProperties: false
@@ -118,13 +454,41 @@ $defs:
       message_id: { type: string, format: uuid }
       in_reply_to: { type: string, format: uuid }
       error:
-        type: object
-        required: [code, class, retryable, detail]
-        properties:
-          code: { type: string }
-          class: { enum: [auth, protocol, conflict, admission, transient, uncertain, compatibility] }
-          retryable: { type: boolean }
-          retry_after_ms: { type: [integer, 'null'], minimum: 0 }
-          detail: { type: string, maxLength: 512 }
-        additionalProperties: false
+        allOf:
+          - type: object
+            required: [code, class, retryable, detail]
+            properties:
+              code: { type: string, minLength: 1, maxLength: 64 }
+              class: { enum: [auth, protocol, conflict, admission, transient, uncertain, compatibility] }
+              retryable: { type: boolean }
+              retry_after_ms: { type: [integer, 'null'], minimum: 0 }
+              detail: { type: string, maxLength: 512 }
+              execution_id: { type: string, format: uuid }
+              expected_sequence: { type: integer, minimum: 1 }
+              binding_epoch:
+                type: integer
+                minimum: 1
+                description: >-
+                  The actual current binding_epoch that won the dispatch/release
+                  sequencer against an expected_binding=unbound release. Only
+                  the 409 BINDING_ALREADY_ESTABLISHED error may carry it
+                  (conditional constraints below); AI-PM must reconcile and
+                  submit a normal bound release with this epoch. Epoch 0 is
+                  never a legal placeholder anywhere.
+            additionalProperties: false
+          - if:
+              properties:
+                code: { const: BINDING_ALREADY_ESTABLISHED }
+              required: [code]
+            then:
+              required: [execution_id, binding_epoch]
+              properties:
+                class: { const: conflict }
+                retryable: { const: false }
+                binding_epoch: { type: integer, minimum: 1 }
+          - if:
+              required: [binding_epoch]
+            then:
+              properties:
+                code: { const: BINDING_ALREADY_ESTABLISHED }
     additionalProperties: false

@@ -69,7 +69,7 @@ The review status remains **Changes Required**. These findings are not approved 
 
 ## 6. Evidence baseline and unresolved implementation contracts
 
-The schema audit is recorded in [sem-02e-schema-and-protocol-gap-register.md](./sem-02e-schema-and-protocol-gap-register.md), with concrete candidate physical contracts in [SEM-02F](./sem-02f-executable-physical-and-protocol-contracts.md): `human_intervention` discriminator, E6 typed anchors, `notification_recipient`, Task Barrier and Platform process registry. These proposals are not yet approved for migration.
+The schema audit is recorded in [sem-02e-schema-and-protocol-gap-register.md](https://github.com/luqizheng/ai-pm/blob/docs/sem-02e-architecture-convergence/docs/architecture/server-execution-management/sem-02e-schema-and-protocol-gap-register.md), with concrete candidate physical contracts in [SEM-02F](./sem-02f-executable-physical-and-protocol-contracts.md): `human_intervention` discriminator, E6 typed anchors, `notification_recipient`, Task Barrier and Platform process registry. These proposals are not yet approved for migration.
 
 The Platform active process-sequence fence is specified as a candidate in SEM-02F; it remains a P0 approval item until exact DDL, API schemas and lock ordering are reviewed.
 

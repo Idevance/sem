@@ -1,0 +1,31 @@
+use std::net::SocketAddr;
+
+use axum::{routing::get, Json, Router};
+use serde::Serialize;
+use tokio::net::TcpListener;
+
+use crate::execution_api;
+use crate::state::SemState;
+
+#[derive(Serialize)]
+struct Liveness {
+    status: &'static str,
+}
+
+async fn live() -> Json<Liveness> {
+    Json(Liveness { status: "alive" })
+}
+
+/// Starts the SEM HTTP process: liveness + the signed Platform↔SEM execution
+/// channel under `/internal/sem/v1`.
+pub async fn serve(
+    bind_addr: SocketAddr,
+    state: std::sync::Arc<SemState>,
+) -> Result<(), std::io::Error> {
+    let app = Router::new()
+        .route("/health/live", get(live))
+        .merge(execution_api::router(state));
+    let listener = TcpListener::bind(bind_addr).await?;
+    tracing::info!(%bind_addr, "SEM server listening");
+    axum::serve(listener, app).await
+}

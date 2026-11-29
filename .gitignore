@@ -1,0 +1,18 @@
+# Rust
+/target
+target/
+
+# Node
+node_modules/
+dist/
+
+# pnpm
+.pnpm-store/
+
+# 环境与日志
+.env
+.env.*
+!.env.example
+.pub.env
+*.log
+.DS_Store

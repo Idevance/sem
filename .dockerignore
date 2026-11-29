@@ -1,0 +1,7 @@
+target
+.git
+.env
+*.local.env
+.workbuddy
+docs
+node_modules

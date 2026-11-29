@@ -1,0 +1,79 @@
+name: SDKs
+
+on:
+  pull_request:
+    paths:
+      - "sdks/**"
+      - "docs/protocol/openapi/sem-ops-v1-draft.yaml"
+      - "docs/protocol/json-schema/sem-ops-v1.schema.yaml"
+      - ".github/workflows/sdks.yml"
+  push:
+    branches: [main]
+    paths:
+      - "sdks/**"
+      - "docs/protocol/openapi/sem-ops-v1-draft.yaml"
+      - "docs/protocol/json-schema/sem-ops-v1.schema.yaml"
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: rust (${{ matrix.toolchain }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable, "1.85"]
+    defaults:
+      run:
+        working-directory: sdks/rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sdks/rust
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  typescript:
+    name: typescript
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdks/typescript/ops-client
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm build
+      - run: pnpm test
+
+  contracts:
+    name: ops contract artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Lint the ops OpenAPI draft
+        run: npx @redocly/cli@1.27.1 lint docs/protocol/openapi/sem-ops-v1-draft.yaml --extends=spec
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate the ops JSON Schema and smoke instances
+        run: |
+          pip install "PyYAML==6.0.2" "jsonschema==4.23.0"
+          python scripts/validate_sem_ops_schema.py

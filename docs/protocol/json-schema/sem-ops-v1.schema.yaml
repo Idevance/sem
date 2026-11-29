@@ -1,0 +1,163 @@
+$schema: https://json-schema.org/draft/2020-12/schema
+$id: https://schemas.internal.example/sem/ops/v1/read.schema.json
+title: SEM Ops Read API response schemas
+description: >-
+  Draft JSON Schema definitions for the SEM ops read surface (frontend
+  display). Infrastructure facts only; no Claim/Lease/Run/Generation/HIR/Task
+  semantics. Status dimensions must never be collapsed into a single boolean;
+  display_summary is the only derived convenience value.
+$defs:
+  Problem:
+    type: object
+    required: [type, title, status]
+    properties:
+      type: { type: string, format: uri-reference }
+      title: { type: string, maxLength: 128 }
+      status: { type: integer, minimum: 400, maximum: 599 }
+      detail: { type: string, maxLength: 512 }
+      instance: { type: string, format: uri-reference }
+    additionalProperties: false
+  SemHealth:
+    type: object
+    required: [status, components, observed_at]
+    properties:
+      status: { enum: [alive, degraded] }
+      components:
+        type: array
+        minItems: 1
+        items:
+          type: object
+          required: [component, readiness]
+          properties:
+            component:
+              enum: [runner_gateway, session, dispatch, process, persistence, ops_api]
+            readiness: { enum: [ready, not_ready, unknown] }
+            detail: { type: string, maxLength: 256 }
+          additionalProperties: false
+      observed_at: { type: string, format: date-time }
+    additionalProperties: false
+  RunnerListResponse:
+    type: object
+    required: [runners]
+    properties:
+      runners:
+        type: array
+        items: { $ref: '#/$defs/RunnerSummary' }
+    additionalProperties: false
+  TransportState:
+    type: string
+    enum: [connected, disconnected]
+  LivenessState:
+    type: string
+    enum: [healthy, suspect, stale]
+  AdmissionState:
+    type: string
+    enum: [accepting, draining, disabled, quarantined]
+  CapacityState:
+    type: string
+    enum: [available, constrained, unknown]
+  DispatchEligibility:
+    type: object
+    required: [eligible]
+    properties:
+      eligible: { type: boolean }
+      reason: { type: string, maxLength: 256 }
+    additionalProperties: false
+  SupervisorState:
+    type: string
+    enum: [healthy, degraded, failed, unknown]
+  DisplaySummary:
+    type: string
+    enum: [online, offline, degraded]
+    description: online requires transport=connected AND liveness=healthy; never implies admission or capacity.
+  ResourceSnapshot:
+    type: object
+    required: [freshness]
+    properties:
+      freshness: { enum: [fresh, stale, unknown] }
+      observed_at: { type: [string, 'null'], format: date-time }
+      boot_id: { type: [string, 'null'], minLength: 1, maxLength: 128 }
+      sample_seq: { type: [integer, 'null'], minimum: 1 }
+      cpu:
+        type: object
+        required: [logical_cores]
+        properties:
+          logical_cores: { type: integer, minimum: 1 }
+          utilization_ratio: { type: [number, 'null'], minimum: 0, maximum: 1 }
+        additionalProperties: false
+      memory:
+        type: object
+        required: [total_bytes, available_bytes]
+        properties:
+          total_bytes: { type: [integer, 'null'], minimum: 0 }
+          available_bytes: { type: [integer, 'null'], minimum: 0 }
+        additionalProperties: false
+      workspace_volume:
+        type: object
+        required: [volume_id]
+        properties:
+          volume_id: { type: [string, 'null'], maxLength: 128 }
+          total_bytes: { type: [integer, 'null'], minimum: 0 }
+          available_bytes: { type: [integer, 'null'], minimum: 0 }
+          reserved_bytes: { type: [integer, 'null'], minimum: 0 }
+        additionalProperties: false
+      execution_capacity:
+        type: object
+        required: [max_concurrent, active, accepting]
+        properties:
+          max_concurrent: { type: [integer, 'null'], minimum: 0 }
+          active: { type: [integer, 'null'], minimum: 0 }
+          accepting: { type: [boolean, 'null'] }
+        additionalProperties: false
+    additionalProperties: false
+  # Property-group fragments: never served standalone (no own
+  # additionalProperties guard — the composites carry unevaluatedProperties).
+  RunnerIdentityAndConnection:
+    type: object
+    description: Property-group fragment; never served standalone.
+    required: [runner_id, transport, connection_epoch, supervision_mode, last_seen_at]
+    properties:
+      runner_id: { type: string, format: uuid }
+      device_id: { type: [string, 'null'], format: uuid }
+      connection_id: { type: [string, 'null'], format: uuid }
+      connection_epoch: { type: integer, minimum: 1 }
+      supervision_mode: { enum: [unattended, supervised] }
+      connected_at: { type: [string, 'null'], format: date-time }
+      last_seen_at: { type: string, format: date-time }
+      capabilities: { type: array, items: { type: string, maxLength: 64 }, uniqueItems: true }
+  RunnerStatusDimensions:
+    type: object
+    description: Property-group fragment; never served standalone.
+    required: [transport, liveness, admission, capacity, dispatch_eligibility, supervisor_state, display_summary]
+    properties:
+      transport: { $ref: '#/$defs/TransportState' }
+      liveness: { $ref: '#/$defs/LivenessState' }
+      admission: { $ref: '#/$defs/AdmissionState' }
+      capacity: { $ref: '#/$defs/CapacityState' }
+      dispatch_eligibility: { $ref: '#/$defs/DispatchEligibility' }
+      supervisor_state: { $ref: '#/$defs/SupervisorState' }
+      display_summary: { $ref: '#/$defs/DisplaySummary' }
+  RunnerSummary:
+    allOf:
+      - $ref: '#/$defs/RunnerIdentityAndConnection'
+      - $ref: '#/$defs/RunnerStatusDimensions'
+    unevaluatedProperties: false
+  ProcessRegistryState:
+    type: string
+    enum: [consistent, inconsistent, recovering, unknown]
+  RunnerDetail:
+    unevaluatedProperties: false
+    allOf:
+      - $ref: '#/$defs/RunnerIdentityAndConnection'
+      - $ref: '#/$defs/RunnerStatusDimensions'
+      - type: object
+        required: [resource_snapshot, active_execution_count]
+        properties:
+          resource_snapshot: { $ref: '#/$defs/ResourceSnapshot' }
+          active_execution_count: { type: integer, minimum: 0 }
+          process_registry_state: { $ref: '#/$defs/ProcessRegistryState' }
+oneOf:
+  - $ref: '#/$defs/SemHealth'
+  - $ref: '#/$defs/RunnerListResponse'
+  - $ref: '#/$defs/RunnerDetail'
+  - $ref: '#/$defs/Problem'
