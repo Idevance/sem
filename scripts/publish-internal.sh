@@ -40,7 +40,7 @@ KELLNR_INDEX="sparse+http://192.168.2.12:16444/api/v1/crates/"
 VERDACCIO_REGISTRY="http://192.168.2.12:14873/"
 DOCKER_REGISTRY_DOMAIN="zhcoder-docker-registry.com:8000"
 DOCKER_REGISTRY_IP="192.168.2.182:8000"
-DOCKER_REPO="cognivance-sem"
+DOCKER_REPO="${DOCKER_REPO:-cognivance-sem}"
 
 # ---------------------------------------------------------------------------
 # helpers
