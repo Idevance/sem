@@ -3,7 +3,7 @@ $id: https://schemas.internal.example/sem/platform/v1/message.schema.json
 title: Platform–SEM HTTP message schemas
 description: >-
   Draft request and infrastructure-event schemas. Event payloads are
-  discriminated by event_type and intentionally contain no AI-PM business
+  discriminated by event_type and intentionally contain no Cognivance business
   Task/Requirement/Approval status fields.
 oneOf:
   - $ref: '#/$defs/ExecutionRequestedEnvelope'
