@@ -11,7 +11,7 @@
 │  cognivance 后端  │ ──────────────────────────────────▶│     SEM      │
 │ (sem-sdk)   │   POST /internal/sem/v1/executions │  (PR#1 骨架)  │
 └─────────────┘   GET  /internal/sem/v1/executions └──────┬───────┘
-                                                          │ WSS cognivance.runner.v1
+                                                          │ WSS sem.runner.v1
 ┌─────────────┐  GET /ops/sem/v1/*(bearer JWT, 只读)      ▼
 │ ai-frontend │ ──────────────────────────────────▶ Runner
 │ (ops-client)│                                    (连接/心跳/资源)
