@@ -34,8 +34,6 @@ pub mod signing_api;
 pub use client::{
     ExecutionRead, GetExecutionRequest, ReleaseExecutionRequest, SemClient, SubmitExecutionRequest,
 };
-pub use config::{SemClientConfig, TransportSecurity};
-pub use error::{FencingConflict, SemSdkError};
 pub use cognivance_sem_protocol::{
     Acceptance, BoundReleaseRequest, ExecutionAcceptanceEnvelope, ExecutionReleaseRequest,
     ExecutionRequest, ExecutionSnapshotEnvelope, ExpectedBindingBound, ExpectedBindingUnbound,
@@ -43,6 +41,8 @@ pub use cognivance_sem_protocol::{
     ReleaseDisposition, RunnerRequirements, StopPolicy, StopPolicyMode, SupervisionMode,
     UnboundReleaseRequest, HTTP_API_VERSION,
 };
+pub use config::{SemClientConfig, TransportSecurity};
+pub use error::{FencingConflict, SemSdkError};
 pub use signing::{Ed25519RequestSigner, Ed25519ResponseVerifier, PeerKeyResolver, StaticPeerKeys};
 pub use signing_api::{HttpMessageSigner, HttpMessageVerifier};
 
