@@ -772,12 +772,19 @@ stateDiagram-v2
 - Duplicate delivery: the standard Inbox identity deduplicates the event. A second, different `resolution_id` for the same epoch updates the reference without regressing state; byte-identical resolution_id reuse on the SEM side is idempotent by D-03.
 - Ordering and loss: standard at-least-once replay plus the per-execution contiguous cursor. AI-PM cannot reach the rebind branch before the resolution event is durably received (fail-closed); if the event is lost, SEM replays it.
 
+### Emission ordering, envelope immutability and rejection semantics (R2-P1-FIX3; scheme A)
+
+- Sequence allocation: `execution_event_sequence` is assigned when the event is appended to the execution's durable SEM event stream (§13.8). The durable envelope is immutable from that moment: `event_id`, `execution_id`, `execution_event_sequence`, `event_type`, `payload`, `occurred_at` and `schema_version` all participate in the canonical envelope hash. Redelivery replays the byte-identical canonical envelope; re-emitting the same `event_id` with any changed hash-relevant field is a stream-history falsification, and AI-PM answers it with `409 IDEMPOTENCY_CONFLICT`.
+- Emission precondition (scheme A): SEM appends `execution.host_isolation_resolution_applied` with `disposition = host_physically_isolated` to an execution's stream ONLY after that execution's durable `harness.process_observed` (observation `started`) event exists and is ACK-contiguous for the same `binding_epoch`. This guarantees AI-PM's projection already carries the recorded launch/containment process identity when the resolution arrives, so the fail-closed identity match is decidable. The stream append order is FIFO over the execution's durable events; a resolution never jumps over a pending predecessor.
+- Unsatisfiable precondition: if the Runner never emitted `started` before the host was quarantined (host died between the Supervisor launch commit and the Runner observation), the precondition can never be met. In that case the D-03 resolution record remains the SEM-side append-only audit object and the per-execution event is NOT emitted: AI-PM's cursor is not blocked, the execution's projection stays `bound` (correct fail-closed state), capacity remains unschedulable under D-03, and business continuation uses NEW execution_ids (existing §7.3 rule). Emission of the resolution for such an execution is a SEM contract violation.
+- Rejection handling: a non-success AI-PM response (integrity rejection, identity mismatch, fail-closed identity unavailable) leaves the durable event un-ACKed at its sequence. The only legal retry is the byte-identical envelope; there is no sequence-mutation or payload-repair recovery path. A corrected D-03 disposition is a NEW superseding record (D-03) with a new `resolution_id` and therefore a new event/envelope at the next sequence. While an event stays un-ACKed, later events of the same execution are answered by AI-PM with `409 EVENT_SEQUENCE_GAP` — the contiguous cursor is the designed blocking mechanism and must not be bypassed.
+
 ### Machine-readable baseline (this branch)
 
 - `json-schema/platform-sem-v1.schema.yaml`: seventh event branch `HostIsolationResolutionAppliedEvent` + payload with the D-03 disposition enum.
 - `tests/protocol/fixtures/payload-fixtures-v1.json`: positive `host_physically_isolated` fixture (with launch/containment/reason).
 - Validator: rejects missing `resolution_id`/`binding_epoch`, missing `launch_id`/`containment_id`/`reason` (D07-F01..F03; required for every disposition, including `inspection_inconclusive`), empty `reason`/`containment_id`, non-D-03 disposition values, leaked process-exit/stop-fence/capacity fields, epoch 0, empty boot_id; accepts a complete `inspection_inconclusive` event (structural validation only — it never authorizes rebind); direction-confusion coverage applies.
-- D04 matrix: §4.6 cases H108..H113.
+- D04 matrix: §4.6 cases H108..H115 (H114/H115 = R2-P1-FIX3 emission ordering and envelope immutability).
 
 ### OPEN items (explicitly not decided this round)
 
