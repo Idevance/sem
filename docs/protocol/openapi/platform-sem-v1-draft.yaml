@@ -3,8 +3,8 @@ info:
   title: Platform–SEM Internal Execution API
   version: 1.0.0-draft.1
   description: >-
-    Draft bilateral HTTP contract for AI-PM Platform and SEM. This API carries
-    opaque execution instructions and infrastructure facts only; AI-PM retains
+    Draft bilateral HTTP contract for Cognivance Platform and SEM. This API carries
+    opaque execution instructions and infrastructure facts only; Cognivance retains
     all business authority. HTTP and HTTPS use identical schemas.
 servers:
   - url: https://sem.internal.example
@@ -21,7 +21,7 @@ paths:
       operationId: submitExecutionRequest
       summary: Durably submit an opaque execution request
       description: >-
-        AI-PM sends this only after its own authorization and business decision.
+        Cognivance sends this only after its own authorization and business decision.
         A 202 response means SEM durably accepted the request; it does not mean
         a Runner was bound or a Harness started. Retries use the same request_id.
       parameters:
@@ -49,7 +49,7 @@ paths:
     get:
       tags: [Executions]
       operationId: getExecutionInfrastructureState
-      summary: Reconcile one opaque execution by its AI-PM identifier
+      summary: Reconcile one opaque execution by its Cognivance identifier
       parameters:
         - name: execution_id
           in: path
@@ -77,7 +77,7 @@ paths:
       operationId: requestExecutionRelease
       summary: Persist a binding-fenced release instruction
       description: >-
-        AI-PM has already made the business decision to release. SEM validates
+        Cognivance has already made the business decision to release. SEM validates
         expected_binding_epoch and persists the release intent before forwarding.
         A stale epoch must never stop a newer binding.
       parameters:
@@ -113,9 +113,9 @@ paths:
     post:
       tags: [SEM Events]
       operationId: receiveSemInfrastructureEvent
-      summary: Receive one SEM infrastructure event in AI-PM
+      summary: Receive one SEM infrastructure event in Cognivance
       description: >-
-        SEM delivers events at least once. AI-PM durably deduplicates by event_id
+        SEM delivers events at least once. Cognivance durably deduplicates by event_id
         and applies only infrastructure observations to its own Run policy. This
         endpoint must never permit SEM to directly mutate Task status.
       parameters:
