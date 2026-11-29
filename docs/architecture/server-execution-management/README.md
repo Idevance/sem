@@ -11,6 +11,7 @@ SEM is an independently deployable infrastructure service in the AI-PM dependenc
 - Runner Supervisor owns local Harness process launch, process identity, stop/termination and positive process-exit observation.
 - Harness obtains business context and performs business operations directly through AI-PM MCP. Harness must not obtain Task context or mutate Task state through SEM.
 - SEM treats prompt/body and AI-PM authorization bootstrap material as opaque bytes. It may enforce transport/routing/size/encryption/retention constraints but must not parse business meaning or turn business payload fields into dispatch authority.
+- **smark-sem provides and owns the supported SEM SDK; AI-PM consumes that SDK.** AI-PM must not maintain a parallel SEM HTTP client or duplicate protocol/authentication/retry models.
 
 ## 2. Ownership boundary
 
@@ -22,6 +23,8 @@ SEM is an independently deployable infrastructure service in the AI-PM dependenc
 | Runner registration, capability, supervision mode and resource telemetry | SEM |
 | Local process identity, process start/exit evidence and local stop lifecycle | Runner Supervisor |
 | Harness Task context, progress and result submission | AI-PM MCP |
+| SEM API, wire schemas, SDK source/releases and compatibility | smark-sem |
+| AI-PM Outbox, callback ingress, Inbox transaction and business mapping | AI-PM |
 | Prompt/body business meaning | Opaque to SEM |
 
 SEM must not connect to or share the AI-PM PostgreSQL database. SEM has its own database for infrastructure facts only. No Task, Requirement, approval, HIR, Barrier or business Run state is mirrored into SEM.
@@ -32,6 +35,8 @@ SEM must not connect to or share the AI-PM PostgreSQL database. SEM has its own 
 - Platform↔SEM message schemas are transport-independent. HTTPS clients must validate an explicitly configured trust chain or certificate/public-key pin; self-signed certificates are supported, but disabling verification is not.
 - HTTP is allowed only on a restricted internal network and has no wire confidentiality; authentication, request integrity, replay defense and audit remain mandatory. Sensitive fields requiring confidentiality need HTTPS or application-layer protection.
 - Runner registration and WSS accept enterprise CA or explicitly pinned self-signed server certificates. Certificate lifecycle and trust distribution are D-09 requirements.
+- AI-PM's Outbox worker calls SEM through the cognivance-sem-owned Rust SDK; the SDK does not own/poll the Outbox or make business retry decisions.
+- SEM → AI-PM infrastructure events use an AI-PM-owned callback endpoint. SEM owns the event schema and conformance fixtures; AI-PM owns callback ingress, durable Inbox transaction and ACK-after-commit.
 - Runner ↔ SEM: authenticated persistent WSS connection for delivery and infrastructure observations.
 - The two services use independent databases; no cross-database transaction is assumed.
 - Platform Outbox has one authoritative consumer in AI-PM. SEM does not consume the Platform database directly.
@@ -49,9 +54,12 @@ SEM must not connect to or share the AI-PM PostgreSQL database. SEM has its own 
 These documents are the active design-review set. They are still drafts and must be reconciled before implementation.
 
 1. [SEM Authority Boundary and Execution Message Model](../SEM-AUTHORITY-BOUNDARY-AND-EXECUTION-MESSAGE-MODEL.md) — service responsibility and opaque business payload boundary.
+1.1. [SEM SDK and Consumer Integration Contract](../sem-sdk-and-consumer-integration-contract-draft.md) — SEM-owned SDK, AI-PM consumption, transport, retries, versioning and callback boundary.
+1.1.1. [D-12 SEM SDK Public API Design](../sem-sdk-public-api-design-draft.md) — proposed three-operation Rust client, typed errors, signing, idempotency, conditional reads, release fencing and acceptance criteria.
+1.1.2. [SEM SDK Source Compatibility Audit](../sem-sdk-source-compatibility-audit.md) — source-verified workspace/runtime/HTTP/TLS/registry findings.
+1.2. [Runner Enrollment and Cryptographic Identity Draft](../runner-enrollment-and-cryptographic-identity-draft.md) — Runner proof of possession, AI-PM trust record and WSS identity.
+1.3. [Delegated Harness Grant and Credential Broker Draft](../delegated-harness-grant-and-credential-broker-draft.md) — exact attempt grant, one-time bootstrap, short-lived MCP token and local broker.
 1.4. [Runner Host Isolation and Permanent-Loss Recovery Draft](../runner-host-isolation-and-permanent-loss-recovery-draft.md) — Linux-only V1 process containment using host systemd + cgroup v2; permanent host loss uses visible alerting, quarantine and auditable on-site operator intervention (no cloud/BMC integration).
-1.6. [Delegated Harness Grant and Credential Broker Draft](../delegated-harness-grant-and-credential-broker-draft.md) — exact attempt grant, one-time bootstrap, short-lived MCP token and local broker.
-1.5. [Runner Enrollment and Cryptographic Identity Draft](../runner-enrollment-and-cryptographic-identity-draft.md) — Runner proof of possession, AI-PM trust record and WSS identity.
 2. [Platform–SEM Execution Message Protocol Draft](../../protocol/PLATFORM-SEM-EXECUTION-MESSAGE-PROTOCOL-DRAFT.md) — bilateral message directions, envelopes, delivery and release.
 2.1. [Runner–SEM WebSocket Protocol and Dispatch Contract Draft](../../protocol/RUNNER-SEM-WSS-PROTOCOL-DRAFT.md) — WSS authentication, heartbeat, resource telemetry, delivery ACK, reconnect/replay and dispatch readiness.
 2.2. [Platform–SEM OpenAPI 3.1 Draft](../../protocol/openapi/platform-sem-v1-draft.yaml) — initial HTTP endpoint contract.
@@ -72,6 +80,7 @@ These documents are the active design-review set. They are still drafts and must
 - Runner enrollment and key trust: independently verifiable Runner identity, key rotation, revocation and recovery.
 - Delegated Harness credential bootstrap: ticket format, redemption endpoint, credential broker IPC, token storage, expiry and revocation.
 - Complete wire contract: canonical OpenAPI/JSON Schema, all request/event/ack/error envelopes, version negotiation and compatibility. Initial Draft schemas exist; D-04 remains open pending complete payloads, security/canonicalization decisions, validation and cross-repository contract fixtures.
+- SDK contract and release engineering: public API proposal exists; final ratification, async/runtime/TLS proof, distribution, semver policy, support window and bilateral CI remain open.
 - Lifecycle and recovery: durable state machines, duplicate/out-of-order messages, process start/exit, uncertain Runner quarantine, release/start races and host isolation.
 - Resource admission: telemetry freshness, reservations, concurrency model, disk pressure and starvation/fairness policy.
 - Git delivery: execution-scoped ref, credential provisioning, verification, cleanup and trust boundaries.
@@ -88,6 +97,7 @@ Development may begin only after:
 - all required design packages above are complete;
 - AI-PM and SEM contracts are reviewed together and have no unresolved ownership or wire-level contradictions;
 - security and failure-recovery invariants have explicit acceptance tests;
+- SDK public API, release/version compatibility and bilateral consumer CI are approved;
 - implementation sequence, rollback/forward-recovery strategy and operational readiness criteria are approved;
 - the user explicitly authorizes the implementation phase.
 
