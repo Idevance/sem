@@ -20,12 +20,9 @@ use cognivance_sem_protocol::{
     Acceptance, ExecutionAcceptanceEnvelope, ExecutionReleaseRequest, ExecutionRequest,
     ExecutionSnapshotEnvelope, InfrastructureState, ProtocolError, ProtocolErrorClass,
     ProtocolErrorEnvelope, ReleaseAcceptanceEnvelope, ReleaseDisposition,
-    MESSAGE_TYPE_EXECUTION_RELEASE_REQUESTED, MESSAGE_TYPE_EXECUTION_REQUESTED,
-    SCHEMA_VERSION_V1,
+    MESSAGE_TYPE_EXECUTION_RELEASE_REQUESTED, MESSAGE_TYPE_EXECUTION_REQUESTED, SCHEMA_VERSION_V1,
 };
-use cognivance_sem_sdk::{
-    IncomingRequestContext, OutgoingResponseContext, HttpRequestVerifier,
-};
+use cognivance_sem_sdk::{HttpRequestVerifier, IncomingRequestContext, OutgoingResponseContext};
 use uuid::Uuid;
 
 use std::sync::Arc;
@@ -42,10 +39,7 @@ const HEADER_CONTENT_TYPE: &str = "content-type";
 
 pub fn router(state: Arc<SemState>) -> Router {
     Router::new()
-        .route(
-            "/internal/sem/v1/executions",
-            post(submit_execution),
-        )
+        .route("/internal/sem/v1/executions", post(submit_execution))
         .route(
             "/internal/sem/v1/executions/{execution_id}",
             get(get_execution),
@@ -96,8 +90,7 @@ async fn verify_signature(state: State<Arc<SemState>>, request: Request, next: N
         // 401 不携带协议证据：客户端按 UnverifiedPreAuthentication 处理。
         return unsigned_error(StatusCode::UNAUTHORIZED, "unauthenticated");
     }
-    let request_id = header_value(&parts.headers, HEADER_IDEMPOTENCY)
-        .unwrap_or_default();
+    let request_id = header_value(&parts.headers, HEADER_IDEMPOTENCY).unwrap_or_default();
 
     let response = next
         .run(Request::from_parts(parts, Body::from(bytes)))
@@ -122,7 +115,9 @@ async fn verify_signature(state: State<Arc<SemState>>, request: Request, next: N
     });
     let signed = match signed {
         Ok(signed) => signed,
-        Err(_) => return unsigned_error(StatusCode::INTERNAL_SERVER_ERROR, "response signing failed"),
+        Err(_) => {
+            return unsigned_error(StatusCode::INTERNAL_SERVER_ERROR, "response signing failed")
+        }
     };
 
     // 保留 handler 响应的全部头（Content-Type/ETag 等），再叠加签名头。
@@ -138,7 +133,10 @@ async fn verify_signature(state: State<Arc<SemState>>, request: Request, next: N
         );
         headers.insert(
             "signature-input",
-            signed.signature_input.parse().expect("signature input header"),
+            signed
+                .signature_input
+                .parse()
+                .expect("signature input header"),
         );
         headers.insert(
             "signature",
@@ -172,7 +170,9 @@ async fn submit_execution(
     if envelope.schema_version != SCHEMA_VERSION_V1
         || envelope.message_type != MESSAGE_TYPE_EXECUTION_REQUESTED
     {
-        return Err(SemApiError::validation("unsupported message_type/schema_version"));
+        return Err(SemApiError::validation(
+            "unsupported message_type/schema_version",
+        ));
     }
     let payload = &envelope.payload;
 
@@ -190,13 +190,12 @@ async fn submit_execution(
     .await
     .map_err(SemApiError::storage)?;
     let acceptance = if inserted.is_some() {
-        let exists = sqlx::query_scalar::<_, i64>(
-            "SELECT 1 FROM execution WHERE execution_id = $1",
-        )
-        .bind(payload.execution_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(SemApiError::storage)?;
+        let exists =
+            sqlx::query_scalar::<_, i64>("SELECT 1 FROM execution WHERE execution_id = $1")
+                .bind(payload.execution_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(SemApiError::storage)?;
         if exists.is_none() {
             sqlx::query(
                 "INSERT INTO execution (execution_id, infrastructure_state, \
@@ -208,9 +207,10 @@ async fn submit_execution(
             .bind(&payload.prompt.content_type)
             .bind(&payload.prompt.body)
             .bind(&payload.harness_profile)
-            .bind(serde_json::to_value(&payload.runner_requirements).map_err(|e| {
-                SemApiError::validation(&format!("runner_requirements: {e}"))
-            })?)
+            .bind(
+                serde_json::to_value(&payload.runner_requirements)
+                    .map_err(|e| SemApiError::validation(&format!("runner_requirements: {e}")))?,
+            )
             .bind(envelope.correlation_id)
             .execute(&mut *tx)
             .await
@@ -265,17 +265,12 @@ async fn get_execution(
     .fetch_optional(&state.pool)
     .await
     .map_err(SemApiError::storage)?;
-    let Some((infrastructure_state, binding_epoch, runner_id, observed_at, version)) = row
-    else {
+    let Some((infrastructure_state, binding_epoch, runner_id, observed_at, version)) = row else {
         return Err(SemApiError::not_found(execution_id));
     };
     let etag = etag_for(execution_id, version);
     if header_value(&headers, HEADER_IF_NONE_MATCH).as_deref() == Some(etag.as_str()) {
-        return Ok((
-            StatusCode::NOT_MODIFIED,
-            [(HEADER_ETAG, etag)],
-        )
-            .into_response());
+        return Ok((StatusCode::NOT_MODIFIED, [(HEADER_ETAG, etag)]).into_response());
     }
     let snapshot = ExecutionSnapshotEnvelope {
         execution_id,
@@ -286,12 +281,7 @@ async fn get_execution(
         observed_at,
         version: version as u64,
     };
-    Ok((
-        StatusCode::OK,
-        [(HEADER_ETAG, etag)],
-        Json(snapshot),
-    )
-        .into_response())
+    Ok((StatusCode::OK, [(HEADER_ETAG, etag)], Json(snapshot)).into_response())
 }
 
 fn parse_state(state: &str) -> Result<InfrastructureState, SemApiError> {
@@ -316,7 +306,9 @@ async fn request_release(
     if envelope.schema_version != SCHEMA_VERSION_V1
         || envelope.message_type != MESSAGE_TYPE_EXECUTION_RELEASE_REQUESTED
     {
-        return Err(SemApiError::validation("unsupported message_type/schema_version"));
+        return Err(SemApiError::validation(
+            "unsupported message_type/schema_version",
+        ));
     }
     // 路径中的 execution_id 必须与 payload 一致（fencing 锚点唯一）。
     let payload_execution_id = match &envelope.payload {
@@ -324,7 +316,9 @@ async fn request_release(
         ExecutionReleaseRequest::Bound(b) => b.execution_id,
     };
     if payload_execution_id != execution_id {
-        return Err(SemApiError::validation("path/payload execution_id mismatch"));
+        return Err(SemApiError::validation(
+            "path/payload execution_id mismatch",
+        ));
     }
 
     let mut tx = state.pool.begin().await.map_err(SemApiError::storage)?;
@@ -378,9 +372,10 @@ async fn request_release(
         }
         (
             ExecutionReleaseRequest::Bound(cognivance_sem_protocol::BoundReleaseRequest {
-                expected_binding: cognivance_sem_protocol::ExpectedBindingBound::Bound {
-                    binding_epoch: expected,
-                },
+                expected_binding:
+                    cognivance_sem_protocol::ExpectedBindingBound::Bound {
+                        binding_epoch: expected,
+                    },
                 ..
             }),
             Some(current),
@@ -394,13 +389,15 @@ async fn request_release(
     };
 
     let release_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO release_log (release_id, execution_id, disposition) VALUES ($1, $2, $3)")
-        .bind(release_id)
-        .bind(execution_id)
-        .bind(disposition_str(disposition))
-        .execute(&mut *tx)
-        .await
-        .map_err(SemApiError::storage)?;
+    sqlx::query(
+        "INSERT INTO release_log (release_id, execution_id, disposition) VALUES ($1, $2, $3)",
+    )
+    .bind(release_id)
+    .bind(execution_id)
+    .bind(disposition_str(disposition))
+    .execute(&mut *tx)
+    .await
+    .map_err(SemApiError::storage)?;
     sqlx::query(
         "UPDATE execution SET release_id = $1, infrastructure_state = $2, \
          observed_at = now(), version = version + 1 WHERE execution_id = $3",
@@ -439,7 +436,9 @@ fn serde_disposition(s: &str) -> Result<ReleaseDisposition, SemApiError> {
     match s {
         "bound_release_accepted" => Ok(ReleaseDisposition::BoundReleaseAccepted),
         "unbound_release_fenced" => Ok(ReleaseDisposition::UnboundReleaseFenced),
-        other => Err(SemApiError::storage_msg(format!("unknown disposition {other}"))),
+        other => Err(SemApiError::storage_msg(format!(
+            "unknown disposition {other}"
+        ))),
     }
 }
 
@@ -454,7 +453,12 @@ struct SemApiError {
 
 impl SemApiError {
     fn validation(detail: &str) -> Self {
-        Self::error(StatusCode::BAD_REQUEST, "PAYLOAD_INVALID", ProtocolErrorClass::Protocol, detail)
+        Self::error(
+            StatusCode::BAD_REQUEST,
+            "PAYLOAD_INVALID",
+            ProtocolErrorClass::Protocol,
+            detail,
+        )
     }
     fn not_found(execution_id: Uuid) -> Self {
         let mut e = Self::error(
@@ -498,12 +502,7 @@ impl SemApiError {
             "internal storage failure",
         )
     }
-    fn error(
-        status: StatusCode,
-        code: &str,
-        class: ProtocolErrorClass,
-        detail: &str,
-    ) -> Self {
+    fn error(status: StatusCode, code: &str, class: ProtocolErrorClass, detail: &str) -> Self {
         Self {
             status,
             envelope: ProtocolErrorEnvelope {

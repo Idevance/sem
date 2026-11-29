@@ -18,7 +18,10 @@ async fn live() -> Json<Liveness> {
 
 /// Starts the SEM HTTP process: liveness + the signed Platform↔SEM execution
 /// channel under `/internal/sem/v1`.
-pub async fn serve(bind_addr: SocketAddr, state: std::sync::Arc<SemState>) -> Result<(), std::io::Error> {
+pub async fn serve(
+    bind_addr: SocketAddr,
+    state: std::sync::Arc<SemState>,
+) -> Result<(), std::io::Error> {
     let app = Router::new()
         .route("/health/live", get(live))
         .merge(execution_api::router(state));

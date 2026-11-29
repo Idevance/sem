@@ -27,8 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|_| "SEM_PLATFORM_PEER_KEY_B64 is required (fail-closed)")?;
     let sem_signing_key_b64 = env::var("SEM_SIGNING_KEY_B64")
         .map_err(|_| "SEM_SIGNING_KEY_B64 is required (fail-closed)")?;
-    let sem_key_id =
-        env::var("SEM_SIGNING_KEY_ID").unwrap_or_else(|_| "sem-key-v1".to_owned());
+    let sem_key_id = env::var("SEM_SIGNING_KEY_ID").unwrap_or_else(|_| "sem-key-v1".to_owned());
     let state = sem_infrastructure::state::SemState::with_keys(
         pool,
         &platform_peer_key_b64,

@@ -32,7 +32,9 @@ async fn spawn_server(pool: PgPool) -> String {
     let app = Router::new()
         .route("/health/live", get(|| async { "alive" }))
         .merge(execution_api::router(Arc::new(state)));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
     let addr = listener.local_addr().expect("addr");
     tokio::spawn(async move { axum::serve(listener, app).await });
     format!("http://{addr}")
@@ -163,12 +165,18 @@ async fn unbound_release_is_fenced_and_idempotent(pool: PgPool) {
     };
     let first = release(uuid::Uuid::new_v4()).await.expect("first release");
     assert_eq!(first.acceptance, Acceptance::Accepted);
-    assert_eq!(first.release_disposition, ReleaseDisposition::UnboundReleaseFenced);
+    assert_eq!(
+        first.release_disposition,
+        ReleaseDisposition::UnboundReleaseFenced
+    );
 
     // 重复 release（新 request_id，同一执行）→ duplicate echo 原 disposition。
     let retry = release(uuid::Uuid::new_v4()).await.expect("repeat release");
     assert_eq!(retry.acceptance, Acceptance::Duplicate);
-    assert_eq!(retry.release_disposition, ReleaseDisposition::UnboundReleaseFenced);
+    assert_eq!(
+        retry.release_disposition,
+        ReleaseDisposition::UnboundReleaseFenced
+    );
     assert_eq!(retry.release_id, first.release_id);
 
     // 受理后快照推进到 release_requested。
@@ -183,7 +191,10 @@ async fn unbound_release_is_fenced_and_idempotent(pool: PgPool) {
         .expect("get after release");
     match read {
         ExecutionRead::Modified { snapshot, .. } => {
-            assert_eq!(snapshot.infrastructure_state, InfrastructureState::ReleaseRequested)
+            assert_eq!(
+                snapshot.infrastructure_state,
+                InfrastructureState::ReleaseRequested
+            )
         }
         ExecutionRead::NotModified { .. } => panic!("condition-less read must be Modified"),
     }
@@ -230,7 +241,10 @@ async fn bad_signature_is_rejected_unverified(pool: PgPool) {
         .await
         .expect_err("unknown key must 401");
     assert!(
-        matches!(err, cognivance_sem_sdk::SemSdkError::UnverifiedPreAuthentication { status: 401 }),
+        matches!(
+            err,
+            cognivance_sem_sdk::SemSdkError::UnverifiedPreAuthentication { status: 401 }
+        ),
         "got: {err:?}"
     );
 }
