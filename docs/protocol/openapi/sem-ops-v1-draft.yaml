@@ -1,0 +1,297 @@
+openapi: 3.1.0
+info:
+  title: SEM Ops Read API
+  version: 1.0.0-draft.1
+  description: >-
+    Draft read-only HTTP surface for frontend display of SEM infrastructure
+    facts (Runner status, health). This API exposes SEM-owned infrastructure
+    state only; it must never carry Claim, Lease, Run, Generation, HIR or Task
+    business semantics, and no operation may mutate SEM state (GET only).
+    Status dimensions are never collapsed into a single boolean; see the
+    runner-enrollment operational status model (§4.1) for the field authority.
+servers:
+  - url: https://sem.internal.example
+    description: HTTPS with explicitly configured trust; HTTP deployment may override the scheme.
+security:
+  - opsBearerJwt: []
+tags:
+  - name: Health
+  - name: Runners
+paths:
+  /ops/sem/v1/health:
+    get:
+      tags: [Health]
+      operationId: getSemHealth
+      summary: Liveness and component readiness summary
+      description: >-
+        Aggregated SEM service health for dashboard display. Readiness of a
+        component is infrastructure-only information and must not be presented
+        as business execution health.
+      security: []
+      responses:
+        '200':
+          description: Service liveness and per-component readiness.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SemHealth' }
+        '500':
+          description: Health view itself failed; the service must be considered unhealthy.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Problem' }
+  /ops/sem/v1/runners:
+    get:
+      tags: [Runners]
+      operationId: listRunners
+      summary: List Runner infrastructure status summaries
+      description: >-
+        Returns one summary per Runner known to SEM. Summaries contain the six
+        independent status dimensions; clients must not derive a single
+        "online" verdict beyond the provided display_summary.
+      parameters:
+        - $ref: '#/components/parameters/RunnerStateFilter'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Runner summaries ordered by runner_id.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [runners]
+                properties:
+                  runners:
+                    type: array
+                    items: { $ref: '#/components/schemas/RunnerSummary' }
+                additionalProperties: false
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/ServerError' }
+  /ops/sem/v1/runners/{runner_id}:
+    get:
+      tags: [Runners]
+      operationId: getRunner
+      summary: Read one Runner's infrastructure status detail
+      description: >-
+        Returns the Runner identity/connection facts, the six status
+        dimensions, the latest resource snapshot (or unknown when stale) and
+        active execution counts. Resource facts are scheduling signals only
+        and are never process-exit evidence.
+      parameters:
+        - name: runner_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Runner detail snapshot.
+          headers:
+            ETag: { schema: { type: string }, description: Opaque snapshot validator for optional If-None-Match reuse. }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RunnerDetail' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: Runner identifier is unknown to SEM. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/ServerError' }
+components:
+  securitySchemes:
+    opsBearerJwt:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >-
+        Short-lived asymmetrically signed JWT with audience `sem-ops-read`,
+        issued by the deployment's authorization service. SEM validates
+        signature, audience and expiry per request; expired or foreign-audience
+        tokens are rejected fail-closed. Exact issuer and key distribution are
+        deployment decisions recorded in the ops read API design document.
+  parameters:
+    RunnerStateFilter:
+      name: transport_state
+      in: query
+      required: false
+      schema: { enum: [connected, disconnected] }
+    Limit:
+      name: limit
+      in: query
+      required: false
+      schema: { type: integer, minimum: 1, maximum: 200, default: 100 }
+  responses:
+    Unauthorized:
+      description: Missing, malformed, expired or wrong-audience bearer token.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: Authenticated principal lacks the sem-ops-read scope.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    RateLimited:
+      description: Read rate limit exceeded; clients must not auto-retry.
+      headers: { Retry-After: { schema: { type: integer, minimum: 0 } } }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    ServerError:
+      description: Transient server failure; clients must not auto-retry.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+  schemas:
+    Problem:
+      type: object
+      description: RFC 9457 problem detail; no business semantics.
+      required: [type, title, status]
+      properties:
+        type: { type: string, format: uri-reference }
+        title: { type: string, maxLength: 128 }
+        status: { type: integer, minimum: 400, maximum: 599 }
+        detail: { type: string, maxLength: 512 }
+        instance: { type: string, format: uri-reference }
+      additionalProperties: false
+    SemHealth:
+      type: object
+      required: [status, components, observed_at]
+      properties:
+        status: { enum: [alive, degraded] }
+        components:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [component, readiness]
+            properties:
+              component:
+                enum: [runner_gateway, session, dispatch, process, persistence, ops_api]
+              readiness: { enum: [ready, not_ready, unknown] }
+              detail: { type: string, maxLength: 256 }
+            additionalProperties: false
+        observed_at: { type: string, format: date-time }
+      additionalProperties: false
+    TransportState:
+      type: string
+      enum: [connected, disconnected]
+      description: Current WSS transport state of the Runner connection.
+    LivenessState:
+      type: string
+      enum: [healthy, suspect, stale]
+      description: Heartbeat freshness as judged by SEM server receive time; never Runner-asserted.
+    AdmissionState:
+      type: string
+      enum: [accepting, draining, disabled, quarantined]
+      description: Admission/dispatch posture; orthogonal to transport and liveness.
+    CapacityState:
+      type: string
+      enum: [available, constrained, unknown]
+      description: Derived from the latest resource snapshot; unknown when no fresh sample exists.
+    DispatchEligibility:
+      type: object
+      required: [eligible]
+      properties:
+        eligible: { type: boolean }
+        reason: { type: string, maxLength: 256 }
+      additionalProperties: false
+      description: SEM-derived admission predicate result; the reason names the failed predicate when ineligible.
+    SupervisorState:
+      type: string
+      enum: [healthy, degraded, failed, unknown]
+      description: Runner-supervisor self-report; unknown when no fresh heartbeat exists.
+    DisplaySummary:
+      type: string
+      enum: [online, offline, degraded]
+      description: >-
+        Derived convenience value for UI list rows. online requires
+        transport=connected AND liveness=healthy. It must never imply admission
+        or capacity; readiness must be displayed from its own dimensions.
+    ResourceSnapshot:
+      type: object
+      description: Latest Runner-reported resource sample (ADR-SEM-26 §3); stale samples surface as unknown, never as zero.
+      required: [freshness]
+      properties:
+        freshness: { enum: [fresh, stale, unknown] }
+        observed_at: { type: string, format: date-time }
+        boot_id: { type: string, minLength: 1, maxLength: 128 }
+        sample_seq: { type: integer, minimum: 1 }
+        cpu:
+          type: object
+          required: [logical_cores]
+          properties:
+            logical_cores: { type: integer, minimum: 1 }
+            utilization_ratio: { type: [number, 'null'], minimum: 0, maximum: 1 }
+          additionalProperties: false
+        memory:
+          type: object
+          required: [total_bytes, available_bytes]
+          properties:
+            total_bytes: { type: [integer, 'null'], minimum: 0 }
+            available_bytes: { type: [integer, 'null'], minimum: 0 }
+          additionalProperties: false
+        workspace_volume:
+          type: object
+          required: [volume_id]
+          properties:
+            volume_id: { type: string, maxLength: 128 }
+            total_bytes: { type: [integer, 'null'], minimum: 0 }
+            available_bytes: { type: [integer, 'null'], minimum: 0 }
+            reserved_bytes: { type: [integer, 'null'], minimum: 0 }
+          additionalProperties: false
+        execution_capacity:
+          type: object
+          required: [max_concurrent, active, accepting]
+          properties:
+            max_concurrent: { type: [integer, 'null'], minimum: 0 }
+            active: { type: [integer, 'null'], minimum: 0 }
+            accepting: { type: [boolean, 'null'] }
+          additionalProperties: false
+      additionalProperties: false
+    RunnerIdentityAndConnection:
+      type: object
+      description: 'Property-group fragment; never served standalone (no own additionalProperties guard — the composites carry unevaluatedProperties: false).'
+      required: [runner_id, transport, connection_epoch, supervision_mode, last_seen_at]
+      properties:
+        runner_id: { type: string, format: uuid }
+        device_id: { type: [string, 'null'], format: uuid, description: Platform device identity when known to SEM; never a business object. }
+        connection_id:
+          type: [string, 'null']
+          format: uuid
+          description: Null while disconnected.
+        connection_epoch: { type: integer, minimum: 1 }
+        supervision_mode: { enum: [unattended, supervised] }
+        connected_at:
+          type: [string, 'null']
+          format: date-time
+          description: Null while disconnected.
+        last_seen_at: { type: string, format: date-time }
+        capabilities: { type: array, items: { type: string, maxLength: 64 }, uniqueItems: true }
+    RunnerStatusDimensions:
+      type: object
+      description: Property-group fragment; never served standalone.
+      required: [transport, liveness, admission, capacity, dispatch_eligibility, supervisor_state, display_summary]
+      properties:
+        transport: { $ref: '#/components/schemas/TransportState' }
+        liveness: { $ref: '#/components/schemas/LivenessState' }
+        admission: { $ref: '#/components/schemas/AdmissionState' }
+        capacity: { $ref: '#/components/schemas/CapacityState' }
+        dispatch_eligibility: { $ref: '#/components/schemas/DispatchEligibility' }
+        supervisor_state: { $ref: '#/components/schemas/SupervisorState' }
+        display_summary: { $ref: '#/components/schemas/DisplaySummary' }
+    RunnerSummary:
+      allOf:
+        - $ref: '#/components/schemas/RunnerIdentityAndConnection'
+        - $ref: '#/components/schemas/RunnerStatusDimensions'
+      unevaluatedProperties: false
+    RunnerDetail:
+      unevaluatedProperties: false
+      allOf:
+        - $ref: '#/components/schemas/RunnerIdentityAndConnection'
+        - $ref: '#/components/schemas/RunnerStatusDimensions'
+        - type: object
+          required: [resource_snapshot, active_execution_count]
+          properties:
+            resource_snapshot: { $ref: '#/components/schemas/ResourceSnapshot' }
+            active_execution_count: { type: integer, minimum: 0 }
+            process_registry_state: { enum: [consistent, inconsistent, recovering, unknown] }

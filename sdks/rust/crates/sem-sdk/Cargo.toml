@@ -1,0 +1,27 @@
+[package]
+name = "sem-sdk"
+description = "Supported Rust client for AI-PM to SEM Platform-to-SEM operations (Draft skeleton; see docs/architecture/sem-sdk-public-api-design-draft.md on PR #4)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+sem-protocol = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+# Message-signature support is mandatory (D-12 §4: sign every request,
+# verify every authenticated response; no insecure escape hatch).
+ed25519-dalek = "2"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+
+[dev-dependencies]
+tokio = { workspace = true }
+wiremock = "0.6"

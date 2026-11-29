@@ -1,0 +1,75 @@
+# SEM SDKs
+
+Draft SDK packages for consuming SEM. **Nothing here is ratified**: the
+protocol baseline (PR #5) and the D-12 SDK design (PR #4) are still under
+architectural review, so every package below is a skeleton that compiles,
+passes its tests and CI, and is expected to change with the protocol.
+
+| Package | Consumer | Direction | Status |
+|---|---|---|---|
+| `sdks/rust/crates/sem-sdk` (published as `smark-sem-sdk`) | AI-PM backend (`pm-infrastructure` adapter over the `pm-application` port) | Platform → SEM, server-to-server, RFC 9421/9530 Ed25519 signed | Draft skeleton |
+| `sdks/rust/crates/sem-protocol` | both Rust packages | canonical wire models (single source; never duplicated in the SDK) | Draft skeleton |
+| `sdks/typescript/ops-client` (`@smark-sem/ops-client`) | browser frontends (first: AI-PM `ai-frontend`) | Frontend → SEM **ops read API** (direct), bearer JWT, GET-only | Draft skeleton |
+
+Design documents:
+
+- Rust SDK: D-12 — `docs/architecture/sem-sdk-public-api-design-draft.md` on
+  PR #4 (`docs/sem-sdk-consumer-contract`, head `68464b5`), plus its
+  reintegration plan and source-compatibility audit on the same branch.
+- Ops read API: D-13 — `docs/architecture/sem-ops-read-api-design-draft.md`.
+- Frontend SDK: D-14 — `docs/architecture/sem-sdk-frontend-design-draft.md`.
+
+## Build and test
+
+```bash
+# Rust workspace (no database required)
+cd sdks/rust
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# TypeScript ops client (Node >= 18, pnpm)
+cd sdks/typescript/ops-client
+pnpm install
+pnpm typecheck && pnpm build && pnpm test
+
+# Contract artifacts
+npx @redocly/cli@1.27.1 lint docs/protocol/openapi/sem-ops-v1-draft.yaml --extends=spec
+python scripts/validate_sem_ops_schema.py
+```
+
+CI runs all of the above (`.github/workflows/sdks.yml`): Rust on stable and
+MSRV 1.85, TypeScript on Node 22, plus the contract lint/validation.
+
+## Fixture provenance
+
+The Rust packages carry copies of the deterministic protocol/crypto fixtures
+from smark-sem PR #5 (head `d816eeb`); see
+`crates/sem-protocol/tests/fixtures/PROVENANCE.md` and
+`crates/sem-sdk/tests/fixtures/PROVENANCE.md`. The canonical copies remain in
+the protocol tree; refresh both sides in the same change when the protocol
+moves. All seeds in those fixtures are TEST-ONLY deterministic material.
+
+## Known skeleton limitations
+
+- The signing profile follows the D-04 draft vectors (`D04-SEC-01-…`); the
+  profile itself is not ratified and may change.
+- The GET-request signature profile with `If-None-Match` is a documented
+  skeleton assumption (not yet vector-pinned); the response-304 profile is
+  vector-verified.
+- TLS pin enforcement is declared (`TransportSecurity::Https { pins }`) but
+  its implementation proof is a D-12 open item; the skeleton only models the
+  configuration.
+- Distribution (private registry, exact-version pinning) is not set up yet;
+  AI-PM must consume via a pinned source/path reference until then.
+
+## Scope boundaries (enforced by tests/review, not by convention)
+
+- The SDKs contain no AI-PM domain models, SQL, business transitions, retry
+  policies or callback servers.
+- The ops read surface never exposes Claim/Lease/Run/Generation/HIR/Task
+  semantics, and never collapses the six Runner status dimensions into a
+  single boolean (see D-13 §3).
+- `sem-protocol` in `sdks/rust` is the SDK-facing wire-model crate; when
+  PR #1 (server skeleton) lands, its `crates/sem-protocol` must converge to
+  this one (move or path reference), keeping a single canonical model source.
