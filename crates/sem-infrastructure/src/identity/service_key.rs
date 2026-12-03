@@ -417,6 +417,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unreadable_file_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempdir();
         let path = dir.join("sem-service-key.json");
         ServiceIdentityKey::load_or_create(&path).expect("create");
