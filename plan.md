@@ -51,6 +51,12 @@
 
 ## 3. 里程碑顺序
 
+> 2026-12-04 记录：Computer Identity & Enrollment V1（SEM Service Identity Key、
+> ComputerId 签发、一次性注册码、Runner 注册/认证/轮换/丢钥恢复、身份审计）
+> 已在 `feat/computer-identity-enrollment-v1` 分支实现并通过本地全量测试
+> （真 PostgreSQL 集成 + fmt + clippy）；尚未通过独立安全审查，不构成任何
+> 发布承诺。详见 docs/architecture/computer-identity-enrollment-v1-implementation-design.md。
+
 1. PR #1 骨架合入 → server 实现 → `docker/` 首个 Dockerfile → `publish-internal.sh docker` 解锁;
 2. PR #4/#5 评审批准 → SDK 版本升 0.2 → 内网首版正式发布;
 3. §2 前置条件满足 → 落地 `publish-public.yml`(本文件届时同步更新为实施记录)。

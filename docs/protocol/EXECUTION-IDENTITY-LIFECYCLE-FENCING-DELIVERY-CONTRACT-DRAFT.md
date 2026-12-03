@@ -289,3 +289,13 @@ Therefore:
 - The Runner enrollment/attestation design must specify proof of private-key possession, owner/admin approval, Runner key rotation, revocation, recovery after host reinstall, duplicate device IDs, and how AI-PM independently validates the Runner key rather than trusting SEM-supplied key material.
 
 This source finding is a hard design gate. It is not permission to alter current device authentication or introduce migrations.
+
+## 11. Implementation note — Runner identity V1 (2026-12-04)
+
+The infrastructure identity layer this contract assumes (§2 "Runner identity" row) is now **implemented and integration-tested** in SEM: SEM-issued immutable ComputerId, one-time enrollment codes, Runner public-key binding, HTTP challenge-response proof of possession (Ed25519 + RFC 8785 JCS, explicit domain separation), old-key-proof online rotation and administrator-authorized recovery with append-only audit. See [computer-identity-enrollment-v1-implementation-design.md](../architecture/computer-identity-enrollment-v1-implementation-design.md).
+
+This note does NOT change any authority boundary in this document:
+- A valid Runner identity remains **infrastructure identity only** — it is not business authorization, and SEM cannot mint, redeem or widen AI-PM delegated grants (§2.1/§5 unchanged).
+- The independent AI-PM validation of Runner key bindings (§9 first bullet) remains **open**; SEM's signed identity assertion is a candidate input, not a settled trust chain.
+- Delegated grant bootstrap (§2.2), execution delivery, binding/dispatch and process lifecycle remain unimplemented and unauthorized by this note.
+- WSS persistent transport remains a SEM 2.0 roadmap evaluation item.

@@ -48,12 +48,15 @@ SEM-02E–02J and the original V1 domain/state/security/recovery designs are his
 
 ## Implementation status
 
-- Rust modular-monolith skeleton: [Draft PR #1](https://github.com/luqizheng/smark-sem/pull/1); Format, Test and Clippy pass on the current head.
-- The skeleton exposes only liveness and does not yet connect to Platform or SEM PostgreSQL.
-- No production Runner transport, service authentication, dispatch, process supervision or persistence implementation exists yet.
-- SDK skeletons (Draft; consumer code only, no SEM service implementation):
-  - `sdks/rust` — `cognivance-sem-protocol` wire models + `cognivance-sem-sdk` (Platform→SEM signed client, D-12 design on PR #4) for the Cognivance backend.
-  - `sdks/typescript/ops-client` — `@cognivance-sem/ops-client` (frontend SDK for the read-only SEM ops surface; D-13/D-14 designs).
+**已实现 + 已测试（real-PostgreSQL 集成测试）但尚未通过独立安全审查；均非生产安全声明。**
+
+- Platform↔SEM 执行通道：`/internal/sem/v1` 三端点（Inbox 幂等受理 / 快照 ETag / release fencing），D-04 RFC 9421+9530 双向签名（SDK `cognivance-sem-sdk`）。
+- **Runner 身份通道 `/internal/runner/v1`（2026-12-04，V1）**：SEM Service Identity Key（首启自动生成 + 文件持久化 + fail-closed）、SEM 签发不可变 ComputerId、一次性注册码（`ComputerId + RandomCode`，256-bit，只存 SHA-256 verifier）、Runner 本机密钥 + 首次注册原子兑换、challenge-response proof-of-possession（Ed25519 + RFC 8785 JCS，domain separation）、在线密钥轮换（旧钥证明、原子切换、并发恰一）、管理员授权丢钥恢复（本地 CLI + 追加式审计）。实现与验收矩阵见 [computer-identity-enrollment-v1-implementation-design](docs/architecture/computer-identity-enrollment-v1-implementation-design.md)；wire 契约见 [runner-identity-v1 OpenAPI](docs/protocol/openapi/runner-identity-v1-draft.yaml) 与 [JSON Schema](docs/protocol/json-schema/runner-identity-v1.schema.yaml)。
+- Runner 通道传输门禁：`SEM_RUNNER_CHANNEL_MODE` 默认 `disabled`（fail-closed）；`https` 模式要求前置 TLS 终结；V1 无进程内 TLS 终结（已知限制）。注册码不得经明文 HTTP。
+- 未实现（明确非目标/Roadmap）：WSS 持久连接与 Runner 调度派发（SEM 2.0 评估）、Computer-level execution slot、远程管理员认证、Runner 客户端（属 Runner 仓库）。
+- SDK skeletons (Draft; consumer code only):
+  - `sdks/rust` — `cognivance-sem-protocol` wire models + `cognivance-sem-sdk` (Platform→SEM signed client) for the Cognivance backend.
+  - `sdks/typescript/ops-client` — `@cognivance-sem/ops-client` (frontend SDK for the read-only SEM ops surface).
   - See [sdks/README.md](sdks/README.md) for scope, fixture provenance and known skeleton limitations.
 
 ## Repository structure

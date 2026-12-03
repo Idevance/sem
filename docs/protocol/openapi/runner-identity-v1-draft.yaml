@@ -1,0 +1,173 @@
+# Runner Identity & Enrollment V1 — OpenAPI 3.1 draft
+#
+# Status: IMPLEMENTED in sem-server 0.2.x (branch feat/computer-identity-enrollment-v1);
+#         tested by real-PostgreSQL integration tests; NOT yet independently security-reviewed.
+# Implementation mapping: crates/sem-infrastructure/src/identity/runner_api.rs,
+#         crates/sem-protocol/src/runner_identity.rs,
+#         docs/architecture/computer-identity-enrollment-v1-implementation-design.md.
+#
+# Transport gate: SEM_RUNNER_CHANNEL_MODE = disabled (default, all endpoints 503)
+#                 | internal-http (explicit plaintext dev mode, audited)
+#                 | https (operator attests TLS termination in front of this listener).
+# In-process TLS termination is NOT implemented in V1; production MUST front this
+# channel with a TLS-terminating ingress. No insecure-verification-bypass option
+# exists anywhere in the SEM deliverables; client-side certificate validation is
+# mandatory on the Runner side.
+openapi: 3.1.0
+info:
+  title: Cognivance SEM — Runner Identity & Enrollment Channel
+  version: 1.0.0-draft
+servers:
+  - url: /internal/runner/v1
+paths:
+  /enrollments/redeem:
+    post:
+      summary: First-time Runner registration (one-time code redemption)
+      description: >
+        Redeems `ComputerId + RandomCode` and atomically binds the submitted
+        Runner public key to the SEM-issued immutable ComputerId. The random
+        component is high-entropy (256-bit), short-lived, single-use and stored
+        only as a SHA-256 verifier. Idempotent per request_id: identical retry
+        returns the original result (200, replay=true); different payload with
+        the same request_id is a 409 PAYLOAD_CONFLICT.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../json-schema/runner-identity-v1.schema.yaml#/components/schemas/RedeemRequest"
+      responses:
+        "201":
+          description: Enrollment completed
+          content:
+            application/json:
+              schema:
+                $ref: "../json-schema/runner-identity-v1.schema.yaml#/components/schemas/RedeemResult"
+        "200":
+          description: Idempotent replay of a previously completed enrollment
+        "400": { $ref: "#/components/responses/ProtocolError" }
+        "404": { $ref: "#/components/responses/ProtocolError" }
+        "409": { $ref: "#/components/responses/ProtocolError" }
+        "410": { $ref: "#/components/responses/ProtocolError" }
+        "503": { $ref: "#/components/responses/ProtocolError" }
+  /auth/challenges:
+    post:
+      summary: Issue a single-use proof-of-possession challenge
+      description: >
+        Returns a 32-byte CSPRNG nonce (60s TTL) bound to computer_id,
+        runner_id, current key_version, authority and purpose. The envelope is
+        signed by the SEM Service Identity Key (domain SEM-RUNNER-ASSERTION-V1)
+        so Runners can authenticate SEM before signing.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../json-schema/runner-identity-v1.schema.yaml#/components/schemas/ChallengeRequest"
+      responses:
+        "200":
+          description: Challenge issued
+          content:
+            application/json:
+              schema:
+                $ref: "../json-schema/runner-identity-v1.schema.yaml#/components/schemas/ChallengeResult"
+        "4xx": { $ref: "#/components/responses/ProtocolError" }
+        "5xx": { $ref: "#/components/responses/ProtocolError" }
+  /auth/verifications:
+    post:
+      summary: Verify proof-of-possession (authenticate purpose)
+      description: >
+        Verifies the Ed25519 signature over
+        `SEM-RUNNER-HTTP-AUTH-V1\n || JCS(transcript)` with the current active
+        Runner public key, then atomically consumes the challenge nonce.
+        Concurrent replays: exactly one succeeds. Success returns a short-lived
+        (300s) identity assertion signed by the SEM Service Identity Key — an
+        infrastructure identity fact, never business authorization.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../json-schema/runner-identity-v1.schema.yaml#/components/schemas/VerifyRequest"
+      responses:
+        "200":
+          description: Authenticated
+          content:
+            application/json:
+              schema:
+                $ref: "../json-schema/runner-identity-v1.schema.yaml#/components/schemas/VerifyResult"
+        "401": { $ref: "#/components/responses/ProtocolError" }
+        "409": { $ref: "#/components/responses/ProtocolError" }
+        "410": { $ref: "#/components/responses/ProtocolError" }
+        "4xx": { $ref: "#/components/responses/ProtocolError" }
+  /keys/rotations:
+    post:
+      summary: Online key rotation (old-key proof, same ComputerId)
+      description: >
+        The current private key signs a rotation transcript binding request_id,
+        nonce, current key_version, new public key and new_key_version
+        (must equal current+1). Switch is atomic: old version revoked, new
+        version active, ComputerId unchanged. Concurrent rotations serialize on
+        the runner row lock; the loser receives 412 STALE_KEY_VERSION.
+        Response loss is recovered by retrying the same request_id (idempotent).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../json-schema/runner-identity-v1.schema.yaml#/components/schemas/RotationRequest"
+      responses:
+        "201":
+          description: Rotation committed
+          content:
+            application/json:
+              schema:
+                $ref: "../json-schema/runner-identity-v1.schema.yaml#/components/schemas/RotationResult"
+        "200":
+          description: Idempotent replay of a previously committed rotation
+        "401": { $ref: "#/components/responses/ProtocolError" }
+        "409": { $ref: "#/components/responses/ProtocolError" }
+        "410": { $ref: "#/components/responses/ProtocolError" }
+        "412": { $ref: "#/components/responses/ProtocolError" }
+        "4xx": { $ref: "#/components/responses/ProtocolError" }
+components:
+  responses:
+    ProtocolError:
+      description: Contract error envelope (cognivance-sem-protocol ProtocolErrorEnvelope shape)
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              message_id: { type: [string, "null"], format: uuid }
+              in_reply_to: { type: [string, "null"], format: uuid }
+              error:
+                type: object
+                required: [code, class, retryable, detail]
+                properties:
+                  code:
+                    type: string
+                    description: |
+                      Runner-channel codes: RUNNER_CHANNEL_DISABLED | PAYLOAD_INVALID |
+                      VERSION_UNSUPPORTED | CODE_MALFORMED | CODE_UNKNOWN | CODE_EXPIRED |
+                      CODE_REVOKED | CODE_ALREADY_CONSUMED | COMPUTER_UNKNOWN | COMPUTER_RETIRED |
+                      COMPUTER_ALREADY_HAS_RUNNER | RUNNER_UNKNOWN | RUNNER_NOT_ACTIVE |
+                      KEY_INVALID | ALGORITHM_UNSUPPORTED | CHALLENGE_UNKNOWN |
+                      CHALLENGE_EXPIRED | CHALLENGE_ALREADY_USED | CHALLENGE_PURPOSE_MISMATCH |
+                      SIGNATURE_INVALID | STALE_KEY_VERSION | PAYLOAD_CONFLICT |
+                      METADATA_TOO_LARGE | INTERNAL_STORAGE_FAILED
+                  class: { type: string, enum: [protocol, conflict, transient] }
+                  retryable: { type: boolean }
+                  retry_after_ms: { type: [integer, "null"] }
+                  detail: { type: string }
+                  execution_id: { type: [string, "null"], format: uuid }
+                  expected_sequence: { type: [integer, "null"] }
+                  binding_epoch: { type: [integer, "null"] }
+  securitySchemes: {}
+security: []
+tags:
+  - name: runner-identity
+    description: >
+      SEM-managed infrastructure identity. None of these endpoints grant
+      business authority; AI-PM remains the sole business authority.

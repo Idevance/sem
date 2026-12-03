@@ -1,0 +1,145 @@
+{
+  "profile": "runner-identity-v1-shape-fixtures",
+  "status": "IMPLEMENTED / tested by Rust integration tests; NOT independently security-reviewed",
+  "note": "SHAPE fixtures for the runner identity channel (request/response samples and negative error classes). Signature values in these files are structural placeholders (base64 of fixed byte patterns) and are NOT verifiable vectors: Ed25519/JCS transcript correctness is proven by the Rust unit and real-PostgreSQL integration tests (runner_identity_auth_rotation.rs), following the D-04 crypto-vectors pattern for cross-language verification.",
+  "domains": {
+    "runner_proof_prefix": "SEM-RUNNER-HTTP-AUTH-V1\n",
+    "sem_assertion_prefix": "SEM-RUNNER-ASSERTION-V1\n",
+    "audience": "sem-runner-channel-v1",
+    "canonicalization": "RFC 8785 JCS restricted to ASCII strings and integers <= 2^53-1"
+  },
+  "positive": {
+    "redeem_request": {
+      "message_type": "runner.enrollment.redeem",
+      "schema_version": 1,
+      "request_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0001",
+      "payload": {
+        "computer_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002",
+        "enrollment_code": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+        "public_key": "qLOjAUKnuTCGyLp8X6MHQksLKoUqyseKuferQOnMb3o=",
+        "algorithm": "ed25519",
+        "runner_metadata": { "runner_version": "0.1.0", "os": "linux" }
+      }
+    },
+    "redeem_result_201": {
+      "request_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0001",
+      "computer_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002",
+      "runner_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003",
+      "key_version": 1,
+      "enrolled_at": "2026-12-04T00:00:00Z",
+      "replay": false
+    },
+    "challenge_result": {
+      "envelope": {
+        "challenge_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0004",
+        "purpose": "authenticate",
+        "computer_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002",
+        "runner_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003",
+        "key_version": 1,
+        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+        "issued_at": 1795608000,
+        "expires_at": 1795608060
+      },
+      "canonical_transcript": "{\"audience\":\"sem-runner-channel-v1\",\"authority\":\"sem.internal:8080\",\"challenge_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0004\",\"computer_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002\",\"expires_at\":1795608060,\"issued_at\":1795608000,\"key_version\":1,\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"purpose\":\"authenticate\",\"runner_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003\"}",
+      "sem_service": {
+        "key_id": "sem-identity-shape",
+        "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+      }
+    },
+    "rotation_request": {
+      "message_type": "runner.key.rotation",
+      "schema_version": 1,
+      "request_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0005",
+      "payload": {
+        "computer_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002",
+        "challenge_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0004",
+        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+        "new_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "new_key_version": 2,
+        "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+      }
+    }
+  },
+  "negative": [
+    {
+      "case": "expired code",
+      "expect_status": 410,
+      "expect_error_code": "CODE_EXPIRED"
+    },
+    {
+      "case": "revoked code",
+      "expect_status": 409,
+      "expect_error_code": "CODE_REVOKED"
+    },
+    {
+      "case": "already consumed code (second submission, new request_id)",
+      "expect_status": 409,
+      "expect_error_code": "CODE_ALREADY_CONSUMED"
+    },
+    {
+      "case": "code computer_id mismatch",
+      "expect_status": 400,
+      "expect_error_code": "CODE_MALFORMED"
+    },
+    {
+      "case": "malformed code (bad base64 / wrong length / bad uuid)",
+      "expect_status": 400,
+      "expect_error_code": "CODE_MALFORMED"
+    },
+    {
+      "case": "unknown code",
+      "expect_status": 404,
+      "expect_error_code": "CODE_UNKNOWN"
+    },
+    {
+      "case": "second active runner for one computer",
+      "expect_status": 409,
+      "expect_error_code": "COMPUTER_ALREADY_HAS_RUNNER"
+    },
+    {
+      "case": "invalid public key length",
+      "expect_status": 400,
+      "expect_error_code": "KEY_INVALID"
+    },
+    {
+      "case": "unsupported algorithm",
+      "expect_status": 400,
+      "expect_error_code": "ALGORITHM_UNSUPPORTED"
+    },
+    {
+      "case": "same request_id different payload (redeem or rotation)",
+      "expect_status": 409,
+      "expect_error_code": "PAYLOAD_CONFLICT"
+    },
+    {
+      "case": "proof signature invalid / nonce mismatch",
+      "expect_status": 401,
+      "expect_error_code": "SIGNATURE_INVALID"
+    },
+    {
+      "case": "nonce replay (challenge already consumed, incl. concurrent)",
+      "expect_status": 409,
+      "expect_error_code": "CHALLENGE_ALREADY_USED"
+    },
+    {
+      "case": "challenge expired",
+      "expect_status": 410,
+      "expect_error_code": "CHALLENGE_EXPIRED"
+    },
+    {
+      "case": "cross-purpose challenge reuse (authenticate vs key_rotation)",
+      "expect_status": 400,
+      "expect_error_code": "CHALLENGE_PURPOSE_MISMATCH"
+    },
+    {
+      "case": "concurrent rotation loser",
+      "expect_status": 412,
+      "expect_error_code": "STALE_KEY_VERSION"
+    },
+    {
+      "case": "channel disabled (default transport gate)",
+      "expect_status": 503,
+      "expect_error_code": "RUNNER_CHANNEL_DISABLED"
+    }
+  ]
+}

@@ -1,0 +1,191 @@
+# Runner Identity & Enrollment V1 — JSON Schema (Draft 2020-12)
+#
+# Status: IMPLEMENTED wire shapes (crates/sem-protocol/src/runner_identity.rs);
+#         independently security review pending.
+# All state-changing payloads reject undeclared fields. Transcripts sign with
+# Ed25519 over `SEM-RUNNER-HTTP-AUTH-V1\n || RFC 8785 JCS(transcript)` (Runner
+# proofs) or `SEM-RUNNER-ASSERTION-V1\n || JCS(...)` (SEM service signatures).
+
+$schema: "https://json-schema.org/draft/2020-12/schema"
+$id: "runner-identity-v1.schema.yaml"
+title: SEM Runner Identity Channel V1
+type: object
+
+components:
+  schemas:
+    Envelope:
+      type: object
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type:
+          type: string
+          enum:
+            - runner.enrollment.redeem
+            - runner.auth.challenge
+            - runner.auth.verify
+            - runner.key.rotation
+        schema_version: { type: integer, const: 1 }
+        request_id: { type: string, format: uuid }
+      additionalProperties: false
+
+    RedeemRequest:
+      type: object
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type: { const: runner.enrollment.redeem }
+        schema_version: { const: 1 }
+        request_id: { type: string, format: uuid }
+        payload:
+          type: object
+          required: [computer_id, enrollment_code, public_key, algorithm]
+          properties:
+            computer_id: { type: string, format: uuid }
+            # `<computer_id uuid>.<base64url 32B no pad>`; SEM stores only SHA-256(random).
+            enrollment_code: { type: string, minLength: 50, maxLength: 90 }
+            public_key:
+              type: string
+              contentEncoding: base64
+              pattern: "^[A-Za-z0-9+/]{43}=$"
+            algorithm: { const: ed25519 }
+            runner_metadata: { type: object, description: "non-sensitive install metadata; <= 4096 serialized bytes" }
+          additionalProperties: false
+
+    RedeemResult:
+      type: object
+      required: [request_id, computer_id, runner_id, key_version, enrolled_at, replay]
+      properties:
+        request_id: { type: string, format: uuid }
+        computer_id: { type: string, format: uuid }
+        runner_id: { type: string, format: uuid }
+        key_version: { type: integer, minimum: 1 }
+        enrolled_at: { type: string, format: date-time }
+        replay: { type: boolean }
+      additionalProperties: false
+
+    ChallengeRequest:
+      type: object
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type: { const: runner.auth.challenge }
+        schema_version: { const: 1 }
+        request_id: { type: string, format: uuid }
+        payload:
+          type: object
+          required: [computer_id, purpose]
+          properties:
+            computer_id: { type: string, format: uuid }
+            purpose: { enum: [authenticate, key_rotation] }
+          additionalProperties: false
+
+    ChallengeResult:
+      type: object
+      required: [envelope, canonical_transcript, sem_service]
+      properties:
+        envelope:
+          type: object
+          required: [challenge_id, purpose, computer_id, runner_id, key_version, nonce, issued_at, expires_at]
+          properties:
+            challenge_id: { type: string, format: uuid }
+            purpose: { enum: [authenticate, key_rotation] }
+            computer_id: { type: string, format: uuid }
+            runner_id: { type: string, format: uuid }
+            key_version: { type: integer, minimum: 1 }
+            nonce: { type: string, pattern: "^[A-Za-z0-9_-]{43}$", description: "base64url 32B CSPRNG" }
+            issued_at: { type: integer, description: "unix seconds" }
+            expires_at: { type: integer, description: "issued_at + 60" }
+          additionalProperties: false
+        canonical_transcript: { type: string, description: "JCS(auth transcript) the client must sign (verify sem_service first)" }
+        sem_service:
+          type: object
+          required: [key_id, signature]
+          properties:
+            key_id: { type: string }
+            signature: { type: string, pattern: "^[A-Za-z0-9+/]{88}==$" }
+          additionalProperties: false
+      additionalProperties: false
+
+    VerifyRequest:
+      type: object
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type: { const: runner.auth.verify }
+        schema_version: { const: 1 }
+        request_id: { type: string, format: uuid }
+        payload:
+          type: object
+          required: [challenge_id, nonce, signature]
+          properties:
+            challenge_id: { type: string, format: uuid }
+            nonce: { type: string, pattern: "^[A-Za-z0-9_-]{43}$" }
+            signature: { type: string, pattern: "^[A-Za-z0-9+/]{88}==$" }
+          additionalProperties: false
+
+    VerifyResult:
+      type: object
+      required: [computer_id, runner_id, key_version, authenticated_at, assertion_canonical, sem_service]
+      properties:
+        computer_id: { type: string, format: uuid }
+        runner_id: { type: string, format: uuid }
+        key_version: { type: integer, minimum: 1 }
+        authenticated_at: { type: string, format: date-time }
+        assertion_canonical: { type: string, description: "JCS identity assertion; expires_at = authenticated_at + 300" }
+        sem_service:
+          type: object
+          required: [key_id, signature]
+          properties:
+            key_id: { type: string }
+            signature: { type: string, pattern: "^[A-Za-z0-9+/]{88}==$" }
+          additionalProperties: false
+      additionalProperties: false
+
+    RotationRequest:
+      type: object
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type: { const: runner.key.rotation }
+        schema_version: { const: 1 }
+        request_id: { type: string, format: uuid, description: "rotation idempotency anchor" }
+        payload:
+          type: object
+          required: [computer_id, challenge_id, nonce, new_public_key, new_key_version, signature]
+          properties:
+            computer_id: { type: string, format: uuid }
+            challenge_id: { type: string, format: uuid }
+            nonce: { type: string, pattern: "^[A-Za-z0-9_-]{43}$" }
+            new_public_key: { type: string, pattern: "^[A-Za-z0-9+/]{43}=$" }
+            new_key_version: { type: integer, minimum: 2 }
+            signature: { type: string, pattern: "^[A-Za-z0-9+/]{88}==$" }
+          additionalProperties: false
+
+    RotationResult:
+      type: object
+      required: [request_id, computer_id, runner_id, key_version, rotated_at, replay]
+      properties:
+        request_id: { type: string, format: uuid }
+        computer_id: { type: string, format: uuid }
+        runner_id: { type: string, format: uuid }
+        key_version: { type: integer, minimum: 1 }
+        rotated_at: { type: string, format: date-time }
+        replay: { type: boolean }
+      additionalProperties: false
+
+    ProtocolErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        message_id: { type: [string, "null"], format: uuid }
+        in_reply_to: { type: [string, "null"], format: uuid }
+        error:
+          type: object
+          required: [code, class, retryable, detail]
+          properties:
+            code: { type: string }
+            class: { enum: [protocol, conflict, transient] }
+            retryable: { type: boolean }
+            retry_after_ms: { type: [integer, "null"] }
+            detail: { type: string }
+            execution_id: { type: [string, "null"], format: uuid }
+            expected_sequence: { type: [integer, "null"] }
+            binding_epoch: { type: [integer, "null"] }
+          additionalProperties: false
+      additionalProperties: false

@@ -78,6 +78,7 @@ These documents are the active design-review set. They are still drafts and must
 ## 5. Required design packages still to close
 
 - Runner enrollment and key trust: independently verifiable Runner identity, key rotation, revocation and recovery.
+  - **Update 2026-12-04:** the V1 implementation slice (service identity key, ComputerId issuance, one-time codes, redemption, HTTP proof-of-possession, rotation, authorized recovery + audit) is implemented and integration-tested; see [computer-identity-enrollment-v1-implementation-design.md](../computer-identity-enrollment-v1-implementation-design.md). Independent security review and the WSS transport layer remain open.
 - Delegated Harness credential bootstrap: ticket format, redemption endpoint, credential broker IPC, token storage, expiry and revocation.
 - Complete wire contract: canonical OpenAPI/JSON Schema, all request/event/ack/error envelopes, version negotiation and compatibility. Initial Draft schemas exist; D-04 remains open pending complete payloads, security/canonicalization decisions, validation and cross-repository contract fixtures.
 - SDK contract and release engineering: public API proposal exists; final ratification, async/runtime/TLS proof, distribution, semver policy, support window and bilateral CI remain open.
