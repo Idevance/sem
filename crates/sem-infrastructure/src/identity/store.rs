@@ -170,6 +170,44 @@ impl IdentityTx for PgIdentityTx {
         }))
     }
 
+    async fn enrollment_lock_by_code_hash(
+        &mut self,
+        random_code_hash: [u8; 32],
+    ) -> Result<Option<EnrollmentRow>, IdentityError> {
+        let row = sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                Uuid,
+                Vec<u8>,
+                String,
+                DateTime<Utc>,
+                DateTime<Utc>,
+                Option<DateTime<Utc>>,
+                Option<DateTime<Utc>>,
+            ),
+        >(
+            "SELECT enrollment_code_id, computer_id, random_code_hash, created_by,              created_at, expires_at, consumed_at, revoked_at              FROM computer_enrollment_code WHERE random_code_hash = $1 FOR UPDATE",
+        )
+        .bind(random_code_hash.as_slice())
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(|e| map_err("enrollment_lock_by_code_hash", e))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(EnrollmentRow {
+            enrollment_code_id: row.0,
+            computer_id: row.1,
+            random_code_hash: bytes32(row.2, "enrollment_lock_by_code_hash")?,
+            created_by: row.3,
+            created_at: row.4,
+            expires_at: row.5,
+            consumed_at: row.6,
+            revoked_at: row.7,
+        }))
+    }
+
     async fn enrollment_get(
         &mut self,
         enrollment_code_id: Uuid,

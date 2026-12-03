@@ -358,10 +358,11 @@ pub async fn redeem(
         };
     }
 
-    // 3. 定位注册码并裁决状态。
+    // 3. 定位注册码并裁决状态（FOR UPDATE：并发兑换在同一码上串行化，
+    //    输家确定性得到 CodeAlreadyConsumed，而非竞态相关的其他错误）。
     let hash = ports.hasher.hash(&random);
     let enrollment = tx
-        .enrollment_find_by_code_hash(hash)
+        .enrollment_lock_by_code_hash(hash)
         .await?
         .ok_or(IdentityError::CodeUnknown)?;
     let fact = EnrollmentFact {
@@ -589,12 +590,14 @@ pub async fn verify_authentication(
         return Err(IdentityError::NonceMismatch);
     }
 
+    // FOR UPDATE 锁定 runner：与轮换/恢复线性化——签名验证所用的
+    // key version 在本事务内不可能被并发切换或撤销。
     let runner = tx
-        .runner_get(row.runner_id)
+        .runner_lock_active_by_computer(row.computer_id)
         .await?
         .ok_or(IdentityError::RunnerUnknown)?;
-    if runner.status != RunnerStatus::Active {
-        return Err(IdentityError::RunnerNotActive);
+    if runner.runner_id != row.runner_id {
+        return Err(IdentityError::RunnerUnknown);
     }
     let key = tx
         .key_get_active(runner.runner_id)
@@ -722,12 +725,9 @@ pub async fn rotate_key(
     if computer.status != ComputerStatus::Active {
         return Err(IdentityError::ComputerRetired);
     }
-    // FOR UPDATE 锁 runner：并发轮换在行锁上串行化。
-    let runner = tx
-        .runner_lock_active_by_computer(cmd.computer_id)
-        .await?
-        .ok_or(IdentityError::RunnerUnknown)?;
 
+    // 锁序与 verify_authentication 一致（challenge → runner），消除
+    // verify/rotate 并发死锁窗口；并发轮换仍在 runner 行锁上串行化。
     let challenge = tx
         .challenge_lock(cmd.challenge_id)
         .await?
@@ -735,7 +735,7 @@ pub async fn rotate_key(
     if challenge.purpose != ChallengePurpose::KeyRotation {
         return Err(IdentityError::ChallengePurposeMismatch);
     }
-    if challenge.runner_id != runner.runner_id {
+    if challenge.computer_id != cmd.computer_id {
         return Err(IdentityError::SignatureInvalid);
     }
     challenge_usable(
@@ -748,6 +748,14 @@ pub async fn rotate_key(
     let nonce = decode_nonce(&cmd.nonce)?;
     if ports.hasher.hash(&nonce) != challenge.nonce_hash {
         return Err(IdentityError::NonceMismatch);
+    }
+
+    let runner = tx
+        .runner_lock_active_by_computer(challenge.computer_id)
+        .await?
+        .ok_or(IdentityError::RunnerUnknown)?;
+    if runner.runner_id != challenge.runner_id {
+        return Err(IdentityError::SignatureInvalid);
     }
 
     let current_key = tx
@@ -1085,6 +1093,16 @@ mod tests {
             id: Uuid,
         ) -> Result<Option<EnrollmentRow>, IdentityError> {
             Ok(self.enrollments.get(&id).cloned())
+        }
+        async fn enrollment_lock_by_code_hash(
+            &mut self,
+            hash: [u8; 32],
+        ) -> Result<Option<EnrollmentRow>, IdentityError> {
+            Ok(self
+                .enrollment_by_hash
+                .get(&hash)
+                .and_then(|id| self.enrollments.get(id))
+                .cloned())
         }
         async fn enrollment_insert(&mut self, row: EnrollmentRow) -> Result<(), IdentityError> {
             if self.enrollments.contains_key(&row.enrollment_code_id) {

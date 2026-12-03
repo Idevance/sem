@@ -194,6 +194,12 @@ pub trait IdentityTx: Send {
         &mut self,
         random_code_hash: [u8; 32],
     ) -> Result<Option<EnrollmentRow>, IdentityError>;
+    /// `FOR UPDATE` 版本：redeem 用它串行化同一注册码的并发兑换，
+    /// 输家在锁上读到的必然是已消费/已撤销的最终状态（确定性错误）。
+    async fn enrollment_lock_by_code_hash(
+        &mut self,
+        random_code_hash: [u8; 32],
+    ) -> Result<Option<EnrollmentRow>, IdentityError>;
     async fn enrollment_get(
         &mut self,
         enrollment_code_id: Uuid,

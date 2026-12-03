@@ -216,3 +216,46 @@ transcript = {
 - 采纳：V1 Option A 拓扑、computer/runner 身份分离、注册码 `ComputerId+RandomCode`、SEM 服务身份密钥首次初始化、旧钥证明轮换、管理员授权恢复。
 - 不纳入（范围外）：`computer_execution_slot`/派发事务/uncertainty quarantine（PR #9 的执行面属另一任务）；PR #9 保持 Draft 不动。
 - 新分支自最新 `origin/main`（964a136）创建；PR #9 中已被 main 更新文档取代的表述以 main 为准。
+
+## 15. 复审记录（2026-12-04，实现者自查 + 攻击者视角重读）
+
+发现并已修复：
+
+1. **轮换/恢复的密钥切换顺序**（集成测试暴露）：partial unique
+   `uq_runner_one_active_key` 是语句级约束，先插新 active 再撤旧必失败。
+   已改为同一事务内先撤旧、再插新（回滚安全，中间态不可见）。
+2. **redeem 并发确定性**（复审发现）：原先失败者可能因唯一索引时序得到
+   `COMPUTER_ALREADY_HAS_RUNNER` 或 `CODE_ALREADY_CONSUMED` 两种码。
+   已加 `enrollment_lock_by_code_hash`（FOR UPDATE）串行化同一注册码的
+   并发兑换——输家确定性得到 `CODE_ALREADY_CONSUMED`；20 并发测试已
+   收紧为逐个断言该错误码。
+3. **verify/rotate 死锁窗口**（复审发现）：两者锁序相反（verify:
+   challenge→runner；rotate: runner→challenge）。已统一 rotate 为
+   challenge→runner；现在所有用例锁序一致（enrollment→runner、
+   challenge→runner、runner→key），无环。
+4. **认证与轮换/恢复线性化**（复审发现）：verify 原先只读 runner，
+   与并发轮换无串行点。已改为 `runner_lock_active_by_computer`
+   （FOR UPDATE）——签名验证所用的 key version 在事务内不可被切换。
+
+复审通过项（逐条对照任务书 §Phase 8）：
+
+- 私钥泄漏：Service Identity Key `Debug` 脱敏（测试断言不含 seed/base64）；
+  错误与 tracing 不携带密钥材料；redeem 响应不回显注册码；CLI 注册码仅
+  stdout 一次。
+- 注册码重放：消费是条件 UPDATE（`consumed_at IS NULL AND revoked_at IS NULL
+  AND expires_at > now()`），已消费/已撤销/过期分别确定性报错。
+- 并发注册绕过：无（真库 20 并发恰一成功，唯一行 + 唯一消费 + 唯一幂等行）。
+- 并发轮换分叉：无（runner 行锁 + `new == current+1` + from-version 校验）。
+- 数据库半提交：无（每用例单事务；失败路径测试断言零副作用行）。
+- 身份覆盖/ComputerId 修改路径：无（computer_id 无 UPDATE 路径；公钥只追加
+  版本，撤销不可逆由 CHECK 与代码路径共同保证）。
+- 旧 Key 继续认证：无（challenge 绑定签发时版本 + 只对 active key 验证 +
+  runner 行锁防漂移；测试覆盖轮换后旧钥 401）。
+- 丢钥后未授权接管：无（重新兑换需要新的未消费码——本设计 CLI 一码一机、
+  不签发第二码；恢复仅限本地 CLI 且强制 operator+reason 审计）。
+- 错误释放执行槽：无（身份用例不引用 execution/inbox/release_log；测试断言
+  execution 行逐字段不变）。
+- D-04 Platform API：未触碰（execution_api/SemState 原样；既有 5 项集成
+  测试与 SDK crypto 向量测试全绿；两套密钥来源隔离有专项测试）。
+
+边界确认：认证成功不产生任何业务/派发授权；assertion 仅为身份事实（300s TTL）。

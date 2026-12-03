@@ -351,7 +351,12 @@ async fn concurrent_redeem_single_winner(pool: PgPool) {
                 .oneshot(request)
                 .await
                 .expect("respond");
-            (response.status(), i)
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("body");
+            let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, value, i)
         });
     }
 
@@ -363,13 +368,20 @@ async fn concurrent_redeem_single_winner(pool: PgPool) {
             .await
             .expect("no deadlock")
     {
-        let (status, i) = joined.expect("task joins");
+        let (status, result, i) = joined.expect("task joins");
         match status {
             StatusCode::CREATED => {
                 created += 1;
                 winner = Some(i);
             }
-            StatusCode::CONFLICT => conflicts += 1,
+            StatusCode::CONFLICT => {
+                // FOR UPDATE 串行化后，输家确定性得到「已消费」。
+                assert_eq!(
+                    result["error"]["code"], "CODE_ALREADY_CONSUMED",
+                    "competitor {i} got {result}"
+                );
+                conflicts += 1;
+            }
             other => panic!("unexpected status {other} from competitor {i}"),
         }
     }
