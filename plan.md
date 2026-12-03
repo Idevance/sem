@@ -81,3 +81,13 @@
 - [ ] Add cross-repo tests for same-Computer contention, different-Computer parallelism, duplicate delivery, disconnect/reconnect, process orphan, release race and SEM restart.
 
 No implementation or migration is authorized by this audit. Same-Computer multi-slot execution is out of scope.
+
+
+## 6. Computer identity and reservation design draft (2026-12-03)
+
+- [x] Drafted technical options for stable Computer identity, Runner mapping, atomic one-slot reservation, local process mutual exclusion and recovery: `docs/architecture/computer-identity-and-single-execution-design-draft.md`.
+- [x] Recommended V1: one active host-level Runner Supervisor per Computer; multiple Agent CLI/provider profiles remain selectable capabilities within that Runner.
+- [ ] Confirm V1 Runner topology and Computer identity enrollment/lifecycle.
+- [ ] Resolve Computer identity relationship to AI-PM `devenv.device` / `lease_client_id`.
+- [ ] Review candidate SEM persistence/transaction design and failure recovery.
+- [ ] Approve bilateral protocol/schema changes before implementation.
