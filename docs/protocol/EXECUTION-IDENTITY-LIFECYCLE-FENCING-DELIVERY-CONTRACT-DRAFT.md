@@ -269,36 +269,35 @@ When AI-PM decides a Run attempt no longer needs a runtime, it commits the busin
 
 ### Identity and MCP
 1. Human API key, SEM service signing key, and Runner authentication credential cannot be used as delegated Harness MCP credentials.
-2. SEM service key and Runner key are distinct; the SEM private key never leaves SEM and the Runner private key never leaves its host.
-3. A Computer enrollment code contains SEM-issued immutable ComputerId plus a one-time random component; only one successful redemption can bind a Runner public key.
-4. Replay, expiry, revocation and concurrent redemption of an enrollment code are rejected.
-5. Planned Runner key rotation requires proof using the old key, advances the key version and preserves ComputerId.
-6. Lost-key recovery requires administrator authorization, preserves ComputerId and does not release uncertain execution reservations.
 2. Grant is bound to exact tenant/project/task/run/attempt/execution/generation and Runner key.
 3. Cross-tenant, cross-project, cross-Task, wrong-Runner, wrong-epoch, expired, revoked, replayed and wrong-operation calls are rejected.
 4. A delegated grant cannot approve, formally review, accept, administer a project or set arbitrary Task status.
 5. Delegating actor and Harness executor remain distinct in audit; secrets never appear in prompt, SEM logs or ordinary process arguments.
-
+6. SEM service key and Runner key are distinct; the SEM private key never leaves SEM and the Runner private key never leaves its host.
+7. A Computer enrollment code contains SEM-issued immutable ComputerId plus a one-time random component; only one successful redemption can bind a Runner public key.
+8. Replay, expiry, revocation and concurrent redemption of an enrollment code are rejected.
+9. Planned Runner key rotation requires proof using the old key, advances the key version and preserves ComputerId.
+10. Lost-key recovery requires administrator authorization, preserves ComputerId and does not release uncertain execution reservations.
 ### Lifecycle and messaging
-6. Duplicate Platform request, duplicate Runner delivery, duplicate release and duplicate infrastructure event are idempotent.
-7. Same idempotency key with different payload is rejected.
-8. Outbox commit is atomic with the corresponding AI-PM business decision; crash/retry does not lose the intent.
-9. SEM restart recovers inbox, execution ledger, reservations and pending delivery/release without reconstructing business state.
-10. Event sequence gaps and stale binding events are detected and reconciled.
+11. Duplicate Platform request, duplicate Runner delivery, duplicate release and duplicate infrastructure event are idempotent.
+12. Same idempotency key with different payload is rejected.
+13. Outbox commit is atomic with the corresponding AI-PM business decision; crash/retry does not lose the intent.
+14. SEM restart recovers inbox, execution ledger, reservations and pending delivery/release without reconstructing business state.
+15. Event sequence gaps and stale binding events are detected and reconciled.
 
 ### Fencing and process safety
-11. Runner disconnect while Harness is alive does not free capacity or dispatch a competing Harness.
-12. Old Harness MCP calls fail after generation revocation, while test proves this does not count as process-exit evidence.
-13. PID reuse, Runner reboot, supervisor restart, delayed exit event and stale release cannot confuse process identity.
-14. Release arriving during startup prevents a late process from escaping the release fence.
-15. Rebind is denied until positive exit or independently verified isolation.
+16. Runner disconnect while Harness is alive does not free capacity or dispatch a competing Harness.
+17. Old Harness MCP calls fail after generation revocation, while test proves this does not count as process-exit evidence.
+18. PID reuse, Runner reboot, supervisor restart, delayed exit event and stale release cannot confuse process identity.
+19. Release arriving during startup prevents a late process from escaping the release fence.
+20. Rebind is denied until positive exit or independently verified isolation.
 
 ### Delivery
-16. Harness cannot self-complete Task; existing Task transition guards remain effective.
-17. Remote Git submission is verified from a host without access to Runner workspace.
-18. Changed-file facts are computed from Git objects, not copied from Harness claims.
-19. Process exit code 0 does not mark business Run/Task successful.
-20. Task completion may coexist with SEM releasing/uncertain; release failure does not roll back business completion.
+21. Harness cannot self-complete Task; existing Task transition guards remain effective.
+22. Remote Git submission is verified from a host without access to Runner workspace.
+23. Changed-file facts are computed from Git objects, not copied from Harness claims.
+24. Process exit code 0 does not mark business Run/Task successful.
+25. Task completion may coexist with SEM releasing/uncertain; release failure does not roll back business completion.
 
 ## 9. Decisions still open
 
