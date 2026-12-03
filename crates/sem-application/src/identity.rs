@@ -788,8 +788,11 @@ pub async fn rotate_key(
         return Err(IdentityError::ChallengeAlreadyUsed);
     }
 
-    // 原子切换：新版本 active、旧版本立即 revoked，ComputerId 不变。
+    // 原子切换：先撤旧（partial unique 只允许一把 active key，语句级约束
+    // 决定了必须先撤后插；同事务内回滚安全），ComputerId 不变。
     let next_version = KeyVersion(runner.current_key_version).next()?;
+    tx.key_revoke(runner.runner_id, runner.current_key_version, now)
+        .await?;
     tx.key_insert_active(KeyRow {
         runner_id: runner.runner_id,
         key_version: next_version.0,
@@ -801,8 +804,6 @@ pub async fn rotate_key(
         revoked_at: None,
     })
     .await?;
-    tx.key_revoke(runner.runner_id, runner.current_key_version, now)
-        .await?;
     tx.runner_set_key_version(runner.runner_id, next_version.0)
         .await?;
 
@@ -888,6 +889,9 @@ pub async fn recover_key(
         .ok_or(IdentityError::RunnerUnknown)?;
     let next_version = KeyVersion(current_key.key_version).next()?;
 
+    // 恢复同样先撤旧再插新（partial unique 语句级约束；同事务回滚安全）。
+    tx.key_revoke(runner.runner_id, current_key.key_version, now)
+        .await?;
     tx.key_insert_active(KeyRow {
         runner_id: runner.runner_id,
         key_version: next_version.0,
@@ -899,8 +903,6 @@ pub async fn recover_key(
         revoked_at: None,
     })
     .await?;
-    tx.key_revoke(runner.runner_id, runner.current_key_version, now)
-        .await?;
     tx.runner_set_key_version(runner.runner_id, next_version.0)
         .await?;
 
