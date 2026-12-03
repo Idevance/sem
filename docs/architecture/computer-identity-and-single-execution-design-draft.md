@@ -88,7 +88,6 @@ Candidate SEM-owned tables (names are illustrative):
 ### `computer`
 
 - `computer_id` primary key
-- `public_key` / `key_version` or a normalized key table
 - `status`: active / quarantined / revoked / retired
 - `display_name`, `platform`, optional labels
 - `created_at`, `last_seen_at`, `revoked_at`
