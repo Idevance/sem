@@ -60,6 +60,18 @@ Key lifecycle requirements: distinct key IDs per environment and direction; publ
 
 **Cryptographic decision approved:** Ed25519 + RFC 9421 + RFC 9530 is the V1 HTTP request/response authentication and integrity baseline. Exact covered-component sets, header names, timestamp/nonce bounds, OpenAPI representation, key lifecycle operations and interoperable test vectors remain D-04/D-09 closure items. The algorithm-family decision is closed; P0-01 remains open for wire-level specification and validation.
 
+## 1.2 Computer-level single-execution invariant (product requirement)
+
+The current product requirement is **cluster parallelism across multiple Computers, with at most one active or infrastructure-uncertain Task/Execution per stable Computer**. Installing multiple Agent providers/CLIs on one Computer does not create additional execution slots.
+
+SEM must atomically reserve the single execution capacity using a stable Computer identity after selecting a concrete Computer/Runner and before delivering an Execution. A Runner ID, WSS connection, boot_id, Harness process ID or Execution ID is not interchangeable with Computer identity. Multiple Runner registrations associated with one Computer must share the same capacity, unless enrollment strictly enforces one Runner per Computer and proves that mapping.
+
+Runner disconnect, heartbeat loss, SEM restart, stale resource telemetry, or a business Task terminal state does not independently prove Harness termination. An active or uncertain process keeps the Computer unavailable until reliable process cleanup evidence and execution-ledger reconciliation permit release. Duplicate delivery is idempotent and must not start a second process. Different Computers may run different authorized Tasks concurrently.
+
+AI-PM owns business candidate selection, dependencies, priority, authorization, project quotas and retry decisions. SEM owns Computer-level infrastructure admission/reservation. Runner Supervisor enforces local process mutual exclusion and reports process facts. Resource telemetry may influence Computer selection but must not create same-Computer multi-task capacity.
+
+See [Computer-Level Single-Execution Policy](./COMPUTER-LEVEL-SINGLE-EXECUTION-POLICY.md) for the complete identity model and implementation gates. This requirement does not authorize implementation; the protocol remains Draft until the wire-level identity, reservation, recovery and bilateral tests are reviewed. Historical ADR-SEM-26 is not an implementation contract.
+
 ## 2. Identifiers
 
 | Identifier | Owner | Purpose |

@@ -139,3 +139,10 @@ No implementation, migration, Phase 0 start or production-readiness claim is aut
 ## 11. Companion contract
 
 The detailed [Execution Identity, Lifecycle, Fencing and Delivery Contract](../protocol/EXECUTION-IDENTITY-LIFECYCLE-FENCING-DELIVERY-CONTRACT-DRAFT.md) specifies the proposed delegated grant, two-stage Runner-bound credential bootstrap, AI-PM Run / SEM Execution correlation, inbox/outbox idempotency, process evidence, dual fencing, uncertain Runner quarantine and remote Git evidence. It is a design draft and does not authorize implementation.
+
+
+## 12. Computer-level single-execution policy
+
+The product scheduling invariant is **multiple Computers may execute in parallel, but each stable Computer may have at most one active or infrastructure-uncertain Execution**. Multiple Agent providers installed on one Computer do not increase its capacity. SEM must reserve capacity by stable Computer identity, not merely by a transient Runner connection or boot identity; Runner Supervisor must prevent duplicate local Harness processes. Uncertain process state keeps the Computer quarantined until reliable cleanup evidence and ledger reconciliation.
+
+The full user-confirmed policy, identity table, responsibility split, recovery rules and implementation gates are recorded in [Computer-Level Single-Execution Policy](../protocol/COMPUTER-LEVEL-SINGLE-EXECUTION-POLICY.md). This is a product invariant; it does not authorize implementation or database constraint changes. Historical ADR-SEM-26 must not be used as a multi-slot implementation contract.

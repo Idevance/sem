@@ -54,3 +54,40 @@
 1. PR #1 骨架合入 → server 实现 → `docker/` 首个 Dockerfile → `publish-internal.sh docker` 解锁;
 2. PR #4/#5 评审批准 → SDK 版本升 0.2 → 内网首版正式发布;
 3. §2 前置条件满足 → 落地 `publish-public.yml`(本文件届时同步更新为实施记录)。
+
+
+## 4. Computer-level single-execution policy (2026-12-03)
+
+- [x] Product invariant confirmed: multiple Computers may execute different Tasks in parallel; each stable Computer may have at most one active or infrastructure-uncertain Execution.
+- [x] Full policy recorded at `docs/protocol/COMPUTER-LEVEL-SINGLE-EXECUTION-POLICY.md`.
+- [x] Authority boundary and Execution Message Protocol Draft now reference the policy; this does not authorize implementation.
+- [ ] Audit SEM implementation for stable Computer identity and atomic Computer-level reservation (not merely runner_id/connection-level locking).
+- [ ] Audit Runner Supervisor local single-process enforcement, duplicate delivery, process-exit evidence and orphan reconciliation.
+- [ ] Audit SEM restart recovery, uncertain-state quarantine, release idempotency and binding_epoch fencing.
+- [ ] Reconcile AI-PM migration 0053 / `lease_client_id` semantics with SEM-selected Computer identity and current dispatch path.
+- [ ] Update protocol schemas/OpenAPI and bilateral contract tests only after identity and lifecycle review.
+
+**Non-goal:** same-Computer multi-task / multi-slot execution. ADR-SEM-26 remains historical and cannot be used to enable it.
+
+
+## 5. Computer-level single-execution implementation audit (2026-12-03)
+
+- [x] Static code audit completed: `docs/audit/computer-single-execution-2026-12-03.md`.
+- [x] Confirmed current main has Platform HTTP inbox/get/release API only; Runner WSS execution engine is not wired into service runtime.
+- [x] Confirmed SEM domain/persistence have no stable ComputerId or Computer-level reservation/unique guard.
+- [ ] Design stable Computer enrollment identity and multi-Runner-to-Computer mapping.
+- [ ] Design durable atomic one-active-or-uncertain-Execution reservation per Computer.
+- [ ] Implement Runner WSS lifecycle and local Supervisor single-Harness mutual exclusion only after contract approval.
+- [ ] Add cross-repo tests for same-Computer contention, different-Computer parallelism, duplicate delivery, disconnect/reconnect, process orphan, release race and SEM restart.
+
+No implementation or migration is authorized by this audit. Same-Computer multi-slot execution is out of scope.
+
+
+## 6. Computer identity and reservation design draft (2026-12-03)
+
+- [x] Drafted technical options for stable Computer identity, Runner mapping, atomic one-slot reservation, local process mutual exclusion and recovery: `docs/architecture/computer-identity-and-single-execution-design-draft.md`.
+- [x] Recommended V1: one active host-level Runner Supervisor per Computer; multiple Agent CLI/provider profiles remain selectable capabilities within that Runner.
+- [ ] Confirm V1 Runner topology and Computer identity enrollment/lifecycle.
+- [ ] Resolve Computer identity relationship to AI-PM `devenv.device` / `lease_client_id`.
+- [ ] Review candidate SEM persistence/transaction design and failure recovery.
+- [ ] Approve bilateral protocol/schema changes before implementation.
