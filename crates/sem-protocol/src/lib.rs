@@ -1,7 +1,26 @@
 //! Versioned wire-level protocol primitives.
 //!
 //! Normative semantics are documented in
-//! docs/protocol/PLATFORM-SEM-RUNNER-PROTOCOL-V1.md.
+//! docs/protocol/PLATFORM-SEM-RUNNER-PROTOCOL-V1.md; Runner 通道身份/注册
+//! 契约见 `runner_identity` 与
+//! docs/architecture/computer-identity-enrollment-v1-implementation-design.md。
+
+pub mod canonical;
+pub mod runner_identity;
+
+pub use canonical::CanonicalJsonError;
+pub use runner_identity::{
+    auth_signed_bytes, auth_transcript, challenge_envelope_signed_bytes,
+    challenge_envelope_transcript, error_codes, format_enrollment_code, identity_assertion_signed_bytes,
+    identity_assertion_transcript, parse_enrollment_code, AuthChallengePayload,
+    AuthChallengeResult, AuthVerifyPayload, AuthVerifyResult, ChallengeEnvelope,
+    ChallengePurpose, EnrollmentRedeemPayload, EnrollmentRedeemResult, IdentityAssertion,
+    KeyRotationPayload, KeyRotationResult, RotationTranscriptFields, RunnerRequestEnvelope,
+    ServiceSignature, ASSERTION_AUDIENCE, ASSERTION_DOMAIN_PREFIX, ASSERTION_TTL_SECONDS,
+    ALGORITHM_ED25519, AUTH_AUDIENCE, AUTH_DOMAIN_PREFIX, CHALLENGE_TTL_SECONDS, CODE_RANDOM_BYTES,
+    MT_AUTH_CHALLENGE, MT_AUTH_VERIFY, MT_ENROLLMENT_REDEEM, MT_KEY_ROTATION,
+    RUNNER_API_VERSION, RUNNER_METADATA_MAX_BYTES, RUNNER_SCHEMA_VERSION,
+};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -50,5 +69,7 @@ mod tests {
         assert_eq!(HTTP_API_VERSION, "v1");
         assert_eq!(RUNNER_WSS_SUBPROTOCOL, "smark.runner.v1");
         assert_eq!(SCHEMA_VERSION_V1, 1);
+        assert_eq!(RUNNER_API_VERSION, "v1");
+        assert_eq!(RUNNER_SCHEMA_VERSION, 1);
     }
 }

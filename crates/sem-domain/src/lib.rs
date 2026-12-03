@@ -4,6 +4,16 @@
 //! deliberately do not live here. SEM stores references to Platform IDs and
 //! owns only its Runner/session/process-side concepts.
 
+pub mod error;
+pub mod identity;
+
+pub use error::IdentityError;
+pub use identity::{
+    challenge_usable, clamp_enrollment_ttl, enrollment_redeemable, ChallengeFact,
+    ChallengePurpose, ComputerId, ComputerStatus, EnrollmentFact, KeyStatus, KeyVersion,
+    RunnerStatus,
+};
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

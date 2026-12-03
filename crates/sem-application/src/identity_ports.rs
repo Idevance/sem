@@ -1,0 +1,263 @@
+//! Identity 域的 ports：事务内存储操作、时钟、ID/随机源、哈希、
+//! Runner 公钥验签、SEM Service Identity Key 签名。
+//!
+//! 本 crate 不依赖 sqlx / HTTP：事务边界由 adapter（sem-infrastructure /
+//! sem-server CLI）持有——adapter 打开 `PgIdentityTx`，调用
+//! [`crate::identity`] 的 use case 函数，提交或回滚。
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use sem_domain::{ComputerStatus, RunnerStatus};
+use serde_json::Value;
+use std::sync::Arc;
+use uuid::Uuid;
+
+use sem_domain::IdentityError;
+
+// ---------------------------------------------------------------------------
+// 行结构（与应用层共用；infra 负责与 SQL 行互转）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ComputerRow {
+    pub computer_id: Uuid,
+    pub status: ComputerStatus,
+    pub display_name: String,
+    pub created_at: DateTime<Utc>,
+    pub retired_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnrollmentRow {
+    pub enrollment_code_id: Uuid,
+    pub computer_id: Uuid,
+    pub random_code_hash: [u8; 32],
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub consumed_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunnerRow {
+    pub runner_id: Uuid,
+    pub computer_id: Uuid,
+    pub status: RunnerStatus,
+    pub current_key_version: u64,
+    pub created_at: DateTime<Utc>,
+    pub last_authenticated_at: Option<DateTime<Utc>>,
+    pub metadata: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct KeyRow {
+    pub runner_id: Uuid,
+    pub key_version: u64,
+    pub algorithm: String,
+    pub public_key: [u8; 32],
+    pub status: sem_domain::KeyStatus,
+    pub created_at: DateTime<Utc>,
+    pub activated_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChallengeRow {
+    pub challenge_id: Uuid,
+    pub runner_id: Uuid,
+    pub computer_id: Uuid,
+    pub purpose: sem_domain::ChallengePurpose,
+    pub nonce_hash: [u8; 32],
+    pub key_version: u64,
+    pub issued_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub consumed_at: Option<DateTime<Utc>>,
+}
+
+/// redeem 的幂等锚点行（只在成功后落库）。
+#[derive(Debug, Clone)]
+pub struct IdempotentRedeemRow {
+    pub request_id: Uuid,
+    pub computer_id: Uuid,
+    pub runner_id: Uuid,
+    pub key_version: u64,
+    pub payload_hash: [u8; 32],
+}
+
+/// key rotation 的幂等锚点行（只在成功后落库）。
+#[derive(Debug, Clone)]
+pub struct IdempotentRotationRow {
+    pub request_id: Uuid,
+    pub runner_id: Uuid,
+    pub from_key_version: u64,
+    pub to_key_version: u64,
+    pub payload_hash: [u8; 32],
+}
+
+/// 追加式身份审计事件。
+#[derive(Debug, Clone)]
+pub struct AuditEventRow {
+    pub event_id: Uuid,
+    pub occurred_at: DateTime<Utc>,
+    pub action: &'static str,
+    pub computer_id: Option<Uuid>,
+    pub runner_id: Option<Uuid>,
+    pub enrollment_code_id: Option<Uuid>,
+    pub key_version: Option<u64>,
+    pub operator: Option<String>,
+    pub detail: Value,
+}
+
+/// 审计动作枚举（写入唯一允许的取值集合）。
+pub mod audit_actions {
+    pub const COMPUTER_CREATED: &str = "computer.created";
+    pub const ENROLLMENT_ISSUED: &str = "enrollment.issued";
+    pub const ENROLLMENT_REVOKED: &str = "enrollment.revoked";
+    pub const ENROLLMENT_REDEEMED: &str = "enrollment.redeemed";
+    pub const RUNNER_ENROLLED: &str = "runner.enrolled";
+    pub const RUNNER_AUTHENTICATED: &str = "runner.authenticated";
+    pub const RUNNER_KEY_ROTATED: &str = "runner.key_rotated";
+    pub const RUNNER_KEY_RECOVERED: &str = "runner.key_recovered";
+}
+
+// ---------------------------------------------------------------------------
+// 非事务 ports
+// ---------------------------------------------------------------------------
+
+pub trait Clock: Send + Sync {
+    fn now(&self) -> DateTime<Utc>;
+}
+
+pub trait IdGenerator: Send + Sync {
+    fn new_id(&self) -> Uuid;
+}
+
+/// CSPRNG 随机字节源（注册码 random 分量 / challenge nonce）。
+pub trait RandomSource: Send + Sync {
+    fn random_32(&self) -> [u8; 32];
+}
+
+pub trait CodeHasher: Send + Sync {
+    /// SHA-256；注册码 random 分量、nonce、幂等 payload 指纹共用。
+    fn hash(&self, data: &[u8]) -> [u8; 32];
+}
+
+pub trait RunnerKeyVerifier: Send + Sync {
+    /// Ed25519 verify；任何失败（长度/格式/签名不匹配）都返回 Err。
+    fn verify(
+        &self,
+        public_key: &[u8; 32],
+        message: &[u8],
+        signature: &[u8; 64],
+    ) -> Result<(), IdentityError>;
+}
+
+/// SEM Service Identity Key 的签名面。私钥只在 adapter 内部；
+/// 实现必须保证私钥不进 Debug/日志/错误信息。
+pub trait ServiceKeySigner: Send + Sync {
+    fn key_id(&self) -> &str;
+    fn sign(&self, message: &[u8]) -> Result<[u8; 64], IdentityError>;
+}
+
+/// 用例依赖包（由 adapter 一次性装配）。
+#[derive(Clone)]
+pub struct IdentityPorts {
+    pub clock: Arc<dyn Clock>,
+    pub ids: Arc<dyn IdGenerator>,
+    pub random: Arc<dyn RandomSource>,
+    pub hasher: Arc<dyn CodeHasher>,
+    pub verifier: Arc<dyn RunnerKeyVerifier>,
+    pub signer: Arc<dyn ServiceKeySigner>,
+}
+
+// ---------------------------------------------------------------------------
+// 事务内存储 port
+// ---------------------------------------------------------------------------
+
+/// 单个身份事务内的存储操作面。实现方（PostgreSQL）必须保证：
+/// - `*_lock` 带 `FOR UPDATE` 语义（并发串行化锚点）；
+/// - 唯一约束冲突映射为 [`IdentityError::StoreConflict`] 或
+///   [`IdentityError::ComputerOccupied`]；
+/// - 其余 SQL 失败映射为 [`IdentityError::StoreFailure`]，不泄漏 SQL 细节。
+#[async_trait]
+pub trait IdentityTx: Send {
+    async fn computer_get(&mut self, computer_id: Uuid) -> Result<Option<ComputerRow>, IdentityError>;
+    async fn computer_insert(&mut self, row: ComputerRow) -> Result<(), IdentityError>;
+
+    async fn enrollment_find_by_code_hash(
+        &mut self,
+        random_code_hash: [u8; 32],
+    ) -> Result<Option<EnrollmentRow>, IdentityError>;
+    async fn enrollment_get(
+        &mut self,
+        enrollment_code_id: Uuid,
+    ) -> Result<Option<EnrollmentRow>, IdentityError>;
+    async fn enrollment_insert(&mut self, row: EnrollmentRow) -> Result<(), IdentityError>;
+    /// 条件消费：只在未消费/未撤销/未过期时置 consumed。返回 false = 状态竞争。
+    async fn enrollment_consume(
+        &mut self,
+        enrollment_code_id: Uuid,
+        runner_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool, IdentityError>;
+    async fn enrollment_revoke(
+        &mut self,
+        enrollment_code_id: Uuid,
+        operator: &str,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, IdentityError>;
+
+    async fn enrollment_request_get(
+        &mut self,
+        request_id: Uuid,
+    ) -> Result<Option<IdempotentRedeemRow>, IdentityError>;
+    async fn enrollment_request_insert(&mut self, row: IdempotentRedeemRow) -> Result<(), IdentityError>;
+
+    /// 唯一约束 `uq_runner_active_per_computer` 冲突 → `ComputerOccupied`。
+    async fn runner_insert(&mut self, row: RunnerRow) -> Result<(), IdentityError>;
+    /// `FOR UPDATE` 锁定该 computer 的 active runner（轮换串行化锚点）。
+    async fn runner_lock_active_by_computer(
+        &mut self,
+        computer_id: Uuid,
+    ) -> Result<Option<RunnerRow>, IdentityError>;
+    async fn runner_get(&mut self, runner_id: Uuid) -> Result<Option<RunnerRow>, IdentityError>;
+    async fn runner_touch_authenticated(
+        &mut self,
+        runner_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<(), IdentityError>;
+    async fn runner_set_key_version(
+        &mut self,
+        runner_id: Uuid,
+        key_version: u64,
+    ) -> Result<(), IdentityError>;
+
+    async fn key_get_active(&mut self, runner_id: Uuid) -> Result<Option<KeyRow>, IdentityError>;
+    async fn key_insert_active(&mut self, row: KeyRow) -> Result<(), IdentityError>;
+    async fn key_revoke(
+        &mut self,
+        runner_id: Uuid,
+        key_version: u64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, IdentityError>;
+
+    async fn challenge_insert(&mut self, row: ChallengeRow) -> Result<(), IdentityError>;
+    async fn challenge_lock(&mut self, challenge_id: Uuid)
+        -> Result<Option<ChallengeRow>, IdentityError>;
+    /// 原子消费（`WHERE consumed_at IS NULL`）；false = 已被并发消费。
+    async fn challenge_consume(
+        &mut self,
+        challenge_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool, IdentityError>;
+
+    async fn rotation_request_get(
+        &mut self,
+        request_id: Uuid,
+    ) -> Result<Option<IdempotentRotationRow>, IdentityError>;
+    async fn rotation_request_insert(&mut self, row: IdempotentRotationRow) -> Result<(), IdentityError>;
+
+    async fn audit_insert(&mut self, row: AuditEventRow) -> Result<(), IdentityError>;
+}
