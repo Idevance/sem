@@ -2,23 +2,24 @@
 
 - Status: **Revised proposal / user review required**.
 - Decision ID: SEM-D-01.
-- Scope: Runner enrollment, cryptographic identity, SEM WSS authentication, and identity binding for AI-PM delegated execution grants.
+- Scope: Runner enrollment, cryptographic identity, authenticated SEM control-channel identity, and identity binding for AI-PM delegated execution grants. Persistent WSS transport is deferred to the SEM 2.0 evaluation.
 - Authority: **SEM owns Runner infrastructure identity and enrollment. AI-PM owns business authorization and delegated Harness grants.**
 - Design inspiration: GitLab Runner's operator workflow (create a registration credential in the control plane, then register from the Runner host using the SEM URL and credential). The registration token is not a permanent Runner credential.
 - This is a design proposal, not an approved implementation or migration. No code or migration is authorized.
 
 ## 1. Decision direction
 
-Adopt a **SEM-issued one-time registration token + Runner-generated keypair + SEM-issued Runner identity** model.
+Adopt a **SEM-issued immutable ComputerId + one-time Computer enrollment code + Runner-generated keypair** model. SEM assigns a RunnerId when the first Runner key is successfully bound.
 
 Desired operator flow:
 
-1. An administrator signs in to SEM and creates a Runner registration record.
-2. SEM generates a registration token and displays a registration command/configuration.
-3. An operator runs the registration command on the Runner host, supplying the SEM registry URL and registration token.
-4. The Runner generates its own asymmetric keypair locally and submits its public key with the registration token over the configured internal HTTP or HTTPS endpoint.
-5. SEM atomically consumes the token, creates the permanent runner_id, binds the public key, and returns the Runner identity/configuration.
-6. The Runner starts its service and authenticates to SEM over WSS using proof of possession of its private key.
+1. On first initialization, SEM automatically generates and durably stores its own service signing keypair. The SEM private key never leaves the service and is distinct from Runner keys.
+2. An authenticated SEM administrator asks SEM to enroll a new Computer.
+3. SEM allocates an immutable ComputerId and generates a one-time code displayed as `ComputerId + RandomCode`.
+4. The operator supplies that code to the Runner host through a protected input channel.
+5. The Runner generates its own asymmetric keypair locally and submits the code and public key to SEM.
+6. SEM validates and atomically consumes the random code, binds that public key to the code's ComputerId, creates the Runner registration and assigns a RunnerId.
+7. The Runner keeps its private key locally and proves possession for subsequent authenticated SEM control-channel sessions.
 
 ## 2. Authority boundary
 
@@ -33,27 +34,24 @@ Desired operator flow:
 
 ### 3.1 Creation in SEM
 
-An authenticated SEM administrator creates a registration record with at least:
+An authenticated SEM administrator requests enrollment of one new Computer. SEM itself allocates the immutable `computer_id` and creates an enrollment record with expiry, revocation state and administrator/audit identity.
 
-- target Runner pool/group;
-- permitted Runner supervision mode(s), with unattended as the default;
-- optional labels/capability constraints;
-- registration expiry;
-- maximum successful registrations (default: one);
-- administrator/audit identity.
+SEM generates a cryptographically random, high-entropy `RandomCode` (recommended minimum: 256 bits of entropy). The displayed one-time code has exactly two logical components:
 
-SEM generates a cryptographically random, high-entropy token (recommended minimum: 256 bits of entropy). The raw token is displayed only at creation time. SEM stores only a verifier/hash, never the raw token.
+`ComputerId + RandomCode`
+
+The ComputerId identifies the SEM-created enrollment target; the RandomCode is the secret proof required to redeem it. The raw RandomCode is displayed only at issuance. SEM stores only a verifier/hash of the random component, never the raw code. The code is scoped to that ComputerId and SEM service instance.
 
 Recommended V1 policy:
 
-- single-use by default;
+- single-use, with exactly one Runner public key bound to the ComputerId;
 - short expiry (recommended default: 10 minutes, configurable within a safe bounded range);
-- bound to one SEM instance and one target pool;
+- bound to one SEM service instance and one immutable ComputerId;
 - revocable before redemption;
-- atomically consumed with Runner creation so concurrent redemption cannot create multiple Runners;
-- never reused for reconnects, heartbeats, WSS sessions or task delivery.
+- atomically consumed with Runner creation so concurrent redemption cannot create multiple Runner bindings;
+- never reused for reconnects, heartbeats, authenticated sessions or task delivery.
 
-The registration token is a bootstrap secret, not a Runner identity and not a delegated Harness credential.
+The enrollment code is a bootstrap secret, not a Runner identity, not a reusable Computer credential and not a delegated Harness credential.
 
 ### 3.2 Runner host registration
 
@@ -70,16 +68,16 @@ Command-line arguments may be exposed through shell history, process listings or
 ### 3.3 Key generation and redemption
 
 1. The Runner CLI/Supervisor generates a fresh per-installation signing keypair on the Runner host before redemption.
-2. Recommended initial algorithm: Ed25519.
-3. The private key is persisted locally under the Runner service identity with restrictive OS permissions; use an OS-protected keystore/TPM-backed storage when supported. The private key never leaves the host.
-4. The Runner submits the registration token, public key, algorithm/key version, installation-generated request ID and basic host metadata to SEM over the configured internal HTTP or HTTPS transport.
-5. SEM validates token scope, expiry, revocation and remaining use count; it atomically consumes the token while creating the Runner record.
-6. SEM returns the assigned immutable runner_id, key version and SEM connection configuration.
-7. If the response is lost after SEM commits redemption, an idempotent request ID or narrowly scoped recovery mechanism must recover the same result without creating a second Runner or making the token reusable for a new identity.
+2. Recommended initial algorithm: Ed25519; final algorithm remains subject to security review.
+3. The Runner private key is persisted locally under the Runner service identity with restrictive OS permissions; use an OS-protected keystore/TPM-backed storage when supported. The private key never leaves the host.
+4. The Runner submits the `ComputerId + RandomCode`, public key, algorithm/key version, installation-generated request ID and basic host metadata to SEM over the configured internal HTTP or HTTPS transport.
+5. SEM validates the ComputerId, random-code verifier, expiry and revocation state; it atomically consumes the code while binding the public key and creating the Runner record.
+6. SEM returns the immutable ComputerId, assigned runner_id, key version and SEM connection configuration.
+7. If the response is lost after SEM commits redemption, an idempotent request ID or narrowly scoped recovery mechanism must recover the same ComputerId/Runner binding without making the code reusable for another key.
 
 The registration token is never used after successful enrollment and must not be stored in steady-state Runner configuration.
 
-## 4. WSS authentication and Runner lifecycle
+## 4. Runner authentication and lifecycle (transport-neutral identity requirements; WSS deferred to 2.0)
 
 1. Runner opens outbound TLS/WSS to SEM; no inbound Runner port is required.
 2. SEM sends a fresh, short-lived challenge bound to the connection/session and protocol version.
@@ -91,14 +89,14 @@ The registration token is never used after successful enrollment and must not be
 A Runner ID, IP address, hostname, self-declared public key or registration token alone is insufficient to authenticate a steady-state connection.
 
 SEM supports key rotation and revocation:
-- Planned rotation: authenticated Runner proves possession of the current key and submits a new public key; SEM creates the next key version. Any overlap is bounded. Execution grants remain bound to one exact key version/identity generation.
-- Compromise: SEM revokes the key/Runner, rejects new WSS sessions and stops new deliveries. Revocation does not prove an already-running Harness process has stopped.
-- Lost key/reinstalled host: revoke the old key and perform a new administrator-authorized registration. Do not recover or copy the old private key from SEM.
+- Planned rotation: authenticated Runner proves possession of the current private key and submits a new public key; SEM atomically advances the key version and binds the new key to the same immutable ComputerId. The old key is invalidated according to the reviewed cutover policy. Execution grants remain bound to one exact key version/identity generation.
+- Compromise: SEM revokes the key/Runner, rejects new authenticated sessions and stops new deliveries. Revocation does not prove an already-running Harness process has stopped.
+- Lost key/reinstalled host: the old key cannot authorize ordinary online rotation. Require an explicit SEM administrator-authorized recovery ceremony and fresh one-time recovery authorization; preserve the original ComputerId, revoke the old key, and do not inherit old process bindings/reservations until independently reconciled. Do not recover or copy the old private key from SEM.
 - Re-registration must not silently inherit old process bindings, reservations or execution authority.
 
-## 4.1 Online detection and dispatch eligibility over the existing WSS session
+## 4.1 WSS liveness and dispatch design (2.0 candidate; not a 1.x delivery prerequisite)
 
-The Runner maintains one outbound, authenticated, long-lived WSS connection to SEM. SEM does not open a new TCP/WSS connection for each task and does not use an HTTP polling loop to discover Runner availability.
+This subsection preserves the previously explored persistent-WSS design as a 2.0 candidate only. It is not a 1.x implementation requirement; 1.x identity and execution contracts must remain transport-neutral.
 
 **A live WSS socket is necessary but not sufficient to declare a Runner dispatch-ready.** TCP/WSS can remain established while the Runner Supervisor is stalled, overloaded, draining, or unable to start a process. SEM therefore maintains separate connection, liveness and admission facts.
 
@@ -180,7 +178,7 @@ This replaces the earlier proposal that AI-PM creates each Runner enrollment int
 - Token redemption is atomic and replay-safe; concurrent redemption cannot create duplicate Runner identities.
 - Registration tokens, private keys, delegated MCP tokens and bootstrap tickets must never appear in prompts, workspace files, ordinary logs or telemetry.
 - Private keys are unique per Runner installation and never shared across hosts.
-- SEM identity-signing keys (if signed assertions are used) are separate from Runner keys and protected as control-plane secrets.
+- SEM automatically creates a durable service signing keypair on first initialization; its private key is SEM-only, distinct from Runner keys, survives ordinary restarts and is protected as a control-plane secret. Service-key backup, rotation and emergency recovery are explicit lifecycle operations.
 - AI-PM pins/trusts SEM identity verification keys through an authenticated, versioned key-distribution process. Rotation and emergency revocation are explicit.
 - SEM registration endpoints require authenticated administrator authorization; Runner redemption endpoints are rate-limited and audited.
 - Registration must not expose arbitrary pool selection or privilege escalation through caller-controlled metadata.
@@ -201,15 +199,17 @@ This replaces the earlier proposal that AI-PM creates each Runner enrollment int
 
 Transport configuration must define HTTP/HTTPS selection, trust-store/CA-bundle and certificate/public-key pin formats, hostname verification, redirect policy, certificate renewal/rotation/overlap/revocation, and how trust material is provisioned to Runner hosts. Self-signed certificates are supported when explicitly trusted; disabling certificate verification is not.
 
-- Exact registration API path, request/response schema and idempotency semantics.
-- Exact token encoding/prefix, hash/KDF choice, storage and rate limits.
+- Exact Computer enrollment API path, request/response schema and idempotency semantics.
+- Exact ComputerId and RandomCode encoding, hash/KDF choice, storage and rate limits.
+- SEM service signing-key storage, backup, rotation and emergency recovery.
 - Exact CLI command name and secure token input modes.
 - Runner private-key storage profile for Linux and Windows service deployments.
 - WSS challenge canonicalization, signature domain separation and replay window.
 - SEM identity assertion format (e.g. JWS/COSE) or authenticated identity lookup contract for AI-PM.
 - SEM signing-key distribution, rotation and emergency revocation.
 - Recovery behavior when SEM commits redemption but the response is lost.
-- Whether a registration record can permit multiple registrations; default remains one.
+- Exact administrator-authorized recovery ceremony after Runner private-key loss; ComputerId remains immutable.
+- Whether a Computer enrollment can bind multiple Runner registrations; V1 Option A remains one active Runner per Computer.
 - Audit retention and administrative recovery procedures.
 
 ## 9. Acceptance tests
