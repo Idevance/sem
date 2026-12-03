@@ -9,7 +9,7 @@
 
 ### Goals
 
-1. Give each physical/virtual computer a stable SEM-recognized identity that survives Runner process restart and WSS reconnect.
+1. Give each physical/virtual computer a stable SEM-recognized identity that survives Runner process restart and authenticated control-channel reconnect.
 2. Atomically reserve one and only one execution slot per Computer across concurrent scheduler workers.
 3. Allow different Computers to execute different Tasks concurrently.
 4. Allow multiple Agent providers/CLIs to be installed on one Computer while selecting only one provider for its active Task.
@@ -93,6 +93,14 @@ Candidate SEM-owned tables (names are illustrative):
 - `display_name`, `platform`, optional labels
 - `created_at`, `last_seen_at`, `revoked_at`
 
+### `computer_enrollment_code`
+
+- enrollment record ID
+- target `computer_id` foreign key
+- random-code verifier/hash (never the raw code)
+- expiry, consumed/revoked state and audit metadata
+- atomic single-use redemption constraint
+
 ### `runner`
 
 - `runner_id` primary key
@@ -135,7 +143,7 @@ An alternative is a partial unique index on `execution(computer_id)` over active
    - insert `computer_execution_slot(computer_id, execution_id, binding_epoch, state='reserved')`;
    - bind the selected Computer/Runner and advance execution state/version.
 4. Unique conflict means the Computer is busy; SEM tries another Computer or leaves the request queued. It must not create another slot.
-5. After commit, SEM delivers the request over the authenticated Runner WSS session.
+5. After commit, SEM delivers the request over the authenticated Runner control channel (transport selected separately; persistent WSS is deferred to 2.0).
 6. Runner Supervisor durably deduplicates `delivery_id`, acquires a host-local single-process lock, writes its process registry, launches the selected Agent profile and reports exact process identity.
 7. The same execution request retry reuses the original `execution_id`; duplicate delivery returns the existing disposition and cannot start a second Harness.
 8. Different Computers can reserve and run independent executions concurrently.
@@ -148,7 +156,7 @@ The SEM transaction is the authoritative Computer capacity gate. AI-PM does not 
 - SEM validates `execution_id + binding_epoch`, marks the slot releasing, and sends a stop request.
 - Runner Supervisor performs graceful/forced stop under policy and reports exact process-exit/cleanup evidence.
 - SEM marks the execution released and frees the Computer slot only after the positive evidence is accepted and reconciled.
-- WSS disconnect, missing heartbeat, missing PID in a later process listing, workspace deletion, or Task terminal status cannot free the slot.
+- control-channel disconnect, missing heartbeat, missing PID in a later process listing, workspace deletion, or Task terminal status cannot free the slot.
 - If the host is permanently lost and cannot prove termination, the slot remains quarantined until an independently verified host isolation/retirement procedure is completed. Human override must be explicit, audited and must not falsely claim the process exited.
 
 ## 7. AI-PM integration
@@ -170,15 +178,20 @@ The SEM transaction is the authoritative Computer capacity gate. AI-PM does not 
 7. Release arrives before process start completes: late start is fenced.
 8. Old binding release/observation after rebind: rejected by epoch fencing.
 9. SEM restart with active and uncertain slots: all occupancy restored, no optimistic free slot.
-10. Host key loss/re-enrollment: old slot and old process authority are not silently inherited.\n13. A valid one-time enrollment code binds at most one Runner public key to the SEM-issued ComputerId; replay and concurrent redemption fail.\n14. Planned Runner key rotation requires proof using the currently trusted private key and preserves ComputerId.\n15. SEM service restart preserves its service identity; it does not silently regenerate the service key.
-11. Attempt to register a second active Runner for the same Computer under V1 Option A: rejected transactionally.
-12. AI-PM retry creates a new execution_id only after the old attempt's safety/recovery policy permits it.
+10. Host key loss/re-enrollment: old slot and old process authority are not silently inherited.
+11. A valid one-time enrollment code binds at most one Runner public key to the SEM-issued ComputerId; replay and concurrent redemption fail.
+12. Planned Runner key rotation requires proof using the currently trusted private key and preserves ComputerId.
+13. SEM service restart preserves its service identity; it does not silently regenerate the service key.
+14. Attempt to register a second active Runner for the same Computer under V1 Option A: rejected transactionally.
+15. AI-PM retry creates a new execution_id only after the old attempt's safety/recovery policy permits it.
 
 ## 9. Open design questions before implementation
 
 - Should V1 strictly enforce one active Runner registration per Computer (recommended), or support multiple Runner registrations sharing one Computer slot from day one?
-- Which OS-protected storage mechanisms are supported for the Runner private key on Windows and Linux?\n- Which durable secret store and backup/recovery policy protect the SEM service private key?
-- What exact host-isolation/retirement evidence permits an operator to release a permanently unreachable Computer slot?\n- What exact administrator-authorized recovery ceremony is required when the Runner private key is lost, while preserving the immutable ComputerId?
+- Which OS-protected storage mechanisms are supported for the Runner private key on Windows and Linux?
+- Which durable secret store and backup/recovery policy protect the SEM service private key?
+- What exact host-isolation/retirement evidence permits an operator to release a permanently unreachable Computer slot?
+- What exact administrator-authorized recovery ceremony is required when the Runner private key is lost, while preserving the immutable ComputerId?
 - Should AI-PM's existing `devenv.device` identity be linked to SEM `computer_id`, or remain a separate legacy Client Registry identity with an explicit mapping?
 
 No code, migration, protocol schema, or deployment change is authorized by this draft. Resolve these questions and complete bilateral review first.
