@@ -1,7 +1,7 @@
 # PLAN.md — cognivance-sem 发布路线
 
 - 状态:**进行中 / 部分暂缓**
-- 更新:2026-11-29(PR #6 SDK 骨架落地后)
+- 更新:2026-12-04
 
 ## 1. 已实现:内网发布(scripts/publish-internal.sh)
 
@@ -11,7 +11,7 @@
 | Verdaccio | `http://192.168.2.12:14873/` | `SEM_NPM_TOKEN` | `@cognivance-sem/ops-client`(版本与 rust workspace 单一口径) |
 | 内部 Docker | `zhcoder-docker-registry.com:8000`(IP 192.168.2.182:8000) | daemon 凭据 | `docker/*.Dockerfile` → `cognivance-sem/<name>:<version>`;构建/推送用 IP 形式(本机 daemon 域名形式 EOF 坑),推完回打域名标签 |
 
-安全守则:registry 必须显式,禁止回退公网;凭据只走环境变量;发布需工作区干净;`--dry-run` 全链可演练。
+安全守则:registry 必须显式,禁止回退公网;凭据只走环境变量;发布需工作区干净; `--dry-run` 全链可演练。
 
 ## 2. 暂缓:公网发布(GitHub Actions)——本轮不实现
 
@@ -30,7 +30,7 @@
 | 产物 | 公网源 | 工作流要点 |
 |---|---|---|
 | `cognivance-sem-protocol` / `cognivance-sem-sdk`(crates.io 包名,与内网包名一致,2026-11-29 Cognivance 品牌统一) | crates.io | `cargo publish -p … --token $CRATES_IO_TOKEN`;先 protocol 后 sdk;crates.io 不接受重复版本 → tag 幂等性靠 `cargo-owner` 校验 |
-| `@cognivance-sem/ops-client` | npmjs.org | `npm publish --access public`;`files` 白名单已限定 `dist/`;provenance(`--provenance`)建议开启 |
+| `@cognivance-sem/ops-client` | npmjs.org | `npm publish --access public`; `files` 白名单已限定 `dist/`;provenance(`--provenance`)建议开启 |
 | `ghcr.io/luqizheng/smarm-sem/<name>:<version>` | GHCR | 服务镜像出现后才可做;buildx 多平台(amd64+arm64)、SBOM、按 tag 只读 |
 
 工作流骨架(示意,不落地):
@@ -54,3 +54,21 @@
 1. PR #1 骨架合入 → server 实现 → `docker/` 首个 Dockerfile → `publish-internal.sh docker` 解锁;
 2. PR #4/#5 评审批准 → SDK 版本升 0.2 → 内网首版正式发布;
 3. §2 前置条件满足 → 落地 `publish-public.yml`(本文件届时同步更新为实施记录)。
+
+## 4. SEM 2.0 Roadmap（候选事项，尚未承诺）
+
+本节记录明确推迟到 SEM 2.0 再评估的能力。列入 Roadmap 不代表已经批准设计或实现，也不构成 SEM 1.x 的依赖。
+
+### 4.1 Runner 通信传输升级评估：WSS 持久双向连接
+
+- **状态**：Deferred to 2.0 / Evaluation only。
+- **决策**：SEM 1.x 不以 WSS 持久连接作为交付前提；不为此引入 Runner WSS 服务端、长连接会话管理或相关运行时基础设施。
+- **2.0 评估目标**：重新评估 SEM ↔ Runner Supervisor 是否需要由当前 1.x 采用的通信机制升级为 WSS（WebSocket Secure）持久双向连接。
+- **评估内容**：
+  1. 对比 WSS、HTTPS 短请求/轮询及 HTTP 长轮询在任务下发延迟、双向控制、断线恢复、代理/防火墙穿透和运维复杂度方面的差异；
+  2. 评估连接认证、Computer/Runner 身份绑定、密钥轮换、重连与重复投递、消息幂等、fencing 和进程退出证据的完整性；
+  3. 评估 Windows Desktop Runner 与 Linux Runner 的连接生命周期、后台运行和网络切换行为；
+  4. 只有在明确收益、协议边界和迁移兼容策略后，才决定是否采用 WSS。
+- **边界**：无论采用何种传输方式，Computer-level single-execution、身份认证、执行 fencing、断线后状态不确定性处理和进程退出证据要求均独立成立，不能依赖 WSS 本身保证。
+- **启动条件**：SEM 1.x 的核心执行生命周期和 Runner 通信路径已有可运行基线，并积累足够的实际运行数据后，再启动 2.0 评估。
+
