@@ -79,6 +79,37 @@ AI-PM must atomically make the old generation inactive before authorizing a succ
 
 Revoking MCP authority does not prove the process stopped. A stale Harness may still perform local filesystem, Git remote or external-network side effects. Process isolation and external side-effect fencing are separate Runner/AI-PM concerns.
 
+### 2.4 SEM service identity, Computer enrollment and Runner key lifecycle
+
+SEM is the sole authority for Computer infrastructure identity.
+
+**SEM service identity**
+- On first initialization, SEM automatically generates a service signing keypair and durably stores it.
+- The SEM service private key remains exclusively on the SEM service. It is not a Runner credential and is never copied to a Runner.
+- Ordinary service restart/upgrade must preserve this identity; silent key regeneration would create a different service trust root. Storage, backup, rotation and emergency recovery require explicit security procedures.
+
+**First-time Computer enrollment**
+1. An authenticated SEM administrator requests enrollment of a new Computer.
+2. SEM allocates an immutable `computer_id` and issues a one-time enrollment code formatted as `ComputerId + RandomCode`.
+3. The RandomCode is high entropy, short-lived, revocable before use and single-use. SEM stores only a verifier/hash of the random component, scoped to the ComputerId and SEM service instance.
+4. The Runner generates its own signing keypair locally and submits the enrollment code plus its public key to SEM.
+5. SEM validates the code and atomically consumes it while binding that public key to the code's ComputerId and creating the Runner registration.
+6. The Runner private key never leaves the host. The enrollment code is not retained as a steady-state credential and is never used for reconnects, heartbeats or execution delivery.
+
+The ComputerId is SEM-issued and immutable. A Runner cannot select, edit or replace it. V1 Option A permits one active Runner registration per Computer; multiple Agent providers/Harness profiles do not create additional Computer identities or execution slots.
+
+**Subsequent authentication and planned key rotation**
+- Subsequent Runner authentication proves possession of the currently bound Runner private key; the public key and key version are stored by SEM against the same ComputerId.
+- For planned rotation, the Runner generates a new keypair locally and signs a rotation request containing the new public key using the currently trusted private key. SEM verifies the old-key proof, atomically advances the key version, binds the new public key to the same ComputerId and invalidates the old key according to the cutover policy.
+- Rotation never changes ComputerId and does not require another ordinary enrollment code.
+- The exact signature algorithm, canonical request format, replay protection and old/new-key overlap window remain security-review items.
+
+**Lost-key recovery**
+- Loss of the current Runner private key makes ordinary online rotation impossible; a request signed only by the new key is not trusted.
+- Recovery requires an explicit SEM administrator-authorized recovery procedure and fresh one-time recovery authorization. It preserves the original ComputerId and revokes the old key.
+- Recovery does not prove that an old Harness process stopped. Any active or infrastructure-uncertain execution remains reserved/quarantined until independent process/host isolation evidence and ledger reconciliation permit release.
+- Recovery must be audited. It must not silently create a replacement ComputerId or inherit execution authority without reconciliation.
+
 ## 3. Three lifecycles and their correlation
 
 There are three independent lifecycles:
@@ -237,7 +268,12 @@ When AI-PM decides a Run attempt no longer needs a runtime, it commits the busin
 ## 8. Required acceptance tests before implementation approval
 
 ### Identity and MCP
-1. Human API key, SEM service JWT and Runner WSS credential cannot be used as delegated Harness MCP credentials.
+1. Human API key, SEM service signing key, and Runner authentication credential cannot be used as delegated Harness MCP credentials.
+2. SEM service key and Runner key are distinct; the SEM private key never leaves SEM and the Runner private key never leaves its host.
+3. A Computer enrollment code contains SEM-issued immutable ComputerId plus a one-time random component; only one successful redemption can bind a Runner public key.
+4. Replay, expiry, revocation and concurrent redemption of an enrollment code are rejected.
+5. Planned Runner key rotation requires proof using the old key, advances the key version and preserves ComputerId.
+6. Lost-key recovery requires administrator authorization, preserves ComputerId and does not release uncertain execution reservations.
 2. Grant is bound to exact tenant/project/task/run/attempt/execution/generation and Runner key.
 3. Cross-tenant, cross-project, cross-Task, wrong-Runner, wrong-epoch, expired, revoked, replayed and wrong-operation calls are rejected.
 4. A delegated grant cannot approve, formally review, accept, administer a project or set arbitrary Task status.
@@ -268,6 +304,9 @@ When AI-PM decides a Run attempt no longer needs a runtime, it commits the busin
 
 These are intentionally not guessed:
 - Exact Runner registration trust chain and independent AI-PM validation of the Runner key/certificate; SEM must not be the sole source of the key binding.
+- Exact SEM service signing-key custody, backup, rotation and emergency recovery.
+- Exact Computer enrollment-code encoding, entropy, verifier/hash construction, expiry, rate limits and atomic redemption transaction.
+- Exact Runner key-rotation signature format, cutover/overlap policy and administrator-authorized lost-key recovery ceremony.
 - Exact bootstrap ticket/token format, signing/encryption algorithms, key rotation and credential-broker IPC.
 - Whether binding_epoch alone is sufficient or a separate delivery/process generation is needed for restart semantics.
 - Exact resource reservation model and stale telemetry thresholds.
