@@ -138,32 +138,42 @@ fn transport_mode(mode: ChannelMode) -> &'static str {
     }
 }
 
+/// Envelope 解析失败类型（小枚举；直接携带 `Response` 会触发
+/// clippy::result_large_err）。
+enum EnvelopeParseError {
+    Invalid,
+    VersionUnsupported,
+}
+
 fn parse_envelope<T: DeserializeOwned>(
     body: &Bytes,
     expected_message_type: &str,
-) -> Result<RunnerRequestEnvelope<T>, Response> {
-    let envelope: RunnerRequestEnvelope<T> = match serde_json::from_slice(body) {
-        Ok(value) => value,
-        Err(_) => {
-            return Err(error_response(
-                StatusCode::BAD_REQUEST,
-                error_codes::PAYLOAD_INVALID,
-                ProtocolErrorClass::Protocol,
-                "request body is not a valid runner envelope",
-            ));
-        }
-    };
+) -> Result<RunnerRequestEnvelope<T>, EnvelopeParseError> {
+    let envelope: RunnerRequestEnvelope<T> =
+        serde_json::from_slice(body).map_err(|_| EnvelopeParseError::Invalid)?;
     if envelope.message_type != expected_message_type
         || envelope.schema_version != RUNNER_SCHEMA_VERSION
     {
-        return Err(error_response(
+        return Err(EnvelopeParseError::VersionUnsupported);
+    }
+    Ok(envelope)
+}
+
+fn envelope_parse_error_response(err: EnvelopeParseError) -> Response {
+    match err {
+        EnvelopeParseError::Invalid => error_response(
+            StatusCode::BAD_REQUEST,
+            error_codes::PAYLOAD_INVALID,
+            ProtocolErrorClass::Protocol,
+            "request body is not a valid runner envelope",
+        ),
+        EnvelopeParseError::VersionUnsupported => error_response(
             StatusCode::BAD_REQUEST,
             error_codes::VERSION_UNSUPPORTED,
             ProtocolErrorClass::Protocol,
             "unsupported message_type/schema_version",
-        ));
+        ),
     }
-    Ok(envelope)
 }
 
 /// base64（std padded，兼容 url-safe）→ 32 字节。
@@ -196,14 +206,11 @@ fn decode_base64_any(value: &str) -> Option<Vec<u8>> {
 // POST /enrollments/redeem
 // ---------------------------------------------------------------------------
 
-async fn redeem_endpoint(
-    State(state): State<Arc<RunnerChannelState>>,
-    body: Bytes,
-) -> Response {
+async fn redeem_endpoint(State(state): State<Arc<RunnerChannelState>>, body: Bytes) -> Response {
     // redeem 靠注册码知识证明，无签名 transcript，不需要 Host 绑定。
     let envelope = match parse_envelope::<EnrollmentRedeemPayload>(&body, MT_ENROLLMENT_REDEEM) {
         Ok(envelope) => envelope,
-        Err(response) => return response,
+        Err(err) => return envelope_parse_error_response(err),
     };
     let payload = envelope.payload;
     let public_key = match decode_key_32(&payload.public_key) {
@@ -274,7 +281,7 @@ async fn challenge_endpoint(
     };
     let envelope = match parse_envelope::<AuthChallengePayload>(&body, MT_AUTH_CHALLENGE) {
         Ok(envelope) => envelope,
-        Err(response) => return response,
+        Err(err) => return envelope_parse_error_response(err),
     };
     let cmd = ChallengeCommand {
         computer_id: envelope.payload.computer_id,
@@ -321,7 +328,7 @@ async fn verify_endpoint(
     };
     let envelope = match parse_envelope::<AuthVerifyPayload>(&body, MT_AUTH_VERIFY) {
         Ok(envelope) => envelope,
-        Err(response) => return response,
+        Err(err) => return envelope_parse_error_response(err),
     };
     let signature = match decode_signature_64(&envelope.payload.signature) {
         Ok(signature) => signature,
@@ -370,7 +377,7 @@ async fn rotation_endpoint(
     };
     let envelope = match parse_envelope::<KeyRotationPayload>(&body, MT_KEY_ROTATION) {
         Ok(envelope) => envelope,
-        Err(response) => return response,
+        Err(err) => return envelope_parse_error_response(err),
     };
     let new_public_key = match decode_key_32(&envelope.payload.new_public_key) {
         Ok(key) => key,

@@ -315,7 +315,9 @@ impl IdentityTx for PgIdentityTx {
         .await
         .map_err(|e| map_err("enrollment_request_insert", e))?;
         if inserted.is_none() {
-            return Err(IdentityError::StoreConflict("request id already used".into()));
+            return Err(IdentityError::StoreConflict(
+                "request id already used".into(),
+            ));
         }
         Ok(())
     }
@@ -633,7 +635,9 @@ impl IdentityTx for PgIdentityTx {
         .await
         .map_err(|e| map_err("rotation_request_insert", e))?;
         if inserted.is_none() {
-            return Err(IdentityError::StoreConflict("request id already used".into()));
+            return Err(IdentityError::StoreConflict(
+                "request id already used".into(),
+            ));
         }
         Ok(())
     }

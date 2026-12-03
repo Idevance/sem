@@ -10,13 +10,13 @@ use sem_domain::{
     challenge_usable, clamp_enrollment_ttl, enrollment_redeemable, ChallengePurpose,
     ComputerStatus, EnrollmentFact, IdentityError, KeyStatus, KeyVersion, RunnerStatus,
 };
+use sem_protocol::canonical::canonical_json;
 use sem_protocol::{
     format_enrollment_code, parse_enrollment_code, AuthChallengeResult, AuthVerifyResult,
     ChallengeEnvelope, IdentityAssertion, RotationTranscriptFields, ServiceSignature,
-    ASSERTION_AUDIENCE, ASSERTION_TTL_SECONDS, ALGORITHM_ED25519, CHALLENGE_TTL_SECONDS,
+    ALGORITHM_ED25519, ASSERTION_AUDIENCE, ASSERTION_TTL_SECONDS, CHALLENGE_TTL_SECONDS,
     RUNNER_METADATA_MAX_BYTES,
 };
-use sem_protocol::canonical::canonical_json;
 use uuid::Uuid;
 
 use crate::identity_ports::{
@@ -336,8 +336,8 @@ pub async fn redeem(
         return Err(IdentityError::CodeComputerMismatch);
     }
     let new_public_key = validate_public_key(&cmd.algorithm, &cmd.public_key)?;
-    let metadata_bytes = serde_json::to_vec(&cmd.runner_metadata)
-        .map_err(|_| IdentityError::MetadataTooLarge)?;
+    let metadata_bytes =
+        serde_json::to_vec(&cmd.runner_metadata).map_err(|_| IdentityError::MetadataTooLarge)?;
     if metadata_bytes.len() > RUNNER_METADATA_MAX_BYTES {
         return Err(IdentityError::MetadataTooLarge);
     }
@@ -618,7 +618,9 @@ pub async fn verify_authentication(
         .as_slice()
         .try_into()
         .map_err(|_| IdentityError::SignatureInvalid)?;
-    ports.verifier.verify(&key.public_key, &message, &signature)?;
+    ports
+        .verifier
+        .verify(&key.public_key, &message, &signature)?;
 
     // 原子消费 nonce：并发重放恰一个成功。
     let consumed = tx.challenge_consume(cmd.challenge_id, now).await?;
@@ -1099,7 +1101,10 @@ mod tests {
             _runner_id: Uuid,
             now: DateTime<Utc>,
         ) -> Result<bool, IdentityError> {
-            let row = self.enrollments.get_mut(&id).ok_or(IdentityError::CodeUnknown)?;
+            let row = self
+                .enrollments
+                .get_mut(&id)
+                .ok_or(IdentityError::CodeUnknown)?;
             if row.consumed_at.is_some() || row.revoked_at.is_some() || now >= row.expires_at {
                 return Ok(false);
             }
@@ -1113,7 +1118,10 @@ mod tests {
             _reason: Option<&str>,
             _now: DateTime<Utc>,
         ) -> Result<bool, IdentityError> {
-            let row = self.enrollments.get_mut(&id).ok_or(IdentityError::CodeUnknown)?;
+            let row = self
+                .enrollments
+                .get_mut(&id)
+                .ok_or(IdentityError::CodeUnknown)?;
             if row.consumed_at.is_some() || row.revoked_at.is_some() {
                 return Ok(false);
             }
@@ -1180,7 +1188,10 @@ mod tests {
             }
             Ok(())
         }
-        async fn key_get_active(&mut self, runner_id: Uuid) -> Result<Option<KeyRow>, IdentityError> {
+        async fn key_get_active(
+            &mut self,
+            runner_id: Uuid,
+        ) -> Result<Option<KeyRow>, IdentityError> {
             Ok(self
                 .keys
                 .iter()
@@ -1188,10 +1199,7 @@ mod tests {
                 .map(|((_, _), k)| k.clone()))
         }
         async fn key_insert_active(&mut self, row: KeyRow) -> Result<(), IdentityError> {
-            if self
-                .keys
-                .contains_key(&(row.runner_id, row.key_version))
-            {
+            if self.keys.contains_key(&(row.runner_id, row.key_version)) {
                 return Err(key_conflict());
             }
             self.keys.insert((row.runner_id, row.key_version), row);
@@ -1265,11 +1273,15 @@ mod tests {
     // KeyRow/ChallengeRow 直接用 contains_key 判冲（上面已显式实现）。
 
     fn issue(tx: &mut MemTx, ports: &IdentityPorts) -> IssuedEnrollment {
-        let out = futures_block(issue_enrollment(tx, ports, IssueEnrollmentCommand {
-            display_name: "lab-1".into(),
-            operator: "op-1".into(),
-            ttl_seconds: None,
-        }));
+        let out = futures_block(issue_enrollment(
+            tx,
+            ports,
+            IssueEnrollmentCommand {
+                display_name: "lab-1".into(),
+                operator: "op-1".into(),
+                ttl_seconds: None,
+            },
+        ));
         out.expect("issue")
     }
 
@@ -1357,7 +1369,12 @@ mod tests {
             futures_block(redeem(
                 &mut tx,
                 &p,
-                redeem_cmd(&unknown_code, unknown_code.split('.').next().unwrap().parse().unwrap(), 1, Uuid::new_v4())
+                redeem_cmd(
+                    &unknown_code,
+                    unknown_code.split('.').next().unwrap().parse().unwrap(),
+                    1,
+                    Uuid::new_v4()
+                )
             )),
             Err(IdentityError::CodeUnknown)
         );
@@ -1422,7 +1439,13 @@ mod tests {
             Err(IdentityError::ComputerOccupied)
         );
         assert_eq!(tx.runners.len(), 1);
-        assert_eq!(tx.keys.values().filter(|k| k.status == KeyStatus::Active).count(), 1);
+        assert_eq!(
+            tx.keys
+                .values()
+                .filter(|k| k.status == KeyStatus::Active)
+                .count(),
+            1
+        );
         let _ = first;
     }
 
@@ -1548,7 +1571,8 @@ mod tests {
             signature: sign_auth(&envelope, authority, 0x11),
             authority: authority.into(),
         };
-        let out = futures_block(verify_authentication(&mut tx, &p, verify.clone())).expect("verify");
+        let out =
+            futures_block(verify_authentication(&mut tx, &p, verify.clone())).expect("verify");
         assert_eq!(out.key_version, 1);
 
         // nonce 已消费：重放拒绝。

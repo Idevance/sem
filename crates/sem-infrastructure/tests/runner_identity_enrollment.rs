@@ -11,13 +11,13 @@ use tower::ServiceExt;
 
 use sem_application::identity::{issue_enrollment, IssueEnrollmentCommand};
 use sem_application::identity_ports::IdentityPorts;
+use sem_infrastructure::identity::crypto::ServiceKeySignerAdapter;
 use sem_infrastructure::identity::crypto::{
     Ed25519RunnerKeyVerifier, OsIdGenerator, OsRandomSource, Sha256CodeHasher, SystemClock,
 };
-use sem_infrastructure::identity::crypto::ServiceKeySignerAdapter;
+use sem_infrastructure::identity::service_key::ServiceIdentityKey;
 use sem_infrastructure::identity::store::PgIdentityTx;
 use sem_infrastructure::identity::{ChannelMode, RunnerChannelState};
-use sem_infrastructure::identity::service_key::ServiceIdentityKey;
 
 fn test_ports(service_key: Arc<ServiceIdentityKey>) -> IdentityPorts {
     IdentityPorts {
@@ -40,8 +40,8 @@ fn service_key() -> Arc<ServiceIdentityKey> {
             .as_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let key = ServiceIdentityKey::load_or_create(&dir.join("sem-service-key.json"))
-        .expect("service key");
+    let key =
+        ServiceIdentityKey::load_or_create(&dir.join("sem-service-key.json")).expect("service key");
     // 测试进程退出后清理交给 OS 临时目录；不阻塞断言。
     key
 }
@@ -63,11 +63,7 @@ async fn post_json(app: &axum::Router, path: &str, body: Value) -> (StatusCode, 
         .header("host", "sem.internal:8080")
         .body(Body::from(body.to_string()))
         .unwrap();
-    let response = app
-        .clone()
-        .oneshot(request)
-        .await
-        .expect("router responds");
+    let response = app.clone().oneshot(request).await.expect("router responds");
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
         .await
@@ -75,9 +71,8 @@ async fn post_json(app: &axum::Router, path: &str, body: Value) -> (StatusCode, 
     let value = if bytes.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&bytes).unwrap_or(Value::String(
-            String::from_utf8_lossy(&bytes).to_string(),
-        ))
+        serde_json::from_slice(&bytes)
+            .unwrap_or(Value::String(String::from_utf8_lossy(&bytes).to_string()))
     };
     (status, value)
 }
@@ -133,7 +128,8 @@ async fn redeem_happy_path_and_replay(pool: PgPool) {
     let (computer_id, code, _code_id) = issue_code(&pool).await;
 
     let body = redeem_body(computer_id, &code, &[0xAA; 32]);
-    let (status, result) = post_json(&app, "/internal/runner/v1/enrollments/redeem", body.clone()).await;
+    let (status, result) =
+        post_json(&app, "/internal/runner/v1/enrollments/redeem", body.clone()).await;
     assert_eq!(status, StatusCode::CREATED, "body: {result}");
     assert_eq!(result["computer_id"], json!(computer_id));
     assert_eq!(result["key_version"], 1);
@@ -188,7 +184,10 @@ async fn redeem_negative_paths_are_distinct(pool: PgPool) {
 
     // 未知码（请求 computer_id 与码内嵌 id 一致，命中 hash 查不到）。
     let unknown_id = uuid::Uuid::new_v4();
-    let unknown = format!("{}.{}", unknown_id, "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8");
+    let unknown = format!(
+        "{}.{}",
+        unknown_id, "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+    );
     let (status, err) = post_json(
         &app,
         "/internal/runner/v1/enrollments/redeem",
@@ -278,14 +277,15 @@ async fn revoked_code_fails_and_leaves_no_rows(pool: PgPool) {
     assert_eq!(err["error"]["code"], "CODE_REVOKED");
 
     // 失败路径零副作用：无 runner / 无 key / 码未被消费。
-    let (runners, keys, consumed): (i64, i64, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM runner), \
+    let (runners, keys, consumed): (i64, i64, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as(
+            "SELECT (SELECT count(*) FROM runner), \
          (SELECT count(*) FROM runner_public_key), \
          (SELECT consumed_at FROM computer_enrollment_code)",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!((runners, keys, consumed), (0, 0, None));
 }
 
@@ -347,7 +347,10 @@ async fn concurrent_redeem_single_winner(pool: PgPool) {
                 .header("host", "sem.internal:8080")
                 .body(Body::from(body.to_string()))
                 .unwrap();
-            let response = axum::Router::clone(&app).oneshot(request).await.expect("respond");
+            let response = axum::Router::clone(&app)
+                .oneshot(request)
+                .await
+                .expect("respond");
             (response.status(), i)
         });
     }
@@ -373,24 +376,31 @@ async fn concurrent_redeem_single_winner(pool: PgPool) {
     assert_eq!(created, 1, "恰一个注册成功");
     assert_eq!(conflicts, 19, "其余 19 个确定性冲突");
 
-    let (runners, active_keys, all_keys, consumed, requests): (i64, i64, i64, Option<uuid::Uuid>, i64) =
-        sqlx::query_as(
-            "SELECT \
+    let (runners, active_keys, all_keys, consumed, requests): (
+        i64,
+        i64,
+        i64,
+        Option<uuid::Uuid>,
+        i64,
+    ) = sqlx::query_as(
+        "SELECT \
              (SELECT count(*) FROM runner), \
              (SELECT count(*) FROM runner_public_key WHERE status='active'), \
              (SELECT count(*) FROM runner_public_key), \
              (SELECT consumed_by_runner_id FROM computer_enrollment_code), \
              (SELECT count(*) FROM runner_enrollment_request)",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(runners, 1);
     assert_eq!(active_keys, 1);
     assert_eq!(all_keys, 1, "无部分提交：失败者不残留 key 行");
     assert_eq!(requests, 1, "只有赢家落幂等行");
-    let winner_runner: uuid::Uuid =
-        sqlx::query_scalar("SELECT runner_id FROM runner").fetch_one(&pool).await.unwrap();
+    let winner_runner: uuid::Uuid = sqlx::query_scalar("SELECT runner_id FROM runner")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(consumed, Some(winner_runner));
     let _ = winner;
 }

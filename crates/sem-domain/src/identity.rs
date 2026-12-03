@@ -101,7 +101,10 @@ pub struct EnrollmentFact {
 }
 
 /// 注册码可兑换性：撤销 > 已消费 > 过期的判定顺序固定，错误可区分。
-pub fn enrollment_redeemable(fact: &EnrollmentFact, now: DateTime<Utc>) -> Result<(), IdentityError> {
+pub fn enrollment_redeemable(
+    fact: &EnrollmentFact,
+    now: DateTime<Utc>,
+) -> Result<(), IdentityError> {
     if fact.revoked_at.is_some() {
         return Err(IdentityError::CodeRevoked);
     }

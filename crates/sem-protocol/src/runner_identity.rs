@@ -101,18 +101,13 @@ impl From<ChallengePurpose> for sem_domain::ChallengePurpose {
 pub fn format_enrollment_code(computer_id: Uuid, random: &[u8; CODE_RANDOM_BYTES]) -> String {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
-    format!(
-        "{computer_id}.{}",
-        URL_SAFE_NO_PAD.encode(random)
-    )
+    format!("{computer_id}.{}", URL_SAFE_NO_PAD.encode(random))
 }
 
 pub fn parse_enrollment_code(code: &str) -> Result<(Uuid, [u8; CODE_RANDOM_BYTES]), IdentityError> {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
-    let (id_part, random_part) = code
-        .split_once('.')
-        .ok_or(IdentityError::CodeMalformed)?;
+    let (id_part, random_part) = code.split_once('.').ok_or(IdentityError::CodeMalformed)?;
     let computer_id = Uuid::parse_str(id_part).map_err(|_| IdentityError::CodeMalformed)?;
     let mut random = [0u8; CODE_RANDOM_BYTES];
     let bytes = URL_SAFE_NO_PAD
@@ -303,7 +298,10 @@ pub fn auth_signed_bytes(
 }
 
 /// SEM→Runner challenge 信封签名 transcript（kind = "challenge"）。
-pub fn challenge_envelope_transcript(envelope: &ChallengeEnvelope, authority: &str) -> serde_json::Value {
+pub fn challenge_envelope_transcript(
+    envelope: &ChallengeEnvelope,
+    authority: &str,
+) -> serde_json::Value {
     let mut value = auth_transcript(envelope, authority, None);
     value["kind"] = serde_json::json!("challenge");
     value
@@ -375,7 +373,10 @@ mod tests {
         assert_eq!(parsed_random, random);
         assert!(parse_enrollment_code("not-a-code").is_err());
         assert!(parse_enrollment_code(&format!("{computer_id}.###")).is_err());
-        assert!(parse_enrollment_code(&format!("{computer_id}.AAAA")).is_err(), "长度错拒绝");
+        assert!(
+            parse_enrollment_code(&format!("{computer_id}.AAAA")).is_err(),
+            "长度错拒绝"
+        );
     }
 
     #[test]
@@ -416,7 +417,10 @@ mod tests {
         assert_ne!(with, without);
         let mut other = rotation.clone();
         other.new_key_version = 5;
-        assert_ne!(with, auth_signed_bytes(&envelope, "a", Some(&other)).unwrap());
+        assert_ne!(
+            with,
+            auth_signed_bytes(&envelope, "a", Some(&other)).unwrap()
+        );
     }
 
     #[test]

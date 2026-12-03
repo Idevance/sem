@@ -9,9 +9,8 @@ pub mod identity;
 
 pub use error::IdentityError;
 pub use identity::{
-    challenge_usable, clamp_enrollment_ttl, enrollment_redeemable, ChallengeFact,
-    ChallengePurpose, ComputerId, ComputerStatus, EnrollmentFact, KeyStatus, KeyVersion,
-    RunnerStatus,
+    challenge_usable, clamp_enrollment_ttl, enrollment_redeemable, ChallengeFact, ChallengePurpose,
+    ComputerId, ComputerStatus, EnrollmentFact, KeyStatus, KeyVersion, RunnerStatus,
 };
 
 use serde::{Deserialize, Serialize};

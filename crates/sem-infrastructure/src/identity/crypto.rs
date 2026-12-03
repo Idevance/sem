@@ -56,14 +56,15 @@ impl CodeHasher for Sha256CodeHasher {
 #[derive(Default)]
 pub struct Ed25519RunnerKeyVerifier;
 
-impl RunnerKeyVerifier for Ed25519RunnerKeyVerifier {    fn verify(
+impl RunnerKeyVerifier for Ed25519RunnerKeyVerifier {
+    fn verify(
         &self,
         public_key: &[u8; 32],
         message: &[u8],
         signature: &[u8; 64],
     ) -> Result<(), IdentityError> {
-        let key = VerifyingKey::from_bytes(public_key)
-            .map_err(|_| IdentityError::PublicKeyInvalid)?;
+        let key =
+            VerifyingKey::from_bytes(public_key).map_err(|_| IdentityError::PublicKeyInvalid)?;
         let signature =
             Signature::from_slice(signature).map_err(|_| IdentityError::SignatureInvalid)?;
         key.verify(message, &signature)

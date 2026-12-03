@@ -184,7 +184,10 @@ pub struct IdentityPorts {
 /// - 其余 SQL 失败映射为 [`IdentityError::StoreFailure`]，不泄漏 SQL 细节。
 #[async_trait]
 pub trait IdentityTx: Send {
-    async fn computer_get(&mut self, computer_id: Uuid) -> Result<Option<ComputerRow>, IdentityError>;
+    async fn computer_get(
+        &mut self,
+        computer_id: Uuid,
+    ) -> Result<Option<ComputerRow>, IdentityError>;
     async fn computer_insert(&mut self, row: ComputerRow) -> Result<(), IdentityError>;
 
     async fn enrollment_find_by_code_hash(
@@ -215,7 +218,10 @@ pub trait IdentityTx: Send {
         &mut self,
         request_id: Uuid,
     ) -> Result<Option<IdempotentRedeemRow>, IdentityError>;
-    async fn enrollment_request_insert(&mut self, row: IdempotentRedeemRow) -> Result<(), IdentityError>;
+    async fn enrollment_request_insert(
+        &mut self,
+        row: IdempotentRedeemRow,
+    ) -> Result<(), IdentityError>;
 
     /// 唯一约束 `uq_runner_active_per_computer` 冲突 → `ComputerOccupied`。
     async fn runner_insert(&mut self, row: RunnerRow) -> Result<(), IdentityError>;
@@ -246,8 +252,10 @@ pub trait IdentityTx: Send {
     ) -> Result<bool, IdentityError>;
 
     async fn challenge_insert(&mut self, row: ChallengeRow) -> Result<(), IdentityError>;
-    async fn challenge_lock(&mut self, challenge_id: Uuid)
-        -> Result<Option<ChallengeRow>, IdentityError>;
+    async fn challenge_lock(
+        &mut self,
+        challenge_id: Uuid,
+    ) -> Result<Option<ChallengeRow>, IdentityError>;
     /// 原子消费（`WHERE consumed_at IS NULL`）；false = 已被并发消费。
     async fn challenge_consume(
         &mut self,
@@ -259,7 +267,10 @@ pub trait IdentityTx: Send {
         &mut self,
         request_id: Uuid,
     ) -> Result<Option<IdempotentRotationRow>, IdentityError>;
-    async fn rotation_request_insert(&mut self, row: IdempotentRotationRow) -> Result<(), IdentityError>;
+    async fn rotation_request_insert(
+        &mut self,
+        row: IdempotentRotationRow,
+    ) -> Result<(), IdentityError>;
 
     async fn audit_insert(&mut self, row: AuditEventRow) -> Result<(), IdentityError>;
 }

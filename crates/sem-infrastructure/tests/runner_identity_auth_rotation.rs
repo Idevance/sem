@@ -16,8 +16,8 @@ use tower::ServiceExt;
 use sem_application::identity::{issue_enrollment, IssueEnrollmentCommand};
 use sem_application::identity_ports::IdentityPorts;
 use sem_infrastructure::identity::crypto::{
-    Ed25519RunnerKeyVerifier, OsIdGenerator, OsRandomSource, Sha256CodeHasher, SystemClock,
-    ServiceKeySignerAdapter,
+    Ed25519RunnerKeyVerifier, OsIdGenerator, OsRandomSource, ServiceKeySignerAdapter,
+    Sha256CodeHasher, SystemClock,
 };
 use sem_infrastructure::identity::service_key::ServiceIdentityKey;
 use sem_infrastructure::identity::store::PgIdentityTx;
@@ -73,7 +73,8 @@ async fn post_json(app: &axum::Router, path: &str, body: Value) -> (StatusCode, 
     let value = if bytes.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&bytes).unwrap_or(Value::String(String::from_utf8_lossy(&bytes).to_string()))
+        serde_json::from_slice(&bytes)
+            .unwrap_or(Value::String(String::from_utf8_lossy(&bytes).to_string()))
     };
     (status, value)
 }
@@ -93,7 +94,8 @@ fn sign_rotation(
     rotation: &RotationTranscriptFields,
     key: &SigningKey,
 ) -> String {
-    let bytes = sem_protocol::auth_signed_bytes(envelope, authority, Some(rotation)).expect("bytes");
+    let bytes =
+        sem_protocol::auth_signed_bytes(envelope, authority, Some(rotation)).expect("bytes");
     STANDARD.encode(key.sign(&bytes).to_bytes())
 }
 
@@ -180,9 +182,9 @@ async fn authenticate_with_real_key_and_replay_nonce(pool: PgPool) {
 
     // canonical_transcript 与 envelope 重建一致（客户端互操作面）。
     let rebuilt = String::from_utf8(
-        sem_protocol::canonical::canonical_json(
-            &sem_protocol::auth_transcript(&envelope, AUTHORITY, None),
-        )
+        sem_protocol::canonical::canonical_json(&sem_protocol::auth_transcript(
+            &envelope, AUTHORITY, None,
+        ))
         .unwrap(),
     )
     .unwrap();
@@ -199,13 +201,19 @@ async fn authenticate_with_real_key_and_replay_nonce(pool: PgPool) {
             "signature": sign_auth(&envelope, AUTHORITY, &k1)
         }
     });
-    let (status, result) = post_json(&app, "/internal/runner/v1/auth/verifications", verify_body.clone()).await;
+    let (status, result) = post_json(
+        &app,
+        "/internal/runner/v1/auth/verifications",
+        verify_body.clone(),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(result["key_version"], 1);
     assert!(result["assertion_canonical"].as_str().is_some());
 
     // nonce 重放 → 409（challenge 已消费）。
-    let (status, err) = post_json(&app, "/internal/runner/v1/auth/verifications", verify_body).await;
+    let (status, err) =
+        post_json(&app, "/internal/runner/v1/auth/verifications", verify_body).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(err["error"]["code"], "CHALLENGE_ALREADY_USED");
 
@@ -263,7 +271,11 @@ async fn authenticate_rejects_wrong_key_and_tampered_transcript(pool: PgPool) {
         }
     });
     let (status, err) = post_json(&app, "/internal/runner/v1/auth/verifications", tampered).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "nonce 哈希不匹配按签名失败类 fail-closed");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "nonce 哈希不匹配按签名失败类 fail-closed"
+    );
     assert_eq!(err["error"]["code"], "SIGNATURE_INVALID");
 
     // challenge 过期（直接改库）→ 410。
@@ -320,8 +332,12 @@ async fn rotation_swaps_keys_atomically(pool: PgPool) {
             "signature": sign_rotation(&envelope, AUTHORITY, &rotation, &k1)
         }
     });
-    let (status, result) =
-        post_json(&app, "/internal/runner/v1/keys/rotations", rotate_body.clone()).await;
+    let (status, result) = post_json(
+        &app,
+        "/internal/runner/v1/keys/rotations",
+        rotate_body.clone(),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{result}");
     assert_eq!(result["key_version"], 2);
     assert_eq!(result["replay"], false);
@@ -336,7 +352,10 @@ async fn rotation_swaps_keys_atomically(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!((v1_status.as_str(), v2_status.as_str(), current), ("revoked", "active", 2));
+    assert_eq!(
+        (v1_status.as_str(), v2_status.as_str(), current),
+        ("revoked", "active", 2)
+    );
 
     // 同 request_id 重试 → 幂等回执（响应丢失恢复路径）。
     let (status, replay) = post_json(&app, "/internal/runner/v1/keys/rotations", rotate_body).await;
@@ -448,10 +467,15 @@ async fn concurrent_rotation_single_winner(pool: PgPool) {
     );
     // 行锁串行化：赢家 201，输家 412 STALE_KEY_VERSION（顺序不定）。
     let statuses = [(ra.0, &ra.1), (rb.0, &rb.1)];
-    let created = statuses.iter().filter(|(s, _)| *s == StatusCode::CREATED).count();
+    let created = statuses
+        .iter()
+        .filter(|(s, _)| *s == StatusCode::CREATED)
+        .count();
     let stale = statuses
         .iter()
-        .filter(|(s, r)| *s == StatusCode::PRECONDITION_FAILED && r["error"]["code"] == "STALE_KEY_VERSION")
+        .filter(|(s, r)| {
+            *s == StatusCode::PRECONDITION_FAILED && r["error"]["code"] == "STALE_KEY_VERSION"
+        })
         .count();
     assert_eq!(created, 1, "并发轮换恰一成功，实际 {statuses:?}");
     assert_eq!(stale, 1, "输家必须收到明确 stale key/version conflict");
@@ -466,7 +490,11 @@ async fn concurrent_rotation_single_winner(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!((active, current, rotations), (1, 2, 1), "无分叉、无重复幂等行");
+    assert_eq!(
+        (active, current, rotations),
+        (1, 2, 1),
+        "无分叉、无重复幂等行"
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -550,7 +578,8 @@ async fn restart_preserves_rotated_identity(pool: PgPool) {
             "signature": sign_auth(&envelope, AUTHORITY, &k2)
         }
     });
-    let (status, result) = post_json(&restarted, "/internal/runner/v1/auth/verifications", verify).await;
+    let (status, result) =
+        post_json(&restarted, "/internal/runner/v1/auth/verifications", verify).await;
     assert_eq!(status, StatusCode::OK, "重启后 K2 仍有效: {result}");
     assert_eq!(result["key_version"], 2);
 }
@@ -604,7 +633,10 @@ async fn recovery_via_admin_service_preserves_computer_and_executions(pool: PgPo
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!((v1.as_str(), v2.as_str(), current), ("revoked", "active", 2));
+    assert_eq!(
+        (v1.as_str(), v2.as_str(), current),
+        ("revoked", "active", 2)
+    );
 
     // execution 行逐字段不变（未释放任何 reservation/未伪造 evidence）。
     let exec: (uuid::Uuid, String, String) = sqlx::query_as(
@@ -619,12 +651,13 @@ async fn recovery_via_admin_service_preserves_computer_and_executions(pool: PgPo
     assert_eq!(exec.2, "opaque");
 
     // 审计可追溯。
-    let audit_actions: Vec<String> =
-        sqlx::query_scalar("SELECT action FROM identity_audit_event WHERE computer_id = $1 ORDER BY occurred_at")
-            .bind(computer_id)
-            .fetch_all(&pool)
-            .await
-            .unwrap();
+    let audit_actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM identity_audit_event WHERE computer_id = $1 ORDER BY occurred_at",
+    )
+    .bind(computer_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
     assert!(audit_actions.contains(&"runner.key_recovered".to_string()));
     let recovered: Option<(String, serde_json::Value)> = sqlx::query_as(
         "SELECT operator, detail FROM identity_audit_event WHERE action = 'runner.key_recovered' AND computer_id = $1",
@@ -688,10 +721,9 @@ async fn cross_purpose_challenge_is_rejected(pool: PgPool) {
 
     // 跨用途签名不可复用：authenticate transcript 签名贴到 rotation
     // transcript（字段不同 → 字节不同）——由 domain separation 保证。
-    let auth_bytes =
-        sem_protocol::auth_signed_bytes(&envelope, AUTHORITY, None).unwrap();
-    let rot_bytes = sem_protocol::auth_signed_bytes(&rot_envelope, AUTHORITY, Some(&rotation))
-        .unwrap();
+    let auth_bytes = sem_protocol::auth_signed_bytes(&envelope, AUTHORITY, None).unwrap();
+    let rot_bytes =
+        sem_protocol::auth_signed_bytes(&rot_envelope, AUTHORITY, Some(&rotation)).unwrap();
     assert_ne!(auth_bytes, rot_bytes);
     assert!(auth_bytes.starts_with(AUTH_DOMAIN_PREFIX.as_bytes()));
 }

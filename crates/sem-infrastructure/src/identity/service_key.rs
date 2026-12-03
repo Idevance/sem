@@ -89,17 +89,15 @@ impl ServiceIdentityKey {
 
     /// 加载并校验配对；任何损坏都 fail-closed（调用方终止启动）。
     pub fn load(path: &Path) -> Result<Arc<Self>, ServiceKeyError> {
-        let raw = fs::read_to_string(path)
-            .map_err(|source| ServiceKeyError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        let file: ServiceKeyFile = serde_json::from_str(&raw).map_err(|e| {
-            ServiceKeyError::Corrupt {
+        let raw = fs::read_to_string(path).map_err(|source| ServiceKeyError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let file: ServiceKeyFile =
+            serde_json::from_str(&raw).map_err(|e| ServiceKeyError::Corrupt {
                 path: path.to_path_buf(),
                 detail: e.to_string(),
-            }
-        })?;
+            })?;
         if file.version != 1 {
             return Err(ServiceKeyError::Corrupt {
                 path: path.to_path_buf(),
@@ -120,10 +118,12 @@ impl ServiceIdentityKey {
             detail: "private_key is not 32 bytes".into(),
         })?;
         let public_stored: [u8; 32] =
-            public_stored.try_into().map_err(|_| ServiceKeyError::Corrupt {
-                path: path.to_path_buf(),
-                detail: "public_key is not 32 bytes".into(),
-            })?;
+            public_stored
+                .try_into()
+                .map_err(|_| ServiceKeyError::Corrupt {
+                    path: path.to_path_buf(),
+                    detail: "public_key is not 32 bytes".into(),
+                })?;
         let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
         if signing.verifying_key().to_bytes() != public_stored {
             return Err(ServiceKeyError::KeyMismatch {
@@ -150,7 +150,10 @@ impl ServiceIdentityKey {
         let public_key = signing.verifying_key().to_bytes();
         let key_id = format!(
             "sem-identity-{}",
-            public_key[..4].iter().map(|b| format!("{b:02x}")).collect::<String>()
+            public_key[..4]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
         );
         let created_at = humantime_now();
         let file = ServiceKeyFile {
@@ -160,11 +163,10 @@ impl ServiceIdentityKey {
             private_key: base64_encode(signing.to_bytes().as_slice()),
             public_key: base64_encode(public_key.as_slice()),
         };
-        let body = serde_json::to_vec_pretty(&file)
-            .map_err(|e| ServiceKeyError::Corrupt {
-                path: path.to_path_buf(),
-                detail: e.to_string(),
-            })?;
+        let body = serde_json::to_vec_pretty(&file).map_err(|e| ServiceKeyError::Corrupt {
+            path: path.to_path_buf(),
+            detail: e.to_string(),
+        })?;
 
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|source| ServiceKeyError::Io {
@@ -185,16 +187,16 @@ impl ServiceIdentityKey {
                     source,
                 })?;
             write_permission_0600(&handle);
-            handle.write_all(&body).map_err(|source| ServiceKeyError::Io {
-                path: temp.clone(),
-                source,
-            })?;
             handle
-                .sync_all()
+                .write_all(&body)
                 .map_err(|source| ServiceKeyError::Io {
                     path: temp.clone(),
                     source,
                 })?;
+            handle.sync_all().map_err(|source| ServiceKeyError::Io {
+                path: temp.clone(),
+                source,
+            })?;
         }
 
         // 2. hard_link：目标已存在 → 输家加载既有文件（同身份）。
@@ -343,7 +345,10 @@ mod tests {
         let original = ServiceIdentityKey::load_or_create(&path).expect("create");
         fs::write(&path, "{ not json at all").unwrap();
 
-        assert!(ServiceIdentityKey::load_or_create(&path).is_err(), "损坏必须 fail-closed");
+        assert!(
+            ServiceIdentityKey::load_or_create(&path).is_err(),
+            "损坏必须 fail-closed"
+        );
         // 文件未被静默重写。
         assert_eq!(fs::read_to_string(&path).unwrap(), "{ not json at all");
         assert!(
@@ -436,7 +441,8 @@ mod tests {
         let d04_seed = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(d04_seed_b64)
             .unwrap();
-        let d04_signing = ed25519_dalek::SigningKey::from_bytes(d04_seed.as_slice().try_into().unwrap());
+        let d04_signing =
+            ed25519_dalek::SigningKey::from_bytes(d04_seed.as_slice().try_into().unwrap());
         assert_ne!(
             service.public_key_bytes(),
             &d04_signing.verifying_key().to_bytes(),

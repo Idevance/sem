@@ -73,15 +73,14 @@ impl Flags {
         while index < args.len() {
             let arg = &args[index];
             let Some(name) = arg.strip_prefix("--") else {
-                return Err(format!("unexpected argument {arg:?} (expected --flag value)"));
+                return Err(format!(
+                    "unexpected argument {arg:?} (expected --flag value)"
+                ));
             };
             let Some(value) = args.get(index + 1) else {
                 return Err(format!("flag --{name} requires a value"));
             };
-            if values
-                .insert(name.to_string(), value.clone())
-                .is_some()
-            {
+            if values.insert(name.to_string(), value.clone()).is_some() {
                 return Err(format!("flag --{name} given twice"));
             }
             index += 2;
@@ -145,12 +144,15 @@ pub async fn run_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     let Some(command) = args.first() else {
         return Err("admin requires a subcommand (computer|enrollment|runner|identity)".into());
     };
-    let pool = require_pool().await.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let pool = require_pool()
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     let ports = Arc::new(admin_ports());
 
     match (command.as_str(), args.get(1).map(String::as_str)) {
         ("computer", Some("create-enrollment")) => {
-            let flags = Flags::parse(&args[2..]).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            let flags =
+                Flags::parse(&args[2..]).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
             let cmd = IssueEnrollmentCommand {
                 display_name: flags.required("display-name")?,
                 operator: flags.required("operator")?,
@@ -166,21 +168,23 @@ pub async fn run_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             println!("{}", issued.code);
             println!("===================================================================================");
             println!("WARNING: this code is shown ONCE and grants one-time Runner enrollment for");
-            println!("the ComputerId above. SEM stores only a hash. Never paste it into logs, tickets,");
-            println!("shell history or chat. Deliver it over a trusted channel to the Runner host.");
+            println!(
+                "the ComputerId above. SEM stores only a hash. Never paste it into logs, tickets,"
+            );
+            println!(
+                "shell history or chat. Deliver it over a trusted channel to the Runner host."
+            );
             Ok(())
         }
-        ("computer", Some("list")) => {
-            list_computers(&pool)
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })
-        }
+        ("computer", Some("list")) => list_computers(&pool)
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() }),
         ("enrollment", Some("revoke")) => {
-            let flags = Flags::parse(&args[2..]).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-            let code_id: Uuid = flags
-                .required("enrollment-code-id")?
-                .parse()
-                .map_err(|e| -> Box<dyn std::error::Error> { format!("--enrollment-code-id: {e}").into() })?;
+            let flags =
+                Flags::parse(&args[2..]).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            let code_id: Uuid = flags.required("enrollment-code-id")?.parse().map_err(
+                |e| -> Box<dyn std::error::Error> { format!("--enrollment-code-id: {e}").into() },
+            )?;
             let cmd = RevokeEnrollmentCommand {
                 enrollment_code_id: code_id,
                 operator: flags.required("operator")?,
@@ -192,11 +196,11 @@ pub async fn run_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             Ok(())
         }
         ("runner", Some("recover-key")) => {
-            let flags = Flags::parse(&args[2..]).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-            let computer_id: Uuid = flags
-                .required("computer-id")?
-                .parse()
-                .map_err(|e| -> Box<dyn std::error::Error> { format!("--computer-id: {e}").into() })?;
+            let flags =
+                Flags::parse(&args[2..]).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            let computer_id: Uuid = flags.required("computer-id")?.parse().map_err(
+                |e| -> Box<dyn std::error::Error> { format!("--computer-id: {e}").into() },
+            )?;
             let public_key = read_public_key_file(&flags.required("public-key-file")?)?;
             let cmd = RecoverKeyCommand {
                 computer_id,
@@ -213,11 +217,11 @@ pub async fn run_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             Ok(())
         }
         ("identity", Some("audit")) => {
-            let flags = Flags::parse(&args[2..]).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-            let computer_id: Uuid = flags
-                .required("computer-id")?
-                .parse()
-                .map_err(|e| -> Box<dyn std::error::Error> { format!("--computer-id: {e}").into() })?;
+            let flags =
+                Flags::parse(&args[2..]).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            let computer_id: Uuid = flags.required("computer-id")?.parse().map_err(
+                |e| -> Box<dyn std::error::Error> { format!("--computer-id: {e}").into() },
+            )?;
             print_identity_audit(&pool, computer_id)
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })
@@ -231,8 +235,8 @@ pub async fn run_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>
 }
 
 fn read_public_key_file(path: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| format!("read public key file {path}: {e}"))?;
+    let raw =
+        std::fs::read_to_string(path).map_err(|e| format!("read public key file {path}: {e}"))?;
     let bytes = STANDARD
         .decode(raw.trim())
         .map_err(|e| format!("public key file {path} is not base64: {e}"))?;
@@ -247,7 +251,17 @@ fn read_public_key_file(path: &str) -> Result<Vec<u8>, Box<dyn std::error::Error
 }
 
 async fn list_computers(pool: &PgPool) -> Result<(), sqlx::Error> {
-    let rows = sqlx::query_as::<_, (Uuid, String, String, Option<Uuid>, Option<i64>, Option<chrono::DateTime<chrono::Utc>>)>(
+    let rows = sqlx::query_as::<
+        _,
+        (
+            Uuid,
+            String,
+            String,
+            Option<Uuid>,
+            Option<i64>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ),
+    >(
         "SELECT c.computer_id, c.status, c.display_name, r.runner_id, r.current_key_version, \
          r.last_authenticated_at \
          FROM computer c \
@@ -260,8 +274,12 @@ async fn list_computers(pool: &PgPool) -> Result<(), sqlx::Error> {
     for (computer_id, status, display_name, runner_id, key_version, last_auth) in rows {
         println!(
             "{computer_id}  {status:<6}  {display_name:<16}  {:<36}  {:<11}  {}",
-            runner_id.map(|r| r.to_string()).unwrap_or_else(|| "-".into()),
-            key_version.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+            runner_id
+                .map(|r| r.to_string())
+                .unwrap_or_else(|| "-".into()),
+            key_version
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".into()),
             last_auth
                 .map(|t| t.to_rfc3339())
                 .unwrap_or_else(|| "-".into()),
@@ -293,8 +311,12 @@ async fn print_identity_audit(pool: &PgPool, computer_id: Uuid) -> Result<(), sq
             "{}  {:<24}  runner={}  key_version={}  operator={}  detail={}",
             occurred_at.to_rfc3339(),
             action,
-            runner_id.map(|r| r.to_string()).unwrap_or_else(|| "-".into()),
-            key_version.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+            runner_id
+                .map(|r| r.to_string())
+                .unwrap_or_else(|| "-".into()),
+            key_version
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".into()),
             operator.as_deref().unwrap_or("-"),
             detail
         );

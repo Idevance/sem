@@ -55,13 +55,12 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 
     // SEM Service Identity Key（Runner 信任域）：首次启动自动生成并持久化，
     // 之后同一身份；损坏/权限错误 fail-closed，绝不静默再生成。
-    let service_key_path = env::var("SEM_SERVICE_KEY_PATH")
-        .unwrap_or_else(|_| "data/sem-service-key.json".to_owned());
-    let service_key =
-        sem_infrastructure::identity::ServiceIdentityKey::load_or_create(std::path::Path::new(
-            &service_key_path,
-        ))
-        .map_err(|e| format!("service identity key rejected (fail-closed): {e}"))?;
+    let service_key_path =
+        env::var("SEM_SERVICE_KEY_PATH").unwrap_or_else(|_| "data/sem-service-key.json".to_owned());
+    let service_key = sem_infrastructure::identity::ServiceIdentityKey::load_or_create(
+        std::path::Path::new(&service_key_path),
+    )
+    .map_err(|e| format!("service identity key rejected (fail-closed): {e}"))?;
     tracing::info!(
         key_id = service_key.key_id(),
         path = %service_key_path,
@@ -86,18 +85,12 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         ids: Arc::new(sem_infrastructure::identity::crypto::OsIdGenerator),
         random: Arc::new(sem_infrastructure::identity::crypto::OsRandomSource),
         hasher: Arc::new(sem_infrastructure::identity::crypto::Sha256CodeHasher),
-        verifier: Arc::new(
-            sem_infrastructure::identity::crypto::Ed25519RunnerKeyVerifier,
-        ),
+        verifier: Arc::new(sem_infrastructure::identity::crypto::Ed25519RunnerKeyVerifier),
         signer: Arc::new(
             sem_infrastructure::identity::crypto::ServiceKeySignerAdapter::new(service_key),
         ),
     });
-    let runner_state = sem_infrastructure::identity::RunnerChannelState {
-        mode,
-        ports,
-        pool,
-    };
+    let runner_state = sem_infrastructure::identity::RunnerChannelState { mode, ports, pool };
 
     sem_infrastructure::http::serve(bind_addr, Arc::new(state), Arc::new(runner_state)).await?;
     Ok(())

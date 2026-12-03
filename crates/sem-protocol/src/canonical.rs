@@ -52,9 +52,13 @@ fn validate(value: &Value) -> Result<(), CanonicalJsonError> {
                 }
                 Ok(())
             } else if number.as_i64().is_some() {
-                Err(CanonicalJsonError("negative integers are outside the transcript domain".into()))
+                Err(CanonicalJsonError(
+                    "negative integers are outside the transcript domain".into(),
+                ))
             } else {
-                Err(CanonicalJsonError("floats are outside the transcript domain".into()))
+                Err(CanonicalJsonError(
+                    "floats are outside the transcript domain".into(),
+                ))
             }
         }
         Value::String(_) | Value::Bool(_) | Value::Null => Ok(()),
@@ -91,7 +95,8 @@ mod tests {
 
     #[test]
     fn string_escaping_matches_jcs() {
-        let value = json!({ "quote": "\"back\\slash", "ctrl": "\u{0001}\u{001f}\t\n", "utf8": "é中" });
+        let value =
+            json!({ "quote": "\"back\\slash", "ctrl": "\u{0001}\u{001f}\t\n", "utf8": "é中" });
         let canonical = String::from_utf8(canonical_json(&value).unwrap()).unwrap();
         assert_eq!(
             canonical,
@@ -101,8 +106,14 @@ mod tests {
 
     #[test]
     fn domain_violations_fail_closed() {
-        assert!(canonical_json(&json!({ "k": 1.5 })).is_err(), "float rejected");
-        assert!(canonical_json(&json!({ "k": -1 })).is_err(), "negative rejected");
+        assert!(
+            canonical_json(&json!({ "k": 1.5 })).is_err(),
+            "float rejected"
+        );
+        assert!(
+            canonical_json(&json!({ "k": -1 })).is_err(),
+            "negative rejected"
+        );
         assert!(
             canonical_json(&json!({ "k": 9_007_199_254_740_992u64 })).is_err(),
             "integer > 2^53-1 rejected"
