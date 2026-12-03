@@ -68,3 +68,16 @@
 - [ ] Update protocol schemas/OpenAPI and bilateral contract tests only after identity and lifecycle review.
 
 **Non-goal:** same-Computer multi-task / multi-slot execution. ADR-SEM-26 remains historical and cannot be used to enable it.
+
+
+## 5. Computer-level single-execution implementation audit (2026-12-03)
+
+- [x] Static code audit completed: `docs/audit/computer-single-execution-2026-12-03.md`.
+- [x] Confirmed current main has Platform HTTP inbox/get/release API only; Runner WSS execution engine is not wired into service runtime.
+- [x] Confirmed SEM domain/persistence have no stable ComputerId or Computer-level reservation/unique guard.
+- [ ] Design stable Computer enrollment identity and multi-Runner-to-Computer mapping.
+- [ ] Design durable atomic one-active-or-uncertain-Execution reservation per Computer.
+- [ ] Implement Runner WSS lifecycle and local Supervisor single-Harness mutual exclusion only after contract approval.
+- [ ] Add cross-repo tests for same-Computer contention, different-Computer parallelism, duplicate delivery, disconnect/reconnect, process orphan, release race and SEM restart.
+
+No implementation or migration is authorized by this audit. Same-Computer multi-slot execution is out of scope.
