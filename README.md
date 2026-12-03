@@ -14,7 +14,7 @@ Standalone Server Execution Management (SEM) service for the Cognivance platform
 This repository owns the execution infrastructure:
 
 - Runner enrollment, connection and authentication at the SEM edge
-- Runner WSS control protocol
+- Runner control protocol and transport
 - Infrastructure-only execution dispatch and resource admission
 - Runtime-control coordination and authenticated Runner process observations
 - SEM-local persistence and recovery
@@ -27,7 +27,7 @@ The Cognivance Platform remains authoritative for Project, Task, Run/business ex
 - Cognivance's durable Outbox worker calls SEM through the **Rust SDK provided and versioned by cognivance-sem**. Cognivance owns Outbox persistence, business authorization and durable retry scheduling; the SDK owns typed SEM API calls, transport/authentication primitives and protocol compatibility.
 - Cognivance → SEM uses the versioned HTTP/HTTPS service contract over the company private network. HTTP is permitted only on the restricted internal network; HTTPS supports enterprise CA or explicitly pinned self-signed certificates. Certificate verification must never be disabled.
 - SEM → Cognivance reports infrastructure delivery, process and cleanup facts through an Cognivance-owned callback endpoint. SEM owns the event schema and shared conformance fixtures; Cognivance owns callback authentication, Inbox transaction, Run observation and ACK-after-commit.
-- SEM ↔ Runner uses authenticated persistent WSS (opaque prompt delivery, runtime control, process/resource observations).
+- SEM ↔ Runner transport is governed by the versioned Runner protocol. Persistent WSS (WebSocket Secure) is deferred to the SEM 2.0 roadmap for evaluation; it is not a SEM 1.x implementation prerequisite. See [SEM 2.0 Roadmap](plan.md#4-sem-20-roadmap-candidate-items-not-committed).
 - Harness → Cognivance MCP for all project/task context, business state transitions and business results. SEM does not provide business context or call business Claim/Lease/Task/HIR/Barrier APIs.
 
 No distributed transaction and no shared database. Cross-service delivery is at-least-once, idempotent and reconciled. The SDK does not poll or own the Cognivance Outbox and does not make business retry decisions.
@@ -50,7 +50,7 @@ SEM-02E–02J and the original V1 domain/state/security/recovery designs are his
 
 - Rust modular-monolith skeleton: [Draft PR #1](https://github.com/luqizheng/smark-sem/pull/1); Format, Test and Clippy pass on the current head.
 - The skeleton exposes only liveness and does not yet connect to Platform or SEM PostgreSQL.
-- No production Runner WSS, service authentication, dispatch, process supervision or persistence implementation exists yet.
+- No production Runner transport, service authentication, dispatch, process supervision or persistence implementation exists yet.
 - SDK skeletons (Draft; consumer code only, no SEM service implementation):
   - `sdks/rust` — `cognivance-sem-protocol` wire models + `cognivance-sem-sdk` (Platform→SEM signed client, D-12 design on PR #4) for the Cognivance backend.
   - `sdks/typescript/ops-client` — `@cognivance-sem/ops-client` (frontend SDK for the read-only SEM ops surface; D-13/D-14 designs).
