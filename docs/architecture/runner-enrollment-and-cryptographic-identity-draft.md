@@ -79,7 +79,7 @@ The registration token is never used after successful enrollment and must not be
 
 ## 4. Runner authentication and lifecycle (transport-neutral identity requirements; WSS deferred to 2.0)
 
-1. Runner opens outbound TLS/WSS to SEM; no inbound Runner port is required.
+1. Runner establishes the authenticated outbound SEM control channel using the transport selected for the 1.x protocol; no inbound Runner port is required. Persistent WSS transport is deferred to the 2.0 evaluation.
 2. SEM sends a fresh, short-lived challenge bound to the connection/session and protocol version.
 3. Runner signs the canonical challenge using its enrolled private key.
 4. SEM validates the signature against the public key bound to runner_id and checks Runner/key status.
@@ -219,8 +219,8 @@ Transport configuration must define HTTP/HTTPS selection, trust-store/CA-bundle 
 3. A registration token cannot be redeemed outside its configured SEM instance/pool scope.
 4. Concurrent redemption produces at most one Runner identity.
 5. A Runner generates its private key locally; private key material never reaches SEM.
-6. A Runner without proof of private-key possession cannot establish WSS.
-7. Replayed challenge signatures and signatures from another connection are rejected.
+6. A Runner without proof of private-key possession cannot establish an authenticated SEM control channel.
+7. Replayed challenge signatures and signatures from another authenticated session are rejected.
 8. Changing runner_id, key version or public-key thumbprint invalidates authentication.
 9. A lost registration response can be recovered idempotently without creating a second Runner.
 10. Revoked/lost keys cannot reconnect or receive new work.
@@ -228,7 +228,7 @@ Transport configuration must define HTTP/HTTPS selection, trust-store/CA-bundle 
 12. SEM cannot create or widen an AI-PM delegated grant.
 13. Runner identity revocation does not count as process exit or automatically release process reservations.
 14. No registration token, private key, bootstrap ticket or delegated MCP token appears in prompts, argv, workspace or ordinary logs.
-15. A registration token cannot be used for WSS authentication or MCP access after enrollment.
+15. A Computer enrollment code cannot be used for steady-state Runner authentication or MCP access after enrollment.
 
 ## 10. Status
 
