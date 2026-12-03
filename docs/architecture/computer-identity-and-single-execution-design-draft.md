@@ -38,9 +38,28 @@ Introduce a stable SEM-owned `computer_id` distinct from `runner_id`.
 | `process_identity` | Runner Supervisor | Exact OS process instance | Positive process-start/exit evidence |
 | Agent profile | Host configuration | Versioned configuration | Select Codex/Claude Code/etc. for the one active Task |
 
-The `computer_id` is a random SEM-issued identity, not a hardware fingerprint. Hostnames, IP addresses, MAC addresses and hardware serials are mutable/privacy-sensitive metadata and must not be identity keys.
+The `computer_id` is a random SEM-issued identity, not a hardware fingerprint. Hostnames, IP addresses, MAC addresses and hardware serials are mutable/privacy-sensitive metadata and must not be identity keys. A `computer_id` is immutable for the lifetime of that enrolled Computer: neither Runner nor an operator may edit it or replace it during ordinary key rotation.
 
-The host persists its Computer identity key material in an OS-protected location. The SEM stores public-key binding and revocation metadata. Reinstall/re-enrollment must be explicit: losing the host key does not silently inherit old reservations or execution authority. Old uncertain executions remain quarantined until separately reconciled.
+### 2.1 SEM service identity and first-time Computer enrollment
+
+SEM creates a durable service identity on first initialization:
+
+- SEM generates a service signing keypair automatically during initial service setup.
+- The SEM service private key remains exclusively under SEM control and is never sent to a Runner. It is not a Computer key or a Runner key.
+- The service identity and private key must survive ordinary process restarts and upgrades; startup must not silently generate a replacement identity. Key custody, backup, rotation and recovery are separate security requirements.
+- The exact cryptographic algorithm and storage mechanism remain subject to security review.
+
+For each new Computer enrollment, an authenticated SEM administrator asks SEM to issue a one-time enrollment code:
+
+- SEM itself allocates the immutable `computer_id`.
+- The displayed code has two components: `ComputerId + RandomCode`.
+- `RandomCode` is a cryptographically random, high-entropy, single-use secret. It is scoped to that Computer and SEM service instance, expires, and can be revoked before redemption.
+- SEM stores only a verifier/hash of the random component, together with the target `computer_id`, expiry, status and audit metadata. The raw random component is displayed only when issued.
+- Redemption is atomic. Concurrent or repeated attempts can bind at most one Runner key to that enrollment; a consumed code cannot be reused.
+
+Before redemption, the Runner generates its own signing keypair locally. It submits the enrollment code and its public key to SEM. SEM validates the code, atomically consumes it, creates the Runner registration and binds the submitted public key to the already-issued `computer_id`. The Runner private key never leaves the host. The registration code is not used for reconnects or ordinary execution delivery.
+
+After enrollment, the Runner proves possession of its private key for authenticated SEM control-channel sessions. Planned key rotation is authorized by proof of possession of the currently trusted private key and binds a new public key to the same immutable `computer_id`. Loss of the current private key requires an explicit administrator-authorized recovery/re-enrollment procedure; it must not silently create a new Computer identity or release old uncertain execution reservations.
 
 ## 3. Runner topology options
 
@@ -151,15 +170,15 @@ The SEM transaction is the authoritative Computer capacity gate. AI-PM does not 
 7. Release arrives before process start completes: late start is fenced.
 8. Old binding release/observation after rebind: rejected by epoch fencing.
 9. SEM restart with active and uncertain slots: all occupancy restored, no optimistic free slot.
-10. Host key loss/re-enrollment: old slot and old process authority are not silently inherited.
+10. Host key loss/re-enrollment: old slot and old process authority are not silently inherited.\n13. A valid one-time enrollment code binds at most one Runner public key to the SEM-issued ComputerId; replay and concurrent redemption fail.\n14. Planned Runner key rotation requires proof using the currently trusted private key and preserves ComputerId.\n15. SEM service restart preserves its service identity; it does not silently regenerate the service key.
 11. Attempt to register a second active Runner for the same Computer under V1 Option A: rejected transactionally.
 12. AI-PM retry creates a new execution_id only after the old attempt's safety/recovery policy permits it.
 
 ## 9. Open design questions before implementation
 
 - Should V1 strictly enforce one active Runner registration per Computer (recommended), or support multiple Runner registrations sharing one Computer slot from day one?
-- Which OS-protected storage mechanisms are supported for the host Computer identity key on Windows and Linux?
-- What exact host-isolation/retirement evidence permits an operator to release a permanently unreachable Computer slot?
+- Which OS-protected storage mechanisms are supported for the Runner private key on Windows and Linux?\n- Which durable secret store and backup/recovery policy protect the SEM service private key?
+- What exact host-isolation/retirement evidence permits an operator to release a permanently unreachable Computer slot?\n- What exact administrator-authorized recovery ceremony is required when the Runner private key is lost, while preserving the immutable ComputerId?
 - Should AI-PM's existing `devenv.device` identity be linked to SEM `computer_id`, or remain a separate legacy Client Registry identity with an explicit mapping?
 
 No code, migration, protocol schema, or deployment change is authorized by this draft. Resolve these questions and complete bilateral review first.
