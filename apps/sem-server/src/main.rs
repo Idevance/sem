@@ -1,7 +1,23 @@
-use std::{env, net::SocketAddr};
+//! sem-server：`serve`（默认，HTTP 服务）与 `admin`（本地受信操作员 CLI）。
+
+mod cli;
+
+use std::{env, net::SocketAddr, sync::Arc};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None | Some("serve") => serve().await,
+        Some("admin") => cli::run_admin(&args[1..]).await,
+        Some(other) => Err(format!(
+            "unknown subcommand {other:?}; expected: serve (default) | admin <subcommand>"
+        )
+        .into()),
+    }
+}
+
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -23,19 +39,66 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     sqlx::migrate!("../../migrations").run(&pool).await?;
 
     // D-04 签名对：平台公钥（验请求）+ SEM 私钥（签响应）。缺一 fail-closed。
+    // 这两把 env 密钥只服务 Platform↔SEM HTTP 通道，与 Runner 信任域无关。
     let platform_peer_key_b64 = env::var("SEM_PLATFORM_PEER_KEY_B64")
         .map_err(|_| "SEM_PLATFORM_PEER_KEY_B64 is required (fail-closed)")?;
     let sem_signing_key_b64 = env::var("SEM_SIGNING_KEY_B64")
         .map_err(|_| "SEM_SIGNING_KEY_B64 is required (fail-closed)")?;
     let sem_key_id = env::var("SEM_SIGNING_KEY_ID").unwrap_or_else(|_| "sem-key-v1".to_owned());
     let state = sem_infrastructure::state::SemState::with_keys(
-        pool,
+        pool.clone(),
         &platform_peer_key_b64,
         &sem_signing_key_b64,
         &sem_key_id,
     )
     .map_err(|e| format!("signature material rejected: {e}"))?;
 
-    sem_infrastructure::http::serve(bind_addr, std::sync::Arc::new(state)).await?;
+    // SEM Service Identity Key（Runner 信任域）：首次启动自动生成并持久化，
+    // 之后同一身份；损坏/权限错误 fail-closed，绝不静默再生成。
+    let service_key_path = env::var("SEM_SERVICE_KEY_PATH")
+        .unwrap_or_else(|_| "data/sem-service-key.json".to_owned());
+    let service_key =
+        sem_infrastructure::identity::ServiceIdentityKey::load_or_create(std::path::Path::new(
+            &service_key_path,
+        ))
+        .map_err(|e| format!("service identity key rejected (fail-closed): {e}"))?;
+    tracing::info!(
+        key_id = service_key.key_id(),
+        path = %service_key_path,
+        "SEM service identity key ready"
+    );
+
+    // Runner 通道传输门禁：默认 disabled（fail-closed）。
+    let mode: sem_infrastructure::identity::ChannelMode = env::var("SEM_RUNNER_CHANNEL_MODE")
+        .unwrap_or_else(|_| "disabled".to_owned())
+        .parse()
+        .map_err(|e: String| e)?;
+    if mode == sem_infrastructure::identity::ChannelMode::InternalHttp {
+        tracing::warn!(
+            "SEM_RUNNER_CHANNEL_MODE=internal-http: enrollment codes and proofs travel as \
+             plaintext on this listener. NEVER use this mode in production; front the runner \
+             channel with TLS termination and start with mode=https."
+        );
+    }
+
+    let ports = Arc::new(sem_application::identity_ports::IdentityPorts {
+        clock: Arc::new(sem_infrastructure::identity::crypto::SystemClock),
+        ids: Arc::new(sem_infrastructure::identity::crypto::OsIdGenerator),
+        random: Arc::new(sem_infrastructure::identity::crypto::OsRandomSource),
+        hasher: Arc::new(sem_infrastructure::identity::crypto::Sha256CodeHasher),
+        verifier: Arc::new(
+            sem_infrastructure::identity::crypto::Ed25519RunnerKeyVerifier,
+        ),
+        signer: Arc::new(
+            sem_infrastructure::identity::crypto::ServiceKeySignerAdapter::new(service_key),
+        ),
+    });
+    let runner_state = sem_infrastructure::identity::RunnerChannelState {
+        mode,
+        ports,
+        pool,
+    };
+
+    sem_infrastructure::http::serve(bind_addr, Arc::new(state), Arc::new(runner_state)).await?;
     Ok(())
 }

@@ -2,4 +2,5 @@
 
 pub mod execution_api;
 pub mod http;
+pub mod identity;
 pub mod state;

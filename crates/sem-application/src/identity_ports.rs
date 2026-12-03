@@ -79,6 +79,7 @@ pub struct ChallengeRow {
 #[derive(Debug, Clone)]
 pub struct IdempotentRedeemRow {
     pub request_id: Uuid,
+    pub enrollment_code_id: Uuid,
     pub computer_id: Uuid,
     pub runner_id: Uuid,
     pub key_version: u64,
@@ -92,6 +93,7 @@ pub struct IdempotentRotationRow {
     pub runner_id: Uuid,
     pub from_key_version: u64,
     pub to_key_version: u64,
+    pub new_public_key_hash: [u8; 32],
     pub payload_hash: [u8; 32],
 }
 

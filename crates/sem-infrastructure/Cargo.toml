@@ -15,6 +15,12 @@ uuid.workspace = true
 chrono.workspace = true
 sqlx.workspace = true
 url.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
 cognivance-sem-sdk.workspace = true
 cognivance-sem-protocol.workspace = true
 sem-application = { path = "../sem-application" }
@@ -24,3 +30,4 @@ sem-protocol = { path = "../sem-protocol" }
 [dev-dependencies]
 sqlx = { workspace = true }
 tokio.workspace = true
+tower = { version = "0.5", features = ["util"] }

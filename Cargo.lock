@@ -1518,17 +1518,24 @@ dependencies = [
 name = "sem-infrastructure"
 version = "0.2.1"
 dependencies = [
+ "async-trait",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "cognivance-sem-protocol",
  "cognivance-sem-sdk",
+ "ed25519-dalek",
+ "rand",
  "sem-application",
  "sem-domain",
  "sem-protocol",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
+ "thiserror",
  "tokio",
+ "tower",
  "tracing",
  "url",
  "uuid",
@@ -1551,10 +1558,17 @@ dependencies = [
 name = "sem-server"
 version = "0.2.1"
 dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "sem-application",
+ "sem-domain",
  "sem-infrastructure",
+ "serde_json",
  "sqlx",
  "tokio",
+ "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

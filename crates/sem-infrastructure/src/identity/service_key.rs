@@ -1,0 +1,448 @@
+//! SEM Service Identity Key：首次启动自动生成、文件持久化、fail-closed。
+//!
+//! 写入协议（crash consistency + 并发首次启动）：
+//! 1. 同目录写唯一临时文件（`create_new`）+ 完整内容 + `sync_all`；
+//! 2. `hard_link(temp → final)`：目标已存在则失败——并发第二个实例输家
+//!    删除自己的临时文件后**加载既有文件**（两实例同身份）；
+//! 3. 删除临时文件。
+//!
+//! 已存在的密钥文件损坏/权限错误 → fail-closed，绝不静默再生成。
+//! 平台限制：目录 fsync 无可移植 API（掉电级 durability 不承诺）；
+//! Windows ACL 继承用户 profile（Unix 显式 0600）。
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Runner 信任域使用的 SEM 服务身份密钥。与 D-04 `SEM_SIGNING_KEY_B64`
+/// 响应签名密钥**互不复用**（独立配置源：文件 vs env）。
+pub struct ServiceIdentityKey {
+    key_id: String,
+    signing: ed25519_dalek::SigningKey,
+    public_key: [u8; 32],
+    created_at: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServiceKeyError {
+    #[error("service identity key path {path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("service identity key file {path} is corrupt: {detail}")]
+    Corrupt { path: PathBuf, detail: String },
+    #[error("service identity key file {path} key pair mismatch (fail-closed; restore from backup, never regenerate)")]
+    KeyMismatch { path: PathBuf },
+}
+
+#[derive(Serialize, Deserialize)]
+struct ServiceKeyFile {
+    version: u32,
+    key_id: String,
+    created_at: String,
+    /// base64（std padded）32 字节 Ed25519 seed。仅存在于密钥文件，永不进日志。
+    private_key: String,
+    /// base64（std padded）32 字节公钥。
+    public_key: String,
+}
+
+impl fmt::Debug for ServiceIdentityKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 私钥材料永不进 Debug。
+        f.debug_struct("ServiceIdentityKey")
+            .field("key_id", &self.key_id)
+            .field("public_key_sha256_prefix", &sha256_prefix(&self.public_key))
+            .finish_non_exhaustive()
+    }
+}
+
+fn sha256_prefix(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    digest[..4].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn base64_decode(value: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(value).ok()
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+impl ServiceIdentityKey {
+    /// 首次启动生成 / 后续启动加载（fail-closed）。
+    pub fn load_or_create(path: &Path) -> Result<Arc<Self>, ServiceKeyError> {
+        if path.exists() {
+            Self::load(path)
+        } else {
+            Self::create(path)
+        }
+    }
+
+    /// 加载并校验配对；任何损坏都 fail-closed（调用方终止启动）。
+    pub fn load(path: &Path) -> Result<Arc<Self>, ServiceKeyError> {
+        let raw = fs::read_to_string(path)
+            .map_err(|source| ServiceKeyError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let file: ServiceKeyFile = serde_json::from_str(&raw).map_err(|e| {
+            ServiceKeyError::Corrupt {
+                path: path.to_path_buf(),
+                detail: e.to_string(),
+            }
+        })?;
+        if file.version != 1 {
+            return Err(ServiceKeyError::Corrupt {
+                path: path.to_path_buf(),
+                detail: format!("unsupported file version {}", file.version),
+            });
+        }
+        let seed = base64_decode(&file.private_key).ok_or_else(|| ServiceKeyError::Corrupt {
+            path: path.to_path_buf(),
+            detail: "private_key is not base64".into(),
+        })?;
+        let public_stored =
+            base64_decode(&file.public_key).ok_or_else(|| ServiceKeyError::Corrupt {
+                path: path.to_path_buf(),
+                detail: "public_key is not base64".into(),
+            })?;
+        let seed: [u8; 32] = seed.try_into().map_err(|_| ServiceKeyError::Corrupt {
+            path: path.to_path_buf(),
+            detail: "private_key is not 32 bytes".into(),
+        })?;
+        let public_stored: [u8; 32] =
+            public_stored.try_into().map_err(|_| ServiceKeyError::Corrupt {
+                path: path.to_path_buf(),
+                detail: "public_key is not 32 bytes".into(),
+            })?;
+        let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+        if signing.verifying_key().to_bytes() != public_stored {
+            return Err(ServiceKeyError::KeyMismatch {
+                path: path.to_path_buf(),
+            });
+        }
+        if file.key_id.is_empty() {
+            return Err(ServiceKeyError::Corrupt {
+                path: path.to_path_buf(),
+                detail: "key_id is empty".into(),
+            });
+        }
+        Ok(Arc::new(Self {
+            key_id: file.key_id,
+            signing,
+            public_key: public_stored,
+            created_at: file.created_at,
+        }))
+    }
+
+    /// 生成新密钥并原子落盘；并发首次启动时输家加载既有文件（同身份）。
+    pub fn create(path: &Path) -> Result<Arc<Self>, ServiceKeyError> {
+        let signing = super::crypto::generate_signing_key();
+        let public_key = signing.verifying_key().to_bytes();
+        let key_id = format!(
+            "sem-identity-{}",
+            public_key[..4].iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        let created_at = humantime_now();
+        let file = ServiceKeyFile {
+            version: 1,
+            key_id: key_id.clone(),
+            created_at: created_at.clone(),
+            private_key: base64_encode(signing.to_bytes().as_slice()),
+            public_key: base64_encode(public_key.as_slice()),
+        };
+        let body = serde_json::to_vec_pretty(&file)
+            .map_err(|e| ServiceKeyError::Corrupt {
+                path: path.to_path_buf(),
+                detail: e.to_string(),
+            })?;
+
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|source| ServiceKeyError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+
+        // 1. 唯一临时文件。
+        let temp = temp_path(path);
+        {
+            let mut handle = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+                .map_err(|source| ServiceKeyError::Io {
+                    path: temp.clone(),
+                    source,
+                })?;
+            write_permission_0600(&handle);
+            handle.write_all(&body).map_err(|source| ServiceKeyError::Io {
+                path: temp.clone(),
+                source,
+            })?;
+            handle
+                .sync_all()
+                .map_err(|source| ServiceKeyError::Io {
+                    path: temp.clone(),
+                    source,
+                })?;
+        }
+
+        // 2. hard_link：目标已存在 → 输家加载既有文件（同身份）。
+        let linked = fs::hard_link(&temp, path);
+        // 3. 清理临时文件（成功/失败都要）。
+        let _ = fs::remove_file(&temp);
+        match linked {
+            Ok(()) => {}
+            Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Self::load(path);
+            }
+            Err(source) => {
+                return Err(ServiceKeyError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+
+        Ok(Arc::new(Self {
+            key_id,
+            signing,
+            public_key,
+            created_at,
+        }))
+    }
+
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    pub fn created_at(&self) -> &str {
+        &self.created_at
+    }
+
+    pub fn public_key_bytes(&self) -> &[u8; 32] {
+        &self.public_key
+    }
+
+    pub fn public_key_base64(&self) -> String {
+        base64_encode(&self.public_key)
+    }
+
+    pub fn signing(&self) -> &ed25519_dalek::SigningKey {
+        &self.signing
+    }
+}
+
+fn temp_path(path: &Path) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let pid = std::process::id();
+    let file_name = format!(
+        "{}.tmp-{}-{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("sem-service-key"),
+        pid,
+        nanos
+    );
+    match path.parent() {
+        Some(parent) => parent.join(file_name),
+        None => PathBuf::from(file_name),
+    }
+}
+
+fn humantime_now() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+#[cfg(unix)]
+fn write_permission_0600(file: &fs::File) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn write_permission_0600(_file: &fs::File) {
+    // Windows：密钥文件继承用户 profile ACL；显式 ACL 收紧属部署基线，
+    // 记录为已知限制（见实施设计 §3）。
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tempdir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sem-svc-key-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn first_run_creates_second_run_loads_same_identity() {
+        let dir = tempdir();
+        let path = dir.join("sem-service-key.json");
+
+        let first = ServiceIdentityKey::load_or_create(&path).expect("create");
+        let public_first = first.public_key_bytes().to_vec();
+        let key_id_first = first.key_id().to_string();
+
+        // 第二次启动：同身份，不重新生成。
+        let second = ServiceIdentityKey::load_or_create(&path).expect("load");
+        assert_eq!(second.public_key_bytes(), public_first.as_slice());
+        assert_eq!(second.key_id(), key_id_first);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_first_init_yields_one_identity() {
+        let dir = tempdir();
+        let path = dir.join("sem-service-key.json");
+        let path = Arc::new(path);
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let path = Arc::clone(&path);
+                std::thread::spawn(move || ServiceIdentityKey::load_or_create(&path).expect("init"))
+            })
+            .collect();
+        let mut expected: Option<(String, Vec<u8>)> = None;
+        for handle in handles {
+            let key = handle.join().expect("thread");
+            let fingerprint = (key.key_id().to_string(), key.public_key_bytes().to_vec());
+            match &expected {
+                None => expected = Some(fingerprint),
+                Some(prev) => assert_eq!(&fingerprint, prev, "并发首次启动必须同一身份"),
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_file_fails_closed_without_regeneration() {
+        let dir = tempdir();
+        let path = dir.join("sem-service-key.json");
+        let original = ServiceIdentityKey::load_or_create(&path).expect("create");
+        fs::write(&path, "{ not json at all").unwrap();
+
+        assert!(ServiceIdentityKey::load_or_create(&path).is_err(), "损坏必须 fail-closed");
+        // 文件未被静默重写。
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ not json at all");
+        assert!(
+            ServiceIdentityKey::load_or_create(&path).is_err(),
+            "重试依旧 fail-closed（不重新生成）"
+        );
+        let _ = original;
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn key_pair_mismatch_fails_closed() {
+        let dir = tempdir();
+        let path = dir.join("sem-service-key.json");
+        ServiceIdentityKey::load_or_create(&path).expect("create");
+
+        // 篡改 public_key 字段（与私钥不再配对）。
+        let mut file: ServiceKeyFile =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        file.public_key = base64_encode(&[0u8; 32]);
+        fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+        match ServiceIdentityKey::load_or_create(&path) {
+            Err(ServiceKeyError::KeyMismatch { .. }) => {}
+            other => panic!("expected KeyMismatch, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn debug_output_never_contains_private_material() {
+        let dir = tempdir();
+        let path = dir.join("sem-service-key.json");
+        let key = ServiceIdentityKey::load_or_create(&path).expect("create");
+        let raw = fs::read_to_string(&path).unwrap();
+        let debug = format!("{key:?}");
+        // Debug 不含私钥 seed/base64，也不含原始文件内容。
+        for line in raw.lines() {
+            if line.contains("private_key") {
+                let seed_b64 = line
+                    .split(':')
+                    .nth(1)
+                    .unwrap()
+                    .trim()
+                    .trim_matches(',')
+                    .trim_matches('"');
+                assert!(!debug.contains(seed_b64), "Debug 泄漏私钥");
+            }
+        }
+        assert!(debug.contains("key_id"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_file_permissions_are_0600_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir();
+        let path = dir.join("sem-service-key.json");
+        ServiceIdentityKey::load_or_create(&path).expect("create");
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "密钥文件权限必须 0600");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_file_fails_closed() {
+        let dir = tempdir();
+        let path = dir.join("sem-service-key.json");
+        ServiceIdentityKey::load_or_create(&path).expect("create");
+        // 并行测试可能以相同 uid 运行——权限位对同 uid 仍有效（0o000）。
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = ServiceIdentityKey::load_or_create(&path);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(result.is_err(), "不可读必须 fail-closed");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn service_key_is_structurally_independent_from_d04_env_key() {
+        use base64::Engine;
+        // Runner 信任域密钥只来自密钥文件；D-04 响应签名密钥只来自 env。
+        // 两者没有共享配置路径——用固定不同材料断言不混用。
+        let dir = tempdir();
+        let path = dir.join("sem-service-key.json");
+        let service = ServiceIdentityKey::load_or_create(&path).expect("create");
+        // D-04 vectors 的测试 seed（仅测试）。
+        let d04_seed_b64 = "n4Ni-Hh6SEqVTm50DFtMDoQikTmiCqirVv9mWG9qfSk";
+        let d04_seed = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(d04_seed_b64)
+            .unwrap();
+        let d04_signing = ed25519_dalek::SigningKey::from_bytes(d04_seed.as_slice().try_into().unwrap());
+        assert_ne!(
+            service.public_key_bytes(),
+            &d04_signing.verifying_key().to_bytes(),
+            "service identity key 与 D-04 签名密钥是不同密钥"
+        );
+        assert!(service.key_id().starts_with("sem-identity-"));
+        let _ = fs::remove_dir_all(dir);
+    }
+}

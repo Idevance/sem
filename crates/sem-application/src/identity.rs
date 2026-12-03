@@ -59,6 +59,8 @@ pub struct RedeemCommand {
     pub public_key: Vec<u8>,
     pub algorithm: String,
     pub runner_metadata: serde_json::Value,
+    /// 传输通道标记（"https" / "internal-http"）；进审计、不进幂等指纹。
+    pub transport: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -410,6 +412,7 @@ pub async fn redeem(
     // 5. 幂等锚点落库；并发同 request_id 冲突时回读比较。
     let idem_row = IdempotentRedeemRow {
         request_id: cmd.request_id,
+        enrollment_code_id: enrollment.enrollment_code_id,
         computer_id: enrollment.computer_id,
         runner_id,
         key_version: KeyVersion::FIRST.0,
@@ -442,7 +445,7 @@ pub async fn redeem(
         Some(enrollment.enrollment_code_id),
         Some(KeyVersion::FIRST.0),
         None,
-        serde_json::json!({ "request_id": cmd.request_id.to_string() }),
+        serde_json::json!({ "request_id": cmd.request_id.to_string(), "transport": cmd.transport }),
     ))
     .await?;
     tx.audit_insert(audit(
@@ -808,6 +811,7 @@ pub async fn rotate_key(
         runner_id: runner.runner_id,
         from_key_version: runner.current_key_version,
         to_key_version: next_version.0,
+        new_public_key_hash: ports.hasher.hash(&new_public_key),
         payload_hash: fingerprint,
     };
     if let Err(IdentityError::StoreConflict(_)) = tx.rotation_request_insert(idem_row).await {
@@ -1288,6 +1292,7 @@ mod tests {
             public_key: vec![pk; 32],
             algorithm: "ed25519".into(),
             runner_metadata: serde_json::json!({ "runner_version": "0.1.0" }),
+            transport: "test".into(),
         }
     }
 

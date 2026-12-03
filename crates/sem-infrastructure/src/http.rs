@@ -5,6 +5,7 @@ use serde::Serialize;
 use tokio::net::TcpListener;
 
 use crate::execution_api;
+use crate::identity::{self, RunnerChannelState};
 use crate::state::SemState;
 
 #[derive(Serialize)]
@@ -17,14 +18,17 @@ async fn live() -> Json<Liveness> {
 }
 
 /// Starts the SEM HTTP process: liveness + the signed Platform↔SEM execution
-/// channel under `/internal/sem/v1`.
+/// channel under `/internal/sem/v1` + the Runner identity channel under
+/// `/internal/runner/v1`（受 `SEM_RUNNER_CHANNEL_MODE` 门禁）。
 pub async fn serve(
     bind_addr: SocketAddr,
     state: std::sync::Arc<SemState>,
+    runner_state: std::sync::Arc<RunnerChannelState>,
 ) -> Result<(), std::io::Error> {
     let app = Router::new()
         .route("/health/live", get(live))
-        .merge(execution_api::router(state));
+        .merge(execution_api::router(state))
+        .merge(identity::router(runner_state));
     let listener = TcpListener::bind(bind_addr).await?;
     tracing::info!(%bind_addr, "SEM server listening");
     axum::serve(listener, app).await
