@@ -23,7 +23,7 @@ Multiple Agent providers, CLIs, models, profiles, or credentials installed on th
 
 | Identity | Meaning | Stability |
 |---|---|---|
-| Computer identity | Stable registered identity of one physical/virtual machine; scope of the single-execution invariant | Stable across Runner restarts/reconnections; lifecycle and re-enrollment must be defined |
+| Computer identity (`computer_id`) | SEM-issued immutable identity of one physical/virtual machine; scope of the single-execution invariant | Never changes during ordinary operation or Runner key rotation; recovery must preserve or explicitly retire the original identity |
 | Runner identity | Authenticated SEM execution endpoint/service instance | May change on reinstall/restart or when multiple Runner instances exist |
 | Runner boot / connection | One process boot or transport connection | Ephemeral; never the Computer concurrency key |
 | Execution ID | One AI-PM-authorized execution attempt | Immutable for retries of transport delivery; a new business attempt gets a new ID |
@@ -32,6 +32,16 @@ Multiple Agent providers, CLIs, models, profiles, or credentials installed on th
 | Agent provider/profile | Codex, Claude Code, or another configured tool/profile | Capability configuration only; not a machine identity or slot |
 
 A Computer may have multiple Runner registrations only if SEM can still enforce the invariant across all registrations using the same stable Computer identity. If deployment requires exactly one Runner per Computer, enrollment must enforce that relationship; it must not be an undocumented assumption.
+
+### 3.1 Computer enrollment and cryptographic identity
+
+- SEM is the sole authority that allocates `computer_id`; a Runner must never choose, edit or replace it.
+- On first SEM service initialization, SEM automatically generates a durable service signing keypair. Its private key remains on the SEM service and is distinct from every Runner private key.
+- For a new Computer, SEM issues a one-time enrollment code composed of `ComputerId + RandomCode`. The random component is high entropy, expiring, revocable and single-use. SEM stores only its verifier/hash and consumes it atomically.
+- The Runner generates its own private/public keypair locally and redeems the code by submitting the code and public key. SEM binds that public key to the code's ComputerId and creates the Runner registration. The Runner private key never leaves the host.
+- Subsequent authentication proves possession of the enrolled Runner private key. Planned key rotation is authorized by the old key and preserves ComputerId; it does not consume a new enrollment code.
+- Lost-key recovery requires an explicit SEM administrator-authorized procedure. It must preserve the original ComputerId and must not clear active/uncertain execution reservations without independent process/host isolation evidence.
+- Registration codes are bootstrap credentials only; they are never used for reconnects, heartbeats or execution delivery.
 
 ## 4. Responsibility split
 
