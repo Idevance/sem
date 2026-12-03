@@ -4,7 +4,7 @@
 - Decision ID: SEM-D-01.
 - Scope: Runner enrollment, cryptographic identity, authenticated SEM control-channel identity, and identity binding for AI-PM delegated execution grants. Persistent WSS transport is deferred to the SEM 2.0 evaluation.
 - Authority: **SEM owns Runner infrastructure identity and enrollment. AI-PM owns business authorization and delegated Harness grants.**
-- Design inspiration: GitLab Runner's operator workflow (create a registration credential in the control plane, then register from the Runner host using the SEM URL and credential). The registration token is not a permanent Runner credential.
+- Design inspiration: GitLab Runner's operator workflow (create a one-time enrollment credential in the control plane, then bind a Runner host using the SEM URL and credential). The Computer enrollment code is not a permanent Runner credential.
 - This is a design proposal, not an approved implementation or migration. No code or migration is authorized.
 
 ## 1. Decision direction
@@ -58,12 +58,12 @@ The enrollment code is a bootstrap secret, not a Runner identity, not a reusable
 Illustrative CLI (exact command and flags remain to be frozen):
 
 ~~~bash
-sem-runner register --registry http://sem.internal.example --registration-token <TOKEN>
+sem-runner register --registry http://sem.internal.example --enrollment-code <CODE>
 ~~~
 
 The CLI sends the token only to the configured SEM origin on the company private network. The registry URL may use HTTP or HTTPS. For HTTPS, the client must validate a configured enterprise CA bundle or explicitly pinned certificate/public-key fingerprint; self-signed certificates are supported. Verification bypass is forbidden in production. HTTP is allowed only on a restricted internal network and provides no confidentiality.
 
-Command-line arguments may be exposed through shell history, process listings or diagnostics. The CLI must also support interactive token input or protected token-file/stdin input. It should warn against pasting production registration tokens into shared shell sessions.
+Command-line arguments may be exposed through shell history, process listings or diagnostics. The CLI must also support interactive enrollment-code input or protected code-file/stdin input. It should warn against pasting production enrollment codes into shared shell sessions.
 
 ### 3.3 Key generation and redemption
 
@@ -75,7 +75,7 @@ Command-line arguments may be exposed through shell history, process listings or
 6. SEM returns the immutable ComputerId, assigned runner_id, key version and SEM connection configuration.
 7. If the response is lost after SEM commits redemption, an idempotent request ID or narrowly scoped recovery mechanism must recover the same ComputerId/Runner binding without making the code reusable for another key.
 
-The registration token is never used after successful enrollment and must not be stored in steady-state Runner configuration.
+The Computer enrollment code is never used after successful enrollment and must not be stored in steady-state Runner configuration.
 
 ## 4. Runner authentication and lifecycle (transport-neutral identity requirements; WSS deferred to 2.0)
 
@@ -86,7 +86,7 @@ The registration token is never used after successful enrollment and must not be
 5. SEM establishes a session bound to runner_id, key_version, connection_id and boot_id.
 6. Heartbeats, resource telemetry, delivery acknowledgements and process observations are accepted only on the authenticated session.
 
-A Runner ID, IP address, hostname, self-declared public key or registration token alone is insufficient to authenticate a steady-state connection.
+A Runner ID, IP address, hostname, self-declared public key or consumed enrollment code alone is insufficient to authenticate a steady-state connection.
 
 SEM supports key rotation and revocation:
 - Planned rotation: authenticated Runner proves possession of the current private key and submits a new public key; SEM atomically advances the key version and binds the new key to the same immutable ComputerId. The old key is invalidated according to the reviewed cutover policy. Execution grants remain bound to one exact key version/identity generation.
@@ -174,22 +174,22 @@ This replaces the earlier proposal that AI-PM creates each Runner enrollment int
 
 ## 6. Security requirements
 
-- Registration tokens are high entropy, short-lived, single-use by default, scope-bound and stored only as hashes/verifiers.
+- Computer enrollment codes contain an SEM-issued immutable ComputerId and a high-entropy, short-lived, single-use RandomCode; SEM stores only a verifier/hash of the random component.
 - Token redemption is atomic and replay-safe; concurrent redemption cannot create duplicate Runner identities.
-- Registration tokens, private keys, delegated MCP tokens and bootstrap tickets must never appear in prompts, workspace files, ordinary logs or telemetry.
+- Enrollment codes, private keys, delegated MCP tokens and bootstrap tickets must never appear in prompts, workspace files, ordinary logs or telemetry.
 - Private keys are unique per Runner installation and never shared across hosts.
 - SEM automatically creates a durable service signing keypair on first initialization; its private key is SEM-only, distinct from Runner keys, survives ordinary restarts and is protected as a control-plane secret. Service-key backup, rotation and emergency recovery are explicit lifecycle operations.
 - AI-PM pins/trusts SEM identity verification keys through an authenticated, versioned key-distribution process. Rotation and emergency revocation are explicit.
 - SEM registration endpoints require authenticated administrator authorization; Runner redemption endpoints are rate-limited and audited.
 - Registration must not expose arbitrary pool selection or privilege escalation through caller-controlled metadata.
-- For HTTPS/WSS, server certificate validation is mandatory in production and supports enterprise CA or explicitly pinned self-signed certificates; no insecure verification bypass is allowed. Registration credentials must not be sent to another origin after redirects. HTTP may be used only on the restricted internal network.
+- For HTTPS/WSS, server certificate validation is mandatory in production and supports enterprise CA or explicitly pinned self-signed certificates; no insecure verification bypass is allowed. Enrollment credentials must not be sent to another origin after redirects. HTTP may be used only on the restricted internal network.
 
 ## 7. Rejected alternatives
 
 | Alternative | Reason rejected |
 |---|---|
 | Reuse existing AI-PM cpk_ | Reusable device-wide secret mapped to HumanActor; not a cryptographic Runner identity or per-execution grant |
-| Use registration token as permanent Runner credential | A leaked bootstrap token would permit persistent impersonation; no key rotation or proof-of-possession boundary |
+| Use Computer enrollment code as permanent Runner credential | A leaked bootstrap code would permit persistent impersonation; no key rotation or proof-of-possession boundary |
 | Let AI-PM create every Runner enrollment intent | Couples infrastructure enrollment to business project administration |
 | Trust runner_id/IP/hostname only | Copyable or spoofable metadata without cryptographic proof |
 | Let SEM mint AI-PM delegated grants | Violates AI-PM business authorization authority |
@@ -214,9 +214,9 @@ Transport configuration must define HTTP/HTTPS selection, trust-store/CA-bundle 
 
 ## 9. Acceptance tests
 
-1. Unauthenticated SEM users cannot create registration records.
-2. Wrong, expired, revoked or already-consumed registration tokens are rejected.
-3. A registration token cannot be redeemed outside its configured SEM instance/pool scope.
+1. Unauthenticated SEM users cannot create Computer enrollment records.
+2. Wrong, expired, revoked or already-consumed Computer enrollment codes are rejected.
+3. An enrollment code cannot be redeemed outside its SEM instance and ComputerId scope.
 4. Concurrent redemption produces at most one Runner identity.
 5. A Runner generates its private key locally; private key material never reaches SEM.
 6. A Runner without proof of private-key possession cannot establish an authenticated SEM control channel.
@@ -227,7 +227,7 @@ Transport configuration must define HTTP/HTTPS selection, trust-store/CA-bundle 
 11. AI-PM rejects a delegated grant request with an untrusted or revoked SEM Runner identity.
 12. SEM cannot create or widen an AI-PM delegated grant.
 13. Runner identity revocation does not count as process exit or automatically release process reservations.
-14. No registration token, private key, bootstrap ticket or delegated MCP token appears in prompts, argv, workspace or ordinary logs.
+14. No enrollment code, private key, bootstrap ticket or delegated MCP token appears in prompts, argv, workspace or ordinary logs.
 15. A Computer enrollment code cannot be used for steady-state Runner authentication or MCP access after enrollment.
 
 ## 10. Status
