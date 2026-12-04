@@ -156,7 +156,10 @@ async fn redeem_happy_path_and_replay(pool: PgPool) {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(replay["replay"], true);
     assert_eq!(replay["runner_id"], runner_id);
-    assert_eq!(replay["enrolled_at"], enrolled_at, "replay must preserve the original enrollment timestamp");
+    assert_eq!(
+        replay["enrolled_at"], enrolled_at,
+        "replay must preserve the original enrollment timestamp"
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]

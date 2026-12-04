@@ -320,7 +320,8 @@ impl IdentityTx for PgIdentityTx {
         .fetch_optional(&mut *self.tx)
         .await
         .map_err(|e| map_err("enrollment_request_get", e))?;
-        let Some((enrollment_code_id, computer_id, runner_id, enrolled_at, payload_hash)) = row else {
+        let Some((enrollment_code_id, computer_id, runner_id, enrolled_at, payload_hash)) = row
+        else {
             return Ok(None);
         };
         Ok(Some(IdempotentRedeemRow {
@@ -637,8 +638,14 @@ impl IdentityTx for PgIdentityTx {
         .fetch_optional(&mut *self.tx)
         .await
         .map_err(|e| map_err("rotation_request_get", e))?;
-        let Some((runner_id, from_key_version, to_key_version, rotated_at, new_public_key_hash, payload_hash)) =
-            row
+        let Some((
+            runner_id,
+            from_key_version,
+            to_key_version,
+            rotated_at,
+            new_public_key_hash,
+            payload_hash,
+        )) = row
         else {
             return Ok(None);
         };

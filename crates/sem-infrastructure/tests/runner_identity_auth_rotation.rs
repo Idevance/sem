@@ -363,7 +363,10 @@ async fn rotation_swaps_keys_atomically(pool: PgPool) {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(replay["replay"], true);
     assert_eq!(replay["key_version"], 2);
-    assert_eq!(replay["rotated_at"], rotated_at, "replay must preserve the original rotation timestamp");
+    assert_eq!(
+        replay["rotated_at"], rotated_at,
+        "replay must preserve the original rotation timestamp"
+    );
 
     // K1 立即失效：新 challenge（version 2）用 K1 签 → 401；K2 → 200。
     let (_, challenge) = request_auth_challenge(&app, computer_id, "authenticate").await;
