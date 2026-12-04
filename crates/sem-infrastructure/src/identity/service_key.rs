@@ -89,6 +89,7 @@ impl ServiceIdentityKey {
 
     /// 加载并校验配对；任何损坏都 fail-closed（调用方终止启动）。
     pub fn load(path: &Path) -> Result<Arc<Self>, ServiceKeyError> {
+        validate_key_file_permissions(path)?;
         let raw = fs::read_to_string(path).map_err(|source| ServiceKeyError::Io {
             path: path.to_path_buf(),
             source,
@@ -177,16 +178,21 @@ impl ServiceIdentityKey {
 
         // 1. 唯一临时文件。
         let temp = temp_path(path);
+        validate_parent_directory_permissions(path)?;
         {
-            let mut handle = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)
-                .map_err(|source| ServiceKeyError::Io {
-                    path: temp.clone(),
-                    source,
-                })?;
-            write_permission_0600(&handle);
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                // Set mode atomically at file creation; never create a briefly
+                // world-readable private-key file and chmod it afterwards.
+                options.mode(0o600);
+            }
+            let mut handle = options.open(&temp).map_err(|source| ServiceKeyError::Io {
+                path: temp.clone(),
+                source,
+            })?;
             handle
                 .write_all(&body)
                 .map_err(|source| ServiceKeyError::Io {
@@ -270,15 +276,60 @@ fn humantime_now() -> String {
 }
 
 #[cfg(unix)]
-fn write_permission_0600(file: &fs::File) {
+fn validate_parent_directory_permissions(path: &Path) -> Result<(), ServiceKeyError> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let metadata = fs::metadata(parent).map_err(|source| ServiceKeyError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & 0o022 != 0 {
+        return Err(ServiceKeyError::Corrupt {
+            path: parent.to_path_buf(),
+            detail: format!("parent directory permissions {mode:o} allow group/other writes"),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn write_permission_0600(_file: &fs::File) {
-    // Windows：密钥文件继承用户 profile ACL；显式 ACL 收紧属部署基线，
-    // 记录为已知限制（见实施设计 §3）。
+fn validate_parent_directory_permissions(_path: &Path) -> Result<(), ServiceKeyError> {
+    // Windows ACL validation is deployment-managed in this release; do not
+    // claim this Unix permission check applies to Windows.
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_key_file_permissions(path: &Path) -> Result<(), ServiceKeyError> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = fs::symlink_metadata(path).map_err(|source| ServiceKeyError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err(ServiceKeyError::Corrupt {
+            path: path.to_path_buf(),
+            detail: "service identity key path must be a regular file, not a symlink".into(),
+        });
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        return Err(ServiceKeyError::Corrupt {
+            path: path.to_path_buf(),
+            detail: format!("service identity key permissions must be 600 (found {mode:o})"),
+        });
+    }
+    validate_parent_directory_permissions(path)
+}
+
+#[cfg(not(unix))]
+fn validate_key_file_permissions(_path: &Path) -> Result<(), ServiceKeyError> {
+    // Windows ACL validation remains a deployment prerequisite and is not
+    // represented as enforced by this platform-neutral implementation.
+    Ok(())
 }
 
 #[cfg(test)]
@@ -411,6 +462,24 @@ mod tests {
         ServiceIdentityKey::load_or_create(&path).expect("create");
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "密钥文件权限必须 0600");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overly_permissive_existing_key_file_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir();
+        let path = dir.join("sem-service-key.json");
+        ServiceIdentityKey::load_or_create(&path).expect("create");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let result = ServiceIdentityKey::load_or_create(&path);
+        assert!(result.is_err(), "group/world-readable key file must fail closed");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "loader must not silently chmod or rewrite an unsafe existing key"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
