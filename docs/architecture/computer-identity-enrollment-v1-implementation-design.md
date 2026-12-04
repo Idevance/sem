@@ -182,9 +182,16 @@ transcript = {
 - `runner_auth_challenge(challenge_id PK, runner_id FK, computer_id, purpose CHECK authenticate|key_rotation, nonce_hash BYTEA, issued_at, expires_at, consumed_at)`
 - `runner_enrollment_request(request_id PK, enrollment_code_id FK, computer_id, runner_id, payload_hash BYTEA, outcome, created_at)`
 - `runner_key_rotation(request_id PK, runner_id FK, from/to_key_version, new_public_key_hash, payload_hash, outcome, created_at)`
-- `identity_audit_event(event_id PK, occurred_at, action CHECK …, computer_id, runner_id, enrollment_code_id, key_version, operator, detail JSONB)` — 追加式：无 UPDATE/DELETE 代码路径。
+- `identity_audit_event(event_id PK, occurred_at, action CHECK …, computer_id, runner_id, enrollment_code_id, key_version, operator, detail JSONB)` — 追加式：无 UPDATE/DELETE 代码路径；迁移 0004 起数据库层强制（触发器拒绝 UPDATE/DELETE/TRUNCATE + 运行时角色边界）。
 
-数据库层兜底的不变量：ComputerId 永久唯一（PK）、一码最多一次消费（consumed_at 单向 + 事务条件更新）、一机最多一个有效 runner（partial unique）、一 runner 最多一把有效 key（partial unique）、key_version 严格递增（应用层 + FK 校验；撤销后不可复活由 CHECK + 无复活代码路径保证）、已消费/已撤销注册码不可复活（CHECK/条件更新）。
+数据库层兜底的不变量：ComputerId 永久唯一（PK）、一码最多一次消费（consumed_at 单向 + 事务条件更新）、一机最多一个有效 runner（partial unique）、一 runner 最多一把有效 key（partial unique）、key_version 严格递增（应用层 + FK 校验；撤销后不可复活由 CHECK + 无复活代码路径保证）、已消费/已撤销注册码不可复活（CHECK/条件更新）、审计日志 append-only（迁移 0004：`BEFORE UPDATE OR DELETE` 行级触发器 + `BEFORE TRUNCATE` 语句级触发器对任何角色硬错误）。
+
+### 10.1 审计 append-only 的权限边界（迁移 0004）
+
+- **Migration Owner**：执行迁移、持有表属主权；凭证由部署侧保管，服务运行时不得使用。
+- **运行时角色 `sem_app`**：服务 `DATABASE_URL` 生产配置必须使用该角色。授权矩阵：业务表（inbox/execution/release_log/computer/computer_enrollment_code/runner/runner_public_key/runner_auth_challenge/runner_enrollment_request/runner_key_rotation）常规 DML；`identity_audit_event` 仅 `SELECT, INSERT`。它不是任何表的属主，因此不能 `DISABLE/DROP` 保护触发器，也不能修改表结构。
+- **验证**：`crates/sem-infrastructure/tests/identity_audit_append_only.rs` 以真库 + `SET ROLE sem_app` 实际验证拒绝矩阵（UPDATE/DELETE/TRUNCATE → 42501；ALTER/DROP 触发器 → 42501；INSERT 可用），并验证保护不误伤业务表。
+- **如实声明的残余风险**：PostgreSQL 无法对表属主做完全防御——属主/超级用户仍可 `ALTER TABLE … DISABLE TRIGGER` 或以 `session_replication_role=replica` 绕过。该风险由部署侧把 Migration Owner 凭证与运行时凭证分离来控制；测试以 `owner_trigger_bypass_remains_possible_documented_limitation` 明确记录此边界。
 
 ## 11. 分层落点
 
