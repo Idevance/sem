@@ -222,6 +222,17 @@ transcript = {
 - **验证**：`crates/sem-infrastructure/tests/identity_audit_append_only.rs` 以真库 + `SET ROLE sem_app` 实际验证拒绝矩阵（UPDATE/DELETE/TRUNCATE → 42501；ALTER/DROP 触发器 → 42501；INSERT 可用），并验证保护不误伤业务表。
 - **如实声明的残余风险**：PostgreSQL 无法对表属主做完全防御——属主/超级用户仍可 `ALTER TABLE … DISABLE TRIGGER` 或以 `session_replication_role=replica` 绕过。该风险由部署侧把 Migration Owner 凭证与运行时凭证分离来控制；测试以 `owner_trigger_bypass_remains_possible_documented_limitation` 明确记录此边界。
 
+### 10.2 运行时角色边界的收敛与验证（迁移 0005，IR-01）
+
+0004 只做 GRANT，不验证既有状态：对**预先存在**的 sem_app（升级场景）或手工授权过的集群，危险属性、成员关系、属主关系、超额授权都会原样留存。迁移 `0005_runtime_role_boundary.sql` 把边界变成库内可验证的不变量：
+
+- **收敛（幂等，仅触碰 sem_app / PUBLIC 在本库 SEM 自有对象上的授权）**：保护触发器强制 `ENABLE ALWAYS`（缺失则按 0004 定义重建）；审计表（含列级）收敛为 sem_app 恰好 `{SELECT, INSERT}`、PUBLIC 无授权；业务表 sem_app 收敛为恰好 `{SELECT, INSERT, UPDATE, DELETE}`；撤销 sem_app 在 public schema 的 CREATE；授予 `_sqlx_migrations` 只读。
+- **验证函数 `sem_verify_runtime_role_boundary(role)`**（SECURITY INVOKER，可独立调用）：LOGIN、无 SUPERUSER/CREATEDB/CREATEROLE/REPLICATION/BYPASSRLS、无任何角色成员关系（INHERIT/SET 都堵死）、不拥有任何用户 schema 对象、无任何 schema 的 CREATE（含 PUBLIC 路径）、审计表有效授权（sem_app ∪ PUBLIC）恰好 S/I 且无 grant option/列级授权、业务表恰好 S/I/U/D、无 default ACL 指向 sem_app/PUBLIC、`session_replication_role` 未被固定（角色级 / 本库级 / PG15+ 参数 ACL）、保护触发器存在且 `tgenabled='A'`、`_sqlx_migrations` 可读。每条违规都带 remediation 提示。
+- **fail-closed**（不自动修复）：集群级或影响其他角色的状态（危险属性、成员关系、属主对象、PUBLIC schema CREATE、default ACL、参数固定）一律让迁移整体回滚——**无部分收敛**；修复后重跑同一迁移即可。
+- **启动路径**：`SEM_MIGRATE_ON_START=false`（迁移由部署侧以 Migration Owner 单独执行）时，启动用 `schema::verify_applied_migrations` 只读比对迁移账本（版本 + SHA-384 校验和，落后/领先/篡改/失败残留全部拒绝）；`SEM_RUNTIME_ROLE_POLICY=restricted` 时启动断言连接角色通过边界函数。两者互斥（restricted 与自动迁移不能同连接：迁移特权恰是边界禁止的）。默认 `any` 不校验（开发便利），生产必须 restricted。
+- **运维入口**：`sem-server admin identity runtime-role verify [--role <name>]`（不需要数据库以外的任何材料；函数未安装时明确提示先跑迁移 0005）。
+- **测试**：`crates/sem-infrastructure/tests/runtime_role_boundary.rs`（12 项，真实 PG）——预存 sem_app 脏授权收敛、危险属性 fail-closed + 回滚 + 修复重跑、成员关系/属主/PUBLIC CREATE/default ACL/三种 session_replication_role 固定逐项 fail-closed、被 DISABLE/DROP 的触发器由 0005 恢复 ALWAYS 且属主 replica 模式被挡、sem_app 真实登录跑通 redeem→challenge→verify 全流程、迁移账本校验逐项命中；`apps/sem-server/tests/runtime_role_cli.rs`（4 项进程级）。
+
 ## 11. 分层落点
 
 | Crate | 新增 |
