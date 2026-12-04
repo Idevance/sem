@@ -8,11 +8,11 @@
 #
 # Transport gate: SEM_RUNNER_CHANNEL_MODE = disabled (default, all endpoints 503)
 #                 | internal-http (explicit plaintext dev mode, audited)
-#                 | https (operator attests TLS termination in front of this listener).
-# In-process TLS termination is NOT implemented in V1; production MUST front this
-# channel with a TLS-terminating ingress. No insecure-verification-bypass option
-# exists anywhere in the SEM deliverables; client-side certificate validation is
-# mandatory on the Runner side.
+#                 | https (requires SEM_RUNNER_TRUSTED_INGRESS_TOKEN).
+# In https mode, the TLS ingress MUST strip any client-supplied
+# X-SEM-Trusted-Ingress-Token header and inject the configured secret. SEM rejects
+# direct backend requests without it. The backend MUST also be private/firewalled;
+# this token authenticates the ingress hop but does not itself terminate TLS.
 openapi: 3.1.0
 info:
   title: Cognivance SEM — Runner Identity & Enrollment Channel
@@ -50,6 +50,7 @@ paths:
         "409": { $ref: "#/components/responses/ProtocolError" }
         "410": { $ref: "#/components/responses/ProtocolError" }
         "503": { $ref: "#/components/responses/ProtocolError" }
+        "403": { $ref: "#/components/responses/ProtocolError" }
   /auth/challenges:
     post:
       summary: Issue a single-use proof-of-possession challenge
@@ -72,7 +73,9 @@ paths:
               schema:
                 $ref: "../json-schema/runner-identity-v1.schema.yaml#/components/schemas/ChallengeResult"
         "4xx": { $ref: "#/components/responses/ProtocolError" }
+        "403": { $ref: "#/components/responses/ProtocolError" }
         "5xx": { $ref: "#/components/responses/ProtocolError" }
+        "403": { $ref: "#/components/responses/ProtocolError" }
   /auth/verifications:
     post:
       summary: Verify proof-of-possession (authenticate purpose)
@@ -156,7 +159,7 @@ components:
                       KEY_INVALID | ALGORITHM_UNSUPPORTED | CHALLENGE_UNKNOWN |
                       CHALLENGE_EXPIRED | CHALLENGE_ALREADY_USED | CHALLENGE_PURPOSE_MISMATCH |
                       SIGNATURE_INVALID | STALE_KEY_VERSION | PAYLOAD_CONFLICT |
-                      METADATA_TOO_LARGE | INTERNAL_STORAGE_FAILED
+                      METADATA_TOO_LARGE | INTERNAL_STORAGE_FAILED | TRUSTED_INGRESS_REQUIRED
                   class: { type: string, enum: [protocol, conflict, transient] }
                   retryable: { type: boolean }
                   retry_after_ms: { type: [integer, "null"] }
