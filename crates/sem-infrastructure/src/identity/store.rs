@@ -312,15 +312,15 @@ impl IdentityTx for PgIdentityTx {
         &mut self,
         request_id: Uuid,
     ) -> Result<Option<IdempotentRedeemRow>, IdentityError> {
-        let row = sqlx::query_as::<_, (Uuid, Uuid, Uuid, Vec<u8>)>(
-            "SELECT enrollment_code_id, computer_id, runner_id, payload_hash \
+        let row = sqlx::query_as::<_, (Uuid, Uuid, Uuid, DateTime<Utc>, Vec<u8>)>(
+            "SELECT enrollment_code_id, computer_id, runner_id, enrolled_at, payload_hash \
              FROM runner_enrollment_request WHERE request_id = $1",
         )
         .bind(request_id)
         .fetch_optional(&mut *self.tx)
         .await
         .map_err(|e| map_err("enrollment_request_get", e))?;
-        let Some((enrollment_code_id, computer_id, runner_id, payload_hash)) = row else {
+        let Some((enrollment_code_id, computer_id, runner_id, enrolled_at, payload_hash)) = row else {
             return Ok(None);
         };
         Ok(Some(IdempotentRedeemRow {
@@ -330,6 +330,7 @@ impl IdentityTx for PgIdentityTx {
             runner_id,
             // redeem 只创建 key_version=1（表不重复存列）。
             key_version: 1,
+            enrolled_at,
             payload_hash: bytes32(payload_hash, "enrollment_request_get")?,
         }))
     }
@@ -340,14 +341,15 @@ impl IdentityTx for PgIdentityTx {
     ) -> Result<(), IdentityError> {
         let inserted = sqlx::query_scalar::<_, Uuid>(
             "INSERT INTO runner_enrollment_request \
-             (request_id, enrollment_code_id, computer_id, runner_id, payload_hash, outcome) \
-             VALUES ($1, $2, $3, $4, $5, 'enrolled') \
+             (request_id, enrollment_code_id, computer_id, runner_id, enrolled_at, payload_hash, outcome) \
+             VALUES ($1, $2, $3, $4, $5, $6, 'enrolled') \
              ON CONFLICT (request_id) DO NOTHING RETURNING request_id",
         )
         .bind(row.request_id)
         .bind(row.enrollment_code_id)
         .bind(row.computer_id)
         .bind(row.runner_id)
+        .bind(row.enrolled_at)
         .bind(row.payload_hash.as_slice())
         .fetch_optional(&mut *self.tx)
         .await
@@ -627,15 +629,15 @@ impl IdentityTx for PgIdentityTx {
         &mut self,
         request_id: Uuid,
     ) -> Result<Option<IdempotentRotationRow>, IdentityError> {
-        let row = sqlx::query_as::<_, (Uuid, i64, i64, Vec<u8>, Vec<u8>)>(
-            "SELECT runner_id, from_key_version, to_key_version, new_public_key_hash, \
+        let row = sqlx::query_as::<_, (Uuid, i64, i64, DateTime<Utc>, Vec<u8>, Vec<u8>)>(
+            "SELECT runner_id, from_key_version, to_key_version, rotated_at, new_public_key_hash, \
              payload_hash FROM runner_key_rotation WHERE request_id = $1",
         )
         .bind(request_id)
         .fetch_optional(&mut *self.tx)
         .await
         .map_err(|e| map_err("rotation_request_get", e))?;
-        let Some((runner_id, from_key_version, to_key_version, new_public_key_hash, payload_hash)) =
+        let Some((runner_id, from_key_version, to_key_version, rotated_at, new_public_key_hash, payload_hash)) =
             row
         else {
             return Ok(None);
@@ -647,6 +649,7 @@ impl IdentityTx for PgIdentityTx {
                 .map_err(|_| IdentityError::StoreFailure("negative from_key_version".into()))?,
             to_key_version: u64::try_from(to_key_version)
                 .map_err(|_| IdentityError::StoreFailure("negative to_key_version".into()))?,
+            rotated_at,
             new_public_key_hash: bytes32(new_public_key_hash, "rotation_request_get")?,
             payload_hash: bytes32(payload_hash, "rotation_request_get")?,
         }))
@@ -658,15 +661,16 @@ impl IdentityTx for PgIdentityTx {
     ) -> Result<(), IdentityError> {
         let inserted = sqlx::query_scalar::<_, Uuid>(
             "INSERT INTO runner_key_rotation \
-             (request_id, runner_id, from_key_version, to_key_version, new_public_key_hash, \
+             (request_id, runner_id, from_key_version, to_key_version, rotated_at, new_public_key_hash, \
               payload_hash, outcome) \
-             VALUES ($1, $2, $3, $4, $5, $6, 'rotated') \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'rotated') \
              ON CONFLICT (request_id) DO NOTHING RETURNING request_id",
         )
         .bind(row.request_id)
         .bind(row.runner_id)
         .bind(key_version_i64(row.from_key_version)?)
         .bind(key_version_i64(row.to_key_version)?)
+        .bind(row.rotated_at)
         .bind(row.new_public_key_hash.as_slice())
         .bind(row.payload_hash.as_slice())
         .fetch_optional(&mut *self.tx)
