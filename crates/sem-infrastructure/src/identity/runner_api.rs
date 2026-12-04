@@ -9,9 +9,12 @@
 //! - `internal-http`：显式声明的内网明文模式（启动时高声告警；审计记录
 //!   transport 模式）——仅限受控内网开发/试运行，不得用于生产；
 //! - `https`：前置 TLS ingress 必须注入独立共享令牌；SEM 验证令牌后才接受请求（注册码不得经明文 HTTP）。
-//!   V1 不实现进程内 TLS 终结（已知限制）；生产部署必须由 TLS 终结入口
-//!   承载 runner 通道、剥离外部同名头并注入 `SEM_RUNNER_TRUSTED_INGRESS_TOKEN`；客户端证书强校验是 Runner 侧的强制要求（SEM 交付
-//!   物中不存在任何「跳过校验」配置项）。
+//!   V1 不实现进程内 TLS 终结。**传输安全（HTTPS / TLS / 前置 TLS Ingress）
+//!   的实现已由 owner 决定延期至 SEM 2.0 之后（见 AGENTS.md 规则 2）**：当前
+//!   `https` 模式只是「声明 + 令牌门禁」，既不终结 TLS，也未经部署验证，
+//!   不得描述为已实现的传输安全。届时入口必须剥离外部同名头并注入
+//!   `SEM_RUNNER_TRUSTED_INGRESS_TOKEN`；客户端证书强校验是 Runner 侧的
+//!   强制要求（SEM 交付物中不存在任何「跳过校验」配置项）。
 //!
 //! Host / authority 边界（RIV1-P2-02 整改）：
 //! - 签名 transcript 里的 `authority` **只**来自运维配置的 canonical authority

@@ -168,13 +168,14 @@ transcript = {
   - env `SEM_RUNNER_CHANNEL_MODE` ∈ `disabled`（**默认**，通道整体关闭，redeem 等 → 503 fail-closed）/ `internal-http`（显式声明内网明文，启动时高声告警，审计事件记录 transport 模式）/ `https`（必须同时配置至少 32 字节的 `SEM_RUNNER_TRUSTED_INGRESS_TOKEN`）。
   - `https` 模式下，SEM 仅接受带 `X-SEM-Trusted-Ingress-Token` 且常量时间匹配的请求；TLS ingress 必须删除外部客户端传入的同名 header，再注入内部共享令牌。无令牌/错误令牌的直连后端请求分别 fail-closed（503/403）。
   - V1 **不实现进程内 TLS 终结**：可信 ingress 必须终结 TLS、验证 Runner 证书、剥离外部伪造 header 并注入令牌；SEM 后端还必须绑定私有接口/Unix socket 或受防火墙保护，不能暴露给不可信网络。共享令牌只认证 ingress→backend 跳，不代替 TLS，也不证明进程退出。
+- **传输安全（HTTPS / TLS / 前置 TLS Ingress）的实现延期至 SEM 2.0 之后（owner 决定 2026-12-04，AGENTS.md 规则 2）。** 在此之前 `https` 模式只是「声明 + 令牌门禁」：不终结 TLS、未做部署验证，不得描述为已实现的传输安全；RIV1-P1-02 / IR-04 的部署验证状态为延期（未验证）。
   - `internal-http` 仅限受控内网开发/试运行。Runner 客户端必须验证 TLS 证书、禁止跳过校验和跨 origin 重定向。
 - **Host / authority 边界（IR-05，RIV1-P2-02 整改）**：
   - 签名 transcript 的 `authority` **只**来自运维配置的 canonical authority（env `SEM_RUNNER_PUBLIC_AUTHORITY`，通道启用时必填；配置值本身必须是 canonical form，否则启动失败）。
   - 请求 `Host` 必须与它**逐字节相同**，否则 `400 AUTHORITY_MISMATCH`——对所有四个端点生效（含 redeem），在业务逻辑之前拒绝、零副作用。服务端不做任何大小写、端口、尾点或 IDNA 归一化；`X-Forwarded-Host` / `Forwarded` 等代理头永不读取。
   - canonical form（`crates/sem-protocol/src/authority.rs` 唯一定义，共享 fixture `authority` 段 + 独立 Python 实现双实现校验）：小写 A-label DNS 名（无尾点）/ 点分十进制 IPv4（无前导零）/ 方括号 RFC 5952 IPv6（不允许 zone id 与 IPv4-embedded 形式），可选 `:port`（1..65535，无前导零，80/443 必须省略）。
   - 通道启用但未配置 → `503 AUTHORITY_NOT_CONFIGURED`（fail-closed）。重复的 ingress 令牌头同样 fail-closed（403）——ingress 必须替换而非追加同名头。
-  - 部署要求：ingress 必须原样透传客户端 `Host`（nginx：`proxy_set_header Host $http_host;`，非默认端口场景不能用会丢端口的 `$host`）。
+  - 部署要求（待 SEM 2.0 实现传输安全时落实）：ingress 必须原样透传客户端 `Host`（如 nginx：`proxy_set_header Host $http_host;`，非默认端口场景不能用会丢端口的 `$host`）。传输安全实现本身已延期至 SEM 2.0 之后（AGENTS.md 规则 2）。
   - 为什么不做归一化：任何"宽松匹配 + 改写"都会让服务端签出与客户端实际发送字节不同的 authority，或在边界上产生实现差异；非 canonical 的 Host 一律拒绝，配置错误在启动期或第一个请求上立即暴露。
   - 测试：`crates/sem-infrastructure/tests/runner_identity_authority.rs`（13 个真 HTTP + 真 PostgreSQL 用例：大小写/端口/尾点/空白/非法 authority/别的 origin/重复与缺失 Host/forwarded 头不信任/四端点统一/未配置 fail-closed/跨部署 challenge·verify·rotation 一致性）与 `sem-protocol` 单测 + 共享 fixture。
 - 该通道不经过 Platform 通道的 D-04 验签中间件（身份模型不同）；两通道路由隔离。

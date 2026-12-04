@@ -13,6 +13,9 @@
 # X-SEM-Trusted-Ingress-Token header and inject the configured secret. SEM rejects
 # direct backend requests without it. The backend MUST also be private/firewalled;
 # this token authenticates the ingress hop but does not itself terminate TLS.
+# Transport security (HTTPS / TLS / fronting TLS ingress) is deferred until after
+# SEM 2.0 by owner decision (AGENTS.md rule 2); `https` is a declared mode with a
+# token gate only and has not been deployment-verified.
 # A duplicated X-SEM-Trusted-Ingress-Token header is rejected (403): the ingress must
 # replace, never append, the header.
 #
