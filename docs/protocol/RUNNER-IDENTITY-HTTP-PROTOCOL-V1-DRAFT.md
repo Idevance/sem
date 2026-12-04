@@ -4,7 +4,7 @@
 - Version: `1.0-draft`
 - Date: 2026-12-04
 - Scope: Linux Runner and Windows Desktop Agent client interoperability with SEM Runner Identity API.
-- Server implementation reference: [smark-sem PR #10](https://github.com/luqizheng/smark-sem/pull/10), branch `feat/computer-identity-enrollment-v1`.
+- Server implementation reference: [smark-sem PR #10](https://github.com/luqizheng/smark-sem/pull/10) and the remediation stack on top of it (`fix/runner-identity-*`, `fix/sem-service-key-file-permissions`, `fix/identity-audit-append-only` branches; PRs #14–#18), all Draft.
 - Related artifacts on the implementation branch: [OpenAPI draft](https://github.com/luqizheng/smark-sem/blob/feat/computer-identity-enrollment-v1/docs/protocol/openapi/runner-identity-v1-draft.yaml), [JSON Schema](https://github.com/luqizheng/smark-sem/blob/feat/computer-identity-enrollment-v1/docs/protocol/json-schema/runner-identity-v1.schema.yaml), [Rust wire DTOs](https://github.com/luqizheng/smark-sem/blob/feat/computer-identity-enrollment-v1/crates/sem-protocol/src/runner_identity.rs).
 - Security status: **not independently security-reviewed; not a production-security certification**.
 
@@ -35,7 +35,7 @@ This protocol establishes a SEM-managed infrastructure identity for one installe
 | Runner key | Ed25519 keypair generated and held by the Runner installation |
 | Service Identity Key | SEM-owned Ed25519 keypair used to sign challenge envelopes and identity assertions; distinct from D-04 response signing key |
 | Enrollment code | One-time secret `ComputerId.RandomCode`, shown to the administrator once |
-| Authority | Exact HTTP Host authority (host and optional port) received by SEM and bound into signed transcripts |
+| Authority | The SEM-configured canonical authority (host and optional port) bound into signed transcripts; each request's `Host` header must equal it byte-for-byte (§3.1.1, §5.2) |
 
 V1 allows **one active Runner registration per Computer**. A ComputerId does not change during key rotation.
 
@@ -76,7 +76,27 @@ The SEM server V1 does not terminate TLS itself. Production deployments must exp
 - `internal-http` is a controlled development/test mode only; it is not a production option.
 - SEM's `disabled` mode is the default and returns 503 until explicitly enabled.
 
-The client-visible Host authority must be preserved by the ingress. The ingress must overwrite, not blindly trust, any client-supplied forwarded-host metadata. SEM currently binds the actual HTTP `Host` header value into the challenge transcript; it does not derive authority from an arbitrary `X-Forwarded-Host` header.
+#### 3.1.1 Authority boundary (implemented in V1)
+
+SEM does not trust the raw `Host` header. The operator configures one canonical
+authority (`SEM_RUNNER_PUBLIC_AUTHORITY`, for example `sem.example.net:8443`); every
+signed transcript binds that configured value, and the HTTP `Host` header of each
+request must equal it byte-for-byte:
+
+- Missing, duplicate or mismatching `Host` -> `400 AUTHORITY_MISMATCH` before any
+  business logic runs.
+- Channel enabled but no canonical authority configured -> `503 AUTHORITY_NOT_CONFIGURED`
+  (fail-closed).
+- Forwarded-host headers (`X-Forwarded-Host`, `Forwarded`, ...) are never read; an ingress
+  may forward them but SEM ignores them.
+- SEM performs no normalization of either the configured value or the header; see §5.2
+  for the accepted canonical grammar.
+
+Status note (2026-12-04): the TLS/ingress deployment work this section presupposes is
+**deferred until after SEM 2.0** by owner decision (`AGENTS.md` rule 2, PR #19). The
+requirements above remain the deployment contract; until that work exists, the
+`SEM_RUNNER_CHANNEL_MODE=https` mode is a declaration plus a trusted-ingress token gate,
+and its deployment verification has **not** been performed.
 
 ### 3.2 Trusting the SEM Service Identity Key
 
@@ -91,6 +111,22 @@ Before accepting a challenge envelope or identity assertion, the Runner MUST alr
 - Service Identity Key rotation/recovery is not a self-service Runner protocol in this V1 contract; it requires a separately defined trusted operator procedure.
 
 TLS authenticates the network endpoint; the pinned SEM Service Identity Key authenticates SEM's signed protocol messages. Both checks are required.
+
+Implemented SEM-side tooling (operator runbook:
+`docs/integration/runner-identity-trust-bootstrap-runbook.md`):
+
+- `sem-server admin identity service-key show` exports `key_id`, the public key and its
+  SHA-256 fingerprint (computed over the raw 32-byte public key). It never prints the
+  private key and never generates a missing key file.
+- `sem-server admin identity service-key generate --out <path>` stages a rotation key at
+  a fresh path and refuses to touch an existing file.
+- `SEM_SERVICE_KEY_MUST_EXIST=true` makes redeployment or production start fail closed
+  when the key file is missing, instead of silently creating a new SEM identity that
+  every pinned Runner would reject.
+- The procedure that moves every Runner from one pinned key to the next is a
+  dual-trust-anchor design (trust-set update on clients, then switch, then revoke); it
+  is **not implemented V1 code** — the runbook marks each phase implemented or
+  design-only, and there is no multi-key overlap or revocation list on the server.
 
 ## 4. Enrollment lifecycle
 
@@ -244,7 +280,7 @@ The SEM signature input is `UTF8("SEM-RUNNER-ASSERTION-V1\\n") || UTF8(JCS(chall
 
 The Runner MUST:
 1. Check the expected SEM `key_id` and verify the signature over the challenge-envelope transcript using the pinned SEM Service Identity public key.
-2. Independently reconstruct the base transcript from the envelope and exact HTTP authority; JCS-canonicalize it and compare it byte-for-byte with `canonical_transcript`.
+2. Independently reconstruct the base transcript from the envelope and the pinned configured authority; JCS-canonicalize it and compare it byte-for-byte with `canonical_transcript`.
 3. Independently add `"kind": "challenge"`, JCS-canonicalize the resulting challenge-envelope transcript, and verify the SEM signature over the exact domain-prefixed bytes.
 4. Reject if either canonical representation differs, if any envelope field is unexpected, if the purpose differs, or if the challenge is expired/not yet valid beyond the allowed clock-skew policy.
 5. Only after successful verification, use the challenge for the requested operation.
@@ -253,9 +289,14 @@ Challenge lifetime is 60 seconds. The nonce is 32 random bytes encoded base64url
 
 ### 5.2 Authority binding
 
-`authority` is the exact HTTP Host authority observed by SEM, including a non-default port if present, excluding scheme and path (for example `sem.example.net` or `sem.example.net:8443`). The Runner MUST use the same authority value for transcript construction that the SEM ingress passes through as the HTTP Host header.
+`authority` is the SEM-configured canonical authority bound into every transcript, including a non-default port if present, excluding scheme and path (for example `sem.example.net` or `sem.example.net:8443`). The Runner MUST construct transcripts with exactly the authority it pinned locally, and the operator MUST pin the same value on the SEM side (`SEM_RUNNER_PUBLIC_AUTHORITY`). SEM rejects any request whose `Host` header is not byte-identical to its configured authority (`400 AUTHORITY_MISMATCH`), so a correctly pinned client can only produce transcripts the server accepts.
 
-Do not lowercase, strip a port, add a scheme, or substitute a configured URL string unless it is byte-for-byte the actual Host authority. The current server implementation uses the received Host header value directly. Deployment configuration must therefore preserve a stable canonical Host value end-to-end.
+Do not lowercase, strip a port, add a scheme, or apply any other normalization — on either side. The configured value must already be canonical; SEM rejects non-canonical configuration at startup. The accepted canonical grammar is:
+
+- a lowercase A-label DNS name (labels of `a`-`z`, `0`-`9`, `-`; no leading/trailing hyphen; at most 63 bytes per label and 253 bytes total; no trailing dot), or a dotted-decimal IPv4 address (no leading zeros; a host that is all digits or digit-dotted MUST be a valid IPv4 address), or a bracketed RFC 5952 IPv6 address (no zone id, no IPv4-embedded forms);
+- optionally followed by `:port` with a decimal port in 1..65535 without leading zeros; ports 80 and 443 are rejected — an authority either carries an explicit non-default port or none at all.
+
+Cross-origin confusion resistance follows from byte-identical matching: `Sem.Example.Net`, `sem.example.net:443`, `sem.example.net.`, `sem.example.net:8080/` and every forwarded-host variant fail. The canonical forms and their negative cases are pinned in the shared conformance fixtures (`tests/protocol/fixtures/runner-identity-v1-fixtures.json`, `authority` block).
 
 ### 5.3 Runner proof transcript
 
@@ -469,14 +510,20 @@ Clients MUST branch on HTTP status and `error.code`, not human-readable `detail`
 |---|---|---|
 | 200 | idempotent replay | Treat as success; verify returned identity matches persisted request |
 | 201 | enrollment/rotation committed | Persist result atomically |
-| 400 | `PAYLOAD_INVALID`, `VERSION_UNSUPPORTED`, `CODE_MALFORMED`, `KEY_INVALID` | Fix request; do not retry unchanged |
+| 400 | `PAYLOAD_INVALID`, `VERSION_UNSUPPORTED`, `CODE_MALFORMED`, `KEY_INVALID`, `ALGORITHM_UNSUPPORTED`, `METADATA_TOO_LARGE`, `CHALLENGE_PURPOSE_MISMATCH`, `AUTHORITY_MISMATCH` | Fix request; do not retry unchanged |
 | 401 | `SIGNATURE_INVALID` | Stop; investigate key, transcript, authority or clock; do not loop |
+| 403 | `TRUSTED_INGRESS_REQUIRED` (also 503 for some gate modes) | Back off; the trusted-ingress gate is fail-closed |
 | 404 | `CODE_UNKNOWN`, `COMPUTER_UNKNOWN`, `RUNNER_UNKNOWN`, `CHALLENGE_UNKNOWN` | Stop and require operator reconciliation |
-| 409 | `CODE_REVOKED`, `CODE_ALREADY_CONSUMED`, `COMPUTER_ALREADY_HAS_RUNNER`, `PAYLOAD_CONFLICT`, `CHALLENGE_ALREADY_USED` | Do not retry with a new identity automatically |
+| 409 | `CODE_REVOKED`, `CODE_ALREADY_CONSUMED`, `COMPUTER_ALREADY_HAS_RUNNER`, `COMPUTER_RETIRED`, `RUNNER_NOT_ACTIVE`, `PAYLOAD_CONFLICT`, `CHALLENGE_ALREADY_USED` | Do not retry with a new identity automatically |
 | 410 | `CODE_EXPIRED`, `CHALLENGE_EXPIRED` | Enrollment requires a newly issued code; auth requires a fresh challenge |
 | 412 | `STALE_KEY_VERSION` | Reload current registration state and require controlled reconciliation |
-| 503 | `RUNNER_CHANNEL_DISABLED` or service unavailable | Back off; do not downgrade to HTTP |
+| 503 | `RUNNER_CHANNEL_DISABLED`, `AUTHORITY_NOT_CONFIGURED` | Back off; fail-closed channel/authority gate; do not downgrade to HTTP |
 | 500 | `INTERNAL_STORAGE_FAILED` | Treat outcome as potentially unknown for mutating requests; retry only with same idempotency anchor where defined |
+
+The exhaustive set is the 27 runner-channel codes in the Rust `error_codes` module; the
+contract validator (`scripts/validate_sem_runner_authority.py`) cross-checks it against
+the OpenAPI `ProtocolError` list, the negative fixtures and this document, so the four
+artifacts cannot drift apart silently.
 
 Idempotency rules:
 - Enrollment redeem: same `request_id` + same semantic payload returns original outcome; same ID + different payload is `409 PAYLOAD_CONFLICT`.
@@ -510,7 +557,7 @@ Both Linux and Windows implementations MUST preserve all of the following:
 2. SEM Service Identity trust is provisioned independently; never trust a key first learned from the response it is meant to authenticate.
 3. TLS certificate validation is mandatory; no insecure fallback or cross-origin redirect.
 4. Enrollment codes and signatures are never logged.
-5. Every signed transcript includes the exact authority and all challenge identity/version/time fields.
+5. Every signed transcript includes the SEM-configured canonical authority and all challenge identity/version/time fields; the request `Host` header must match that authority byte-for-byte or the request is rejected before any business logic.
 6. A challenge is used once and expires after 60 seconds.
 7. Proofs are signed only by the active key version.
 8. A successful identity assertion is not an authorization token.
@@ -567,7 +614,7 @@ Linux and Windows clients must share the same protocol conformance suite. At min
 - [ ] Shared fixture proves byte-identical Runner proof signed bytes.
 - [ ] Shared fixture proves SEM challenge-envelope signature verification.
 - [ ] Shared fixture proves SEM identity-assertion signature verification.
-- [ ] Negative fixtures cover altered authority, nonce, purpose, identity IDs, key version, timestamps, rotation request ID and new public key.
+- [ ] Negative fixtures cover altered authority, nonce, purpose, identity IDs, key version, timestamps, rotation request ID and new public key. Server side is done: the shared fixture `authority` block pins the canonical grammar (valid/invalid vectors) and the authority/ingress gates have negative-path integration tests (`runner_identity_authority.rs`); client-side conformance stays open until the clients consume the same fixtures.
 - [ ] Both clients reject unknown SEM key IDs and invalid SEM signatures.
 - [ ] Both clients reject invalid TLS certificates and cross-origin redirects.
 
@@ -596,11 +643,11 @@ These require separate contracts. Do not extend this identity API with ad hoc ex
 
 ## 14. Open items before V1 is frozen
 
-1. Validate and incorporate the deterministic cross-language cryptographic vectors proposed in [SEM PR #12](https://github.com/luqizheng/smark-sem/pull/12).
-2. Resolve and document canonical Host authority behavior through the production TLS ingress (including explicit ports and host normalization).
-3. Add challenge issuance rate limits and expired-challenge cleanup on SEM.
-4. Complete independent security review and fix its findings, including Service Identity Key file permissions and recovery/transport deployment controls.
-5. Confirm that the public SEM Service Identity key and key ID have a documented operator provisioning/export path.
-6. Reconcile this document with the final OpenAPI/JSON Schema after protocol review; keep all three artifacts in lockstep.
+1. Validate and incorporate the deterministic cross-language cryptographic vectors proposed in [SEM PR #12](https://github.com/luqizheng/smark-sem/pull/12). (Note: PR #12 is a sibling branch; it is not contained in the #14-#18 remediation stack.)
+2. RESOLVED (2026-12-04): canonical Host authority is a configured, byte-identical boundary (§3.1.1, §5.2); SEM applies no normalization and no ingress rule is involved. Transport/TLS deployment itself is deferred until after SEM 2.0 (owner decision, `AGENTS.md` rule 2).
+3. Challenge issuance rate limiting: deferred to SEM 2.0 (owner decision; no rate-limit code, migration or quota in V1). Expired-challenge retention: V1 keeps expired rows indefinitely; they are already unusable (any use fails closed as `CHALLENGE_EXPIRED`/`CHALLENGE_UNKNOWN`), so cleanup is a capacity concern, not a correctness one — recommend an `expires_at`-indexed sweeper with a grace period for SEM 2.0.
+4. Independent security review findings and remediation are tracked in PR #13 (`docs/protocol/review/`); the R2 remediation stack (PRs #14-#18) addresses IR-01..IR-05 as recorded there. Remaining open P1s must not be declared closed by implementers.
+5. RESOLVED (2026-12-04): `sem-server admin identity service-key show` exports `key_id`/public key/SHA-256 fingerprint; first-deploy, redeploy and rotation-design procedures are documented in `docs/integration/runner-identity-trust-bootstrap-runbook.md`; `SEM_SERVICE_KEY_MUST_EXIST=true` guards redeployments.
+6. Reconcile this document with the final OpenAPI/JSON Schema after protocol review; kept in lockstep by `scripts/validate_sem_runner_authority.py` (Rust codes <-> OpenAPI <-> fixtures <-> this guide).
 
 Until these items are closed, this remains a draft integration contract. Runner implementations may build behind a feature flag, but must not enable unattended production enrollment/authentication based solely on this draft.
