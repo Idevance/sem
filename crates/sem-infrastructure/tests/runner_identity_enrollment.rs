@@ -124,6 +124,28 @@ async fn issue_code(pool: &PgPool) -> (uuid::Uuid, String, uuid::Uuid) {
     (issued.computer_id, issued.code, issued.enrollment_code_id)
 }
 
+#[tokio::test]
+async fn https_mode_rejects_requests_that_bypass_trusted_ingress() {
+    let state = RunnerChannelState {
+        mode: ChannelMode::Https,
+        trusted_ingress_token: Some("test-ingress-token-0123456789abcdef".into()),
+        ports: Arc::new(test_ports(service_key())),
+        pool: PgPoolOptions::new()
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:15432/sem")
+            .expect("lazy pool"),
+    };
+    let app = sem_infrastructure::identity::router(Arc::new(state));
+    let request = Request::builder()
+        .method("POST")
+        .uri("/internal/runner/v1/enrollments/redeem")
+        .header("content-type", "application/json")
+        .header("host", "sem.internal:8080")
+        .body(Body::from("{}"))
+        .unwrap();
+    let response = app.oneshot(request).await.expect("router responds");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn redeem_happy_path_and_replay(pool: PgPool) {
     let app = runner_router(pool.clone(), ChannelMode::Https);
