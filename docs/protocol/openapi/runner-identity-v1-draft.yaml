@@ -58,10 +58,7 @@ paths:
         Returns a 32-byte CSPRNG nonce (60s TTL) bound to computer_id,
         runner_id, current key_version, authority and purpose. The envelope is
         signed by the SEM Service Identity Key (domain SEM-RUNNER-ASSERTION-V1)
-        so Runners can authenticate SEM before signing. Issuance is limited to
-        10 requests per ComputerId per rolling 60-second bucket; excess requests
-        receive 429 CHALLENGE_RATE_LIMITED with Retry-After: 60. Deployments must
-        additionally apply source-IP and global connection/request limits at ingress.
+        so Runners can authenticate SEM before signing.
       requestBody:
         required: true
         content:
@@ -75,7 +72,6 @@ paths:
             application/json:
               schema:
                 $ref: "../json-schema/runner-identity-v1.schema.yaml#/components/schemas/ChallengeResult"
-        "429": { $ref: "#/components/responses/ProtocolError" }
         "4xx": { $ref: "#/components/responses/ProtocolError" }
         "403": { $ref: "#/components/responses/ProtocolError" }
         "5xx": { $ref: "#/components/responses/ProtocolError" }
@@ -163,8 +159,7 @@ components:
                       KEY_INVALID | ALGORITHM_UNSUPPORTED | CHALLENGE_UNKNOWN |
                       CHALLENGE_EXPIRED | CHALLENGE_ALREADY_USED | CHALLENGE_PURPOSE_MISMATCH |
                       SIGNATURE_INVALID | STALE_KEY_VERSION | PAYLOAD_CONFLICT |
-                      METADATA_TOO_LARGE | INTERNAL_STORAGE_FAILED | TRUSTED_INGRESS_REQUIRED |
-                      CHALLENGE_RATE_LIMITED
+                      METADATA_TOO_LARGE | INTERNAL_STORAGE_FAILED | TRUSTED_INGRESS_REQUIRED
                   class: { type: string, enum: [protocol, conflict, transient] }
                   retryable: { type: boolean }
                   retry_after_ms: { type: [integer, "null"] }
