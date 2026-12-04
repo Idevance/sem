@@ -134,6 +134,7 @@ async fn redeem_happy_path_and_replay(pool: PgPool) {
     assert_eq!(result["computer_id"], json!(computer_id));
     assert_eq!(result["key_version"], 1);
     assert_eq!(result["replay"], false);
+    let enrolled_at = result["enrolled_at"].clone();
     let runner_id = result["runner_id"].clone();
 
     // DB：一 runner、一 active key、码已消费。
@@ -155,6 +156,7 @@ async fn redeem_happy_path_and_replay(pool: PgPool) {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(replay["replay"], true);
     assert_eq!(replay["runner_id"], runner_id);
+    assert_eq!(replay["enrolled_at"], enrolled_at, "replay must preserve the original enrollment timestamp");
 }
 
 #[sqlx::test(migrations = "../../migrations")]
