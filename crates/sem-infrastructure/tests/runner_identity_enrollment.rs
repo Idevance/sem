@@ -422,6 +422,69 @@ async fn concurrent_redeem_single_winner(pool: PgPool) {
     let _ = winner;
 }
 
+/// 并发相同重试（丢失响应的重试风暴）：8 个字节级相同的 redeem 请求
+/// 并发提交，恰一个 201，其余全部 200 幂等回执且 runner_id/enrolled_at
+/// 一致；不得出现 409/500，也不得产生第二个 runner。
+#[sqlx::test(migrations = "../../migrations")]
+async fn concurrent_identical_redeem_retries_replay_same_result(pool: PgPool) {
+    let app = Arc::new(runner_router(pool.clone(), ChannelMode::Https));
+    let (computer_id, code, _code_id) = issue_code(&pool).await;
+    // 同一个 body（含固定 request_id）并发重试。
+    let body = redeem_body(computer_id, &code, &[0xBC; 32]);
+
+    let mut joinset = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let app = Arc::clone(&app);
+        let body = body.clone();
+        joinset.spawn(async move {
+            post_json(&app, "/internal/runner/v1/enrollments/redeem", body).await
+        });
+    }
+    let mut created = 0u32;
+    let mut replayed = 0u32;
+    let mut runner_id = None;
+    let mut enrolled_at = None;
+    while let Some(joined) = joinset.join_next().await {
+        let (status, result) = joined.expect("task");
+        match status {
+            StatusCode::CREATED => {
+                assert_eq!(result["replay"], false);
+                created += 1;
+            }
+            StatusCode::OK => {
+                assert_eq!(result["replay"], true, "并发重试必须走幂等回执");
+                replayed += 1;
+            }
+            other => panic!("unexpected status {other}: {result}"),
+        }
+        assert_eq!(result["key_version"], 1);
+        match &runner_id {
+            None => runner_id = Some(result["runner_id"].clone()),
+            Some(expected) => assert_eq!(&result["runner_id"], expected, "回执 runner_id 必须一致"),
+        }
+        match &enrolled_at {
+            None => enrolled_at = Some(result["enrolled_at"].clone()),
+            Some(expected) => {
+                assert_eq!(&result["enrolled_at"], expected, "回执时间戳必须一致")
+            }
+        }
+    }
+    assert_eq!((created, replayed), (1, 7), "恰一次执行 + 七次回执");
+
+    let (runners, active_keys, requests): (i64, i64, i64) = sqlx::query_as(
+        "SELECT \
+             (SELECT count(*) FROM runner), \
+             (SELECT count(*) FROM runner_public_key WHERE status='active'), \
+             (SELECT count(*) FROM runner_enrollment_request)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(runners, 1, "并发重试不得产生第二个 runner");
+    assert_eq!(active_keys, 1);
+    assert_eq!(requests, 1, "只有执行者落幂等行");
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn disabled_mode_fails_closed(pool: PgPool) {
     let app = runner_router(pool.clone(), ChannelMode::Disabled);
