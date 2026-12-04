@@ -212,9 +212,29 @@ pub async fn run_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             };
             let outcome = in_tx!(&pool, tx, recover_key(&mut tx, &ports, cmd))
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            // 输出如实区分：这是身份密钥恢复，不是执行恢复。SEM 没有验证
+            // 操作员提供的证据引用，也没有建立任何进程隔离。
             println!(
-                "runner {} identity key replaced: new key_version {} (ComputerId unchanged, execution slot unchanged; evidence references audited)",
+                "runner {} identity key replaced: new key_version {} (ComputerId and RunnerId unchanged)",
                 outcome.runner_id, outcome.new_key_version
+            );
+            println!("the OLD key is revoked immediately and can no longer authenticate;");
+            println!(
+                "  install the new private key on the host and authenticate with key_version {}.",
+                outcome.new_key_version
+            );
+            println!();
+            println!("THIS IS IDENTITY RECOVERY ONLY. It does NOT:");
+            println!("  - release, reassign or authorize any execution slot (no execution state changed);");
+            println!("  - prove the old Runner process exited, the old host was isolated,");
+            println!("    or a partitioned old Runner lost its execution capability;");
+            println!("  - perform or replace execution-ledger reconciliation.");
+            println!("The 900s quiescence gate only shows no successful authentication within the");
+            println!("window; it is an activity observation, not process-isolation evidence.");
+            println!("The evidence references were recorded as UNVERIFIED operator references:");
+            println!("SEM cannot validate them. Execution release stays quarantined until the");
+            println!(
+                "execution-control layer independently confirms isolation and reconciliation."
             );
             Ok(())
         }
