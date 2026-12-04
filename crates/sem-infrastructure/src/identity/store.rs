@@ -711,4 +711,14 @@ impl IdentityTx for PgIdentityTx {
         .map_err(|e| map_err("audit_insert", e))?;
         Ok(())
     }
+
+    async fn accepted_executions_pending_release(&mut self) -> Result<u64, IdentityError> {
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM execution WHERE infrastructure_state = 'accepted'",
+        )
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(|e| map_err("accepted_executions_pending_release", e))?;
+        Ok(count.max(0) as u64)
+    }
 }

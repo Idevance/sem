@@ -291,4 +291,11 @@ pub trait IdentityTx: Send {
     ) -> Result<(), IdentityError>;
 
     async fn audit_insert(&mut self, row: AuditEventRow) -> Result<(), IdentityError>;
+
+    /// 丢钥恢复的 SEM 自身账本观测：处于 `accepted`（尚未 release_requested）
+    /// 的执行槽位数。恢复不释放这些槽位（那是 release 通道的职责），但必须
+    /// 在审计事件中如实快照，供事后核对操作员的账本对账证据。
+    /// 跨域读取（platform 通道表）仅此一个只读快照，避免身份域对执行域
+    /// 产生写入耦合。
+    async fn accepted_executions_pending_release(&mut self) -> Result<u64, IdentityError>;
 }
