@@ -6,6 +6,12 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64.workspace = true
 chrono.workspace = true
+sem-domain = { path = "../sem-domain" }
 serde.workspace = true
+serde_json.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true

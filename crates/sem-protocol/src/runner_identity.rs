@@ -1,0 +1,473 @@
+//! Runner 通道（Computer 身份 / 注册 / 认证 / 轮换）wire DTO 与签名 transcript。
+//!
+//! 版本风格与 Platform↔SEM 通道一致（`message_type` + `schema_version` +
+//! request id 信封）；错误信封由 sem-infrastructure 复用
+//! `cognivance-sem-protocol::ProtocolErrorEnvelope` 映射。
+//!
+//! transport-neutral 签名格式（D-04 算法族：Ed25519 + RFC 8785 JCS）：
+//! `signed_bytes = <domain prefix>\n || canonical_json(transcript)`。
+//! 两个 domain 明确分离：`SEM-RUNNER-HTTP-AUTH-V1`（Runner→SEM 持钥证明，
+//! purpose 区分 authenticate / key_rotation）与 `SEM-RUNNER-ASSERTION-V1`
+//! （SEM Service Identity Key 签发的 challenge 信封与身份 assertion）。
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use sem_domain::IdentityError;
+
+use crate::canonical::canonical_json;
+
+pub const RUNNER_API_VERSION: &str = "v1";
+pub const RUNNER_SCHEMA_VERSION: u16 = 1;
+
+pub const MT_ENROLLMENT_REDEEM: &str = "runner.enrollment.redeem";
+pub const MT_AUTH_CHALLENGE: &str = "runner.auth.challenge";
+pub const MT_AUTH_VERIFY: &str = "runner.auth.verify";
+pub const MT_KEY_ROTATION: &str = "runner.key.rotation";
+
+pub const AUTH_DOMAIN_PREFIX: &str = "SEM-RUNNER-HTTP-AUTH-V1\n";
+pub const ASSERTION_DOMAIN_PREFIX: &str = "SEM-RUNNER-ASSERTION-V1\n";
+pub const AUTH_AUDIENCE: &str = "sem-runner-channel-v1";
+pub const ASSERTION_AUDIENCE: &str = "sem-identity-assertion-v1";
+
+pub const ALGORITHM_ED25519: &str = "ed25519";
+pub const CHALLENGE_TTL_SECONDS: u64 = 60;
+pub const ASSERTION_TTL_SECONDS: u64 = 300;
+pub const CODE_RANDOM_BYTES: usize = 32;
+pub const RUNNER_METADATA_MAX_BYTES: usize = 4096;
+
+/// Runner 通道错误码（`ProtocolErrorEnvelope.error.code`）。
+pub mod error_codes {
+    pub const RUNNER_CHANNEL_DISABLED: &str = "RUNNER_CHANNEL_DISABLED";
+    pub const PAYLOAD_INVALID: &str = "PAYLOAD_INVALID";
+    pub const VERSION_UNSUPPORTED: &str = "VERSION_UNSUPPORTED";
+    pub const CODE_MALFORMED: &str = "CODE_MALFORMED";
+    pub const CODE_UNKNOWN: &str = "CODE_UNKNOWN";
+    pub const CODE_EXPIRED: &str = "CODE_EXPIRED";
+    pub const CODE_REVOKED: &str = "CODE_REVOKED";
+    pub const CODE_ALREADY_CONSUMED: &str = "CODE_ALREADY_CONSUMED";
+    pub const COMPUTER_UNKNOWN: &str = "COMPUTER_UNKNOWN";
+    pub const COMPUTER_RETIRED: &str = "COMPUTER_RETIRED";
+    pub const COMPUTER_ALREADY_HAS_RUNNER: &str = "COMPUTER_ALREADY_HAS_RUNNER";
+    pub const RUNNER_UNKNOWN: &str = "RUNNER_UNKNOWN";
+    pub const RUNNER_NOT_ACTIVE: &str = "RUNNER_NOT_ACTIVE";
+    pub const KEY_INVALID: &str = "KEY_INVALID";
+    pub const ALGORITHM_UNSUPPORTED: &str = "ALGORITHM_UNSUPPORTED";
+    pub const CHALLENGE_UNKNOWN: &str = "CHALLENGE_UNKNOWN";
+    pub const CHALLENGE_EXPIRED: &str = "CHALLENGE_EXPIRED";
+    pub const CHALLENGE_ALREADY_USED: &str = "CHALLENGE_ALREADY_USED";
+    pub const CHALLENGE_PURPOSE_MISMATCH: &str = "CHALLENGE_PURPOSE_MISMATCH";
+    pub const SIGNATURE_INVALID: &str = "SIGNATURE_INVALID";
+    pub const STALE_KEY_VERSION: &str = "STALE_KEY_VERSION";
+    pub const PAYLOAD_CONFLICT: &str = "PAYLOAD_CONFLICT";
+    pub const METADATA_TOO_LARGE: &str = "METADATA_TOO_LARGE";
+    pub const INTERNAL_STORAGE_FAILED: &str = "INTERNAL_STORAGE_FAILED";
+}
+
+// ---------------------------------------------------------------------------
+// 信封
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RunnerRequestEnvelope<T> {
+    pub message_type: String,
+    pub schema_version: u16,
+    /// 幂等锚点：redeem / key rotation 必须在重试时复用。
+    pub request_id: Uuid,
+    pub payload: T,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChallengePurpose {
+    Authenticate,
+    KeyRotation,
+}
+
+impl From<ChallengePurpose> for sem_domain::ChallengePurpose {
+    fn from(value: ChallengePurpose) -> Self {
+        match value {
+            ChallengePurpose::Authenticate => sem_domain::ChallengePurpose::Authenticate,
+            ChallengePurpose::KeyRotation => sem_domain::ChallengePurpose::KeyRotation,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 注册码格式：`<computer_id uuid>.<base64url 32B no pad>`
+// ---------------------------------------------------------------------------
+
+pub fn format_enrollment_code(computer_id: Uuid, random: &[u8; CODE_RANDOM_BYTES]) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    format!("{computer_id}.{}", URL_SAFE_NO_PAD.encode(random))
+}
+
+pub fn parse_enrollment_code(code: &str) -> Result<(Uuid, [u8; CODE_RANDOM_BYTES]), IdentityError> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    let (id_part, random_part) = code.split_once('.').ok_or(IdentityError::CodeMalformed)?;
+    let computer_id = Uuid::parse_str(id_part).map_err(|_| IdentityError::CodeMalformed)?;
+    let mut random = [0u8; CODE_RANDOM_BYTES];
+    let bytes = URL_SAFE_NO_PAD
+        .decode(random_part)
+        .map_err(|_| IdentityError::CodeMalformed)?;
+    if bytes.len() != CODE_RANDOM_BYTES {
+        return Err(IdentityError::CodeMalformed);
+    }
+    random.copy_from_slice(&bytes);
+    Ok((computer_id, random))
+}
+
+// ---------------------------------------------------------------------------
+// redeem
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EnrollmentRedeemPayload {
+    pub computer_id: Uuid,
+    pub enrollment_code: String,
+    /// base64（std padded）编码的 32 字节 Ed25519 公钥。
+    pub public_key: String,
+    pub algorithm: String,
+    /// 非敏感安装元数据（runner 版本 / OS 等）；序列化 ≤ 4 KiB。
+    #[serde(default)]
+    pub runner_metadata: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EnrollmentRedeemResult {
+    pub request_id: Uuid,
+    pub computer_id: Uuid,
+    pub runner_id: Uuid,
+    pub key_version: u64,
+    pub enrolled_at: DateTime<Utc>,
+    /// true = 同 request_id 幂等重放（返回原结果）。
+    pub replay: bool,
+}
+
+// ---------------------------------------------------------------------------
+// challenge / verify
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AuthChallengePayload {
+    pub computer_id: Uuid,
+    pub purpose: ChallengePurpose,
+}
+
+/// SEM 签发的 challenge 信封（SEM Service Identity Key 对 transcript 签名）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChallengeEnvelope {
+    pub challenge_id: Uuid,
+    pub purpose: ChallengePurpose,
+    pub computer_id: Uuid,
+    pub runner_id: Uuid,
+    pub key_version: u64,
+    /// 32 字节 CSPRNG，base64url 无 padding。
+    pub nonce: String,
+    /// unix 秒。
+    pub issued_at: u64,
+    /// unix 秒（issued_at + CHALLENGE_TTL_SECONDS）。
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ServiceSignature {
+    pub key_id: String,
+    /// base64（std padded）64 字节 Ed25519 签名。
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AuthChallengeResult {
+    pub envelope: ChallengeEnvelope,
+    /// Runner PoP 使用的 JCS(auth_transcript)，不含 `kind` / `rotation`。
+    /// 注意：`sem_service.signature` 不直接签这个字段；它签的是同一基础
+    /// transcript 追加 `kind = "challenge"` 后的 challenge-envelope transcript。
+    /// 客户端必须分别重建并验证这两份 canonical bytes。
+    pub canonical_transcript: String,
+    pub sem_service: ServiceSignature,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AuthVerifyPayload {
+    pub challenge_id: Uuid,
+    /// 挑战 nonce 回显（base64url）；服务端校验 SHA-256 后参与 transcript 重建。
+    pub nonce: String,
+    /// 对 `SEM-RUNNER-HTTP-AUTH-V1\n || JCS(transcript)` 的 Ed25519 签名（std base64）。
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct IdentityAssertion {
+    pub assertion_id: Uuid,
+    pub audience: String,
+    pub computer_id: Uuid,
+    pub runner_id: Uuid,
+    pub key_version: u64,
+    pub authenticated_at: u64,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AuthVerifyResult {
+    pub computer_id: Uuid,
+    pub runner_id: Uuid,
+    pub key_version: u64,
+    pub authenticated_at: DateTime<Utc>,
+    pub assertion_canonical: String,
+    pub sem_service: ServiceSignature,
+}
+
+// ---------------------------------------------------------------------------
+// key rotation
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct KeyRotationPayload {
+    pub computer_id: Uuid,
+    pub challenge_id: Uuid,
+    pub nonce: String,
+    /// base64（std padded）32 字节新公钥。
+    pub new_public_key: String,
+    /// 必须恰为 `current_key_version + 1`。
+    pub new_key_version: u64,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct KeyRotationResult {
+    pub request_id: Uuid,
+    pub computer_id: Uuid,
+    pub runner_id: Uuid,
+    pub key_version: u64,
+    pub rotated_at: DateTime<Utc>,
+    pub replay: bool,
+}
+
+// ---------------------------------------------------------------------------
+// transcript 构造（限定值域：ASCII 字符串 + ≤2^53 无符号整数）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct RotationTranscriptFields {
+    pub request_id: Uuid,
+    pub new_public_key: String,
+    pub new_key_version: u64,
+}
+
+/// Runner→SEM proof-of-possession transcript（authenticate / key_rotation）。
+pub fn auth_transcript(
+    envelope: &ChallengeEnvelope,
+    authority: &str,
+    rotation: Option<&RotationTranscriptFields>,
+) -> serde_json::Value {
+    let mut value = serde_json::json!({
+        "audience": AUTH_AUDIENCE,
+        "authority": authority,
+        "purpose": envelope.purpose,
+        "computer_id": envelope.computer_id.to_string(),
+        "runner_id": envelope.runner_id.to_string(),
+        "key_version": envelope.key_version,
+        "challenge_id": envelope.challenge_id.to_string(),
+        "nonce": envelope.nonce,
+        "issued_at": envelope.issued_at,
+        "expires_at": envelope.expires_at,
+    });
+    if let Some(rotation) = rotation {
+        value["rotation"] = serde_json::json!({
+            "request_id": rotation.request_id.to_string(),
+            "new_public_key": rotation.new_public_key,
+            "new_key_version": rotation.new_key_version,
+        });
+    }
+    value
+}
+
+/// `domain prefix || canonical` 待签/待验字节。
+pub fn auth_signed_bytes(
+    envelope: &ChallengeEnvelope,
+    authority: &str,
+    rotation: Option<&RotationTranscriptFields>,
+) -> Result<Vec<u8>, IdentityError> {
+    let canonical = canonical_json(&auth_transcript(envelope, authority, rotation))
+        .map_err(|_| IdentityError::SignatureInvalid)?;
+    let mut bytes = AUTH_DOMAIN_PREFIX.as_bytes().to_vec();
+    bytes.extend_from_slice(&canonical);
+    Ok(bytes)
+}
+
+/// SEM→Runner challenge 信封签名 transcript（kind = "challenge"）。
+pub fn challenge_envelope_transcript(
+    envelope: &ChallengeEnvelope,
+    authority: &str,
+) -> serde_json::Value {
+    let mut value = auth_transcript(envelope, authority, None);
+    value["kind"] = serde_json::json!("challenge");
+    value
+}
+
+pub fn challenge_envelope_signed_bytes(
+    envelope: &ChallengeEnvelope,
+    authority: &str,
+) -> Result<Vec<u8>, IdentityError> {
+    let canonical = canonical_json(&challenge_envelope_transcript(envelope, authority))
+        .map_err(|_| IdentityError::SignatureInvalid)?;
+    let mut bytes = ASSERTION_DOMAIN_PREFIX.as_bytes().to_vec();
+    bytes.extend_from_slice(&canonical);
+    Ok(bytes)
+}
+
+/// SEM→Runner 身份 assertion 签名 transcript（kind = "identity_assertion"）。
+pub fn identity_assertion_transcript(assertion: &IdentityAssertion) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "identity_assertion",
+        "audience": assertion.audience,
+        "assertion_id": assertion.assertion_id.to_string(),
+        "computer_id": assertion.computer_id.to_string(),
+        "runner_id": assertion.runner_id.to_string(),
+        "key_version": assertion.key_version,
+        "authenticated_at": assertion.authenticated_at,
+        "expires_at": assertion.expires_at,
+    })
+}
+
+pub fn identity_assertion_signed_bytes(
+    assertion: &IdentityAssertion,
+) -> Result<Vec<u8>, IdentityError> {
+    let canonical = canonical_json(&identity_assertion_transcript(assertion))
+        .map_err(|_| IdentityError::SignatureInvalid)?;
+    let mut bytes = ASSERTION_DOMAIN_PREFIX.as_bytes().to_vec();
+    bytes.extend_from_slice(&canonical);
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use base64::Engine;
+    use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+
+    fn sample_envelope() -> ChallengeEnvelope {
+        ChallengeEnvelope {
+            challenge_id: Uuid::parse_str("0197aaaa-bbbb-7ccc-8ddd-eeeeffff0001").unwrap(),
+            purpose: ChallengePurpose::Authenticate,
+            computer_id: Uuid::parse_str("0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002").unwrap(),
+            runner_id: Uuid::parse_str("0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003").unwrap(),
+            key_version: 3,
+            nonce: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".to_string(),
+            issued_at: 1_795_608_000,
+            expires_at: 1_795_608_060,
+        }
+    }
+
+    #[test]
+    fn enrollment_code_roundtrip_is_ambiguous_free() {
+        let computer_id = Uuid::new_v4();
+        let random = [7u8; CODE_RANDOM_BYTES];
+        let code = format_enrollment_code(computer_id, &random);
+        assert!(code.contains('.'));
+        let (parsed_id, parsed_random) = parse_enrollment_code(&code).unwrap();
+        assert_eq!(parsed_id, computer_id);
+        assert_eq!(parsed_random, random);
+        assert!(parse_enrollment_code("not-a-code").is_err());
+        assert!(parse_enrollment_code(&format!("{computer_id}.###")).is_err());
+        assert!(
+            parse_enrollment_code(&format!("{computer_id}.AAAA")).is_err(),
+            "长度错拒绝"
+        );
+    }
+
+    #[test]
+    fn code_random_component_has_256_bits() {
+        let code = format_enrollment_code(Uuid::new_v4(), &[0u8; 32]);
+        let random = code.split_once('.').unwrap().1;
+        assert_eq!(random.len(), 43, "32 字节 base64url 无 padding = 43 字符");
+        assert_eq!(URL_SAFE_NO_PAD.decode(random).unwrap().len(), 32);
+    }
+
+    #[test]
+    fn auth_transcript_is_deterministic_and_domain_separated() {
+        let envelope = sample_envelope();
+        let a = auth_signed_bytes(&envelope, "sem.internal:8080", None).unwrap();
+        let b = auth_signed_bytes(&envelope, "sem.internal:8080", None).unwrap();
+        assert_eq!(a, b);
+        assert!(a.starts_with(AUTH_DOMAIN_PREFIX.as_bytes()));
+        // authority 或 purpose 变化 → 字节变化（绑定失效）。
+        assert_ne!(a, auth_signed_bytes(&envelope, "other:8080", None).unwrap());
+        let mut rotated = envelope.clone();
+        rotated.purpose = ChallengePurpose::KeyRotation;
+        assert_ne!(
+            a,
+            auth_signed_bytes(&rotated, "sem.internal:8080", None).unwrap()
+        );
+    }
+
+    #[test]
+    fn rotation_transcript_binds_new_key_and_request() {
+        let envelope = sample_envelope();
+        let rotation = RotationTranscriptFields {
+            request_id: Uuid::new_v4(),
+            new_public_key: STANDARD.encode([9u8; 32]),
+            new_key_version: 4,
+        };
+        let with = auth_signed_bytes(&envelope, "a", Some(&rotation)).unwrap();
+        let without = auth_signed_bytes(&envelope, "a", None).unwrap();
+        assert_ne!(with, without);
+        let mut other = rotation.clone();
+        other.new_key_version = 5;
+        assert_ne!(
+            with,
+            auth_signed_bytes(&envelope, "a", Some(&other)).unwrap()
+        );
+    }
+
+    #[test]
+    fn assertion_and_challenge_domains_differ_from_auth_domain() {
+        let envelope = sample_envelope();
+        let challenge_bytes = challenge_envelope_signed_bytes(&envelope, "a").unwrap();
+        assert!(challenge_bytes.starts_with(ASSERTION_DOMAIN_PREFIX.as_bytes()));
+        let assertion = IdentityAssertion {
+            assertion_id: Uuid::new_v4(),
+            audience: ASSERTION_AUDIENCE.to_string(),
+            computer_id: envelope.computer_id,
+            runner_id: envelope.runner_id,
+            key_version: 1,
+            authenticated_at: 1,
+            expires_at: 2,
+        };
+        let assertion_bytes = identity_assertion_signed_bytes(&assertion).unwrap();
+        assert_ne!(challenge_bytes, assertion_bytes);
+        assert_ne!(
+            challenge_bytes,
+            auth_signed_bytes(&envelope, "a", None).unwrap()
+        );
+    }
+
+    #[test]
+    fn end_to_end_sign_and_verify_over_auth_transcript() {
+        let seed = [42u8; 32];
+        let signing = SigningKey::from_bytes(&seed);
+        let verifying: VerifyingKey = signing.verifying_key();
+        let envelope = sample_envelope();
+        let bytes = auth_signed_bytes(&envelope, "sem:1", None).unwrap();
+        let signature = signing.sign(&bytes);
+        verifying
+            .verify(&bytes, &signature)
+            .expect("signature verifies over canonical transcript");
+        let mut tampered = bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(verifying.verify(&tampered, &signature).is_err());
+        let sig_b64 = STANDARD.encode(signature.to_bytes());
+        assert_eq!(
+            Signature::from_slice(&STANDARD.decode(&sig_b64).unwrap())
+                .unwrap()
+                .to_bytes(),
+            signature.to_bytes()
+        );
+    }
+}

@@ -90,3 +90,7 @@ Runner 进程退出报告通过已认证设备 WSS 连接上报，必须绑定 R
 ## 13. E6 Human Risk Acceptance authorization
 
 E6 需要独立高风险权限、二次确认、操作者/时间/原因、残余风险展示、缓解措施、唯一 successor 绑定和不可变审计。E6 不代表进程终止，不替代 E1/E2/E3，不释放旧 Execution Barrier，不绕过租户/项目/设备授权、lease_client_id 或 Generation fencing。旧进程仍可能持有 Git/SSH/API 凭据；风险确认界面必须明确该事实。
+
+## 14. Implementation note — Runner identity V1 (2026-12-04)
+
+This document remains **HISTORICAL / NOT AN IMPLEMENTATION CONTRACT** (see header). For the Runner identity layer that supersedes §9's ticket model in SEM 1.x, the implemented and integration-tested design is [computer-identity-enrollment-v1-implementation-design.md](../computer-identity-enrollment-v1-implementation-design.md): SEM service identity key auto-provisioning, immutable SEM-issued ComputerId, one-time enrollment codes stored as verifiers, atomic redemption, HTTP proof-of-possession, old-key-proof rotation, administrator-authorized recovery with audit. Independent security review pending; WSS transport deferred to SEM 2.0. Nothing in this note revives the historical Claim/Lease/Task control-plane model above.

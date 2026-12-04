@@ -377,6 +377,7 @@ checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
+ "rand_core",
  "serde",
  "sha2",
  "subtle",
@@ -1492,8 +1493,12 @@ name = "sem-application"
 version = "0.2.1"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
+ "chrono",
  "sem-domain",
  "sem-protocol",
+ "serde_json",
+ "sha2",
  "thiserror",
  "uuid",
 ]
@@ -1502,8 +1507,10 @@ dependencies = [
 name = "sem-domain"
 version = "0.2.1"
 dependencies = [
+ "chrono",
  "serde",
  "serde_json",
+ "thiserror",
  "uuid",
 ]
 
@@ -1511,17 +1518,24 @@ dependencies = [
 name = "sem-infrastructure"
 version = "0.2.1"
 dependencies = [
+ "async-trait",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "cognivance-sem-protocol",
  "cognivance-sem-sdk",
+ "ed25519-dalek",
+ "rand",
  "sem-application",
  "sem-domain",
  "sem-protocol",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
+ "thiserror",
  "tokio",
+ "tower",
  "tracing",
  "url",
  "uuid",
@@ -1531,8 +1545,12 @@ dependencies = [
 name = "sem-protocol"
 version = "0.2.1"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
+ "ed25519-dalek",
+ "sem-domain",
  "serde",
+ "serde_json",
  "uuid",
 ]
 
@@ -1540,10 +1558,17 @@ dependencies = [
 name = "sem-server"
 version = "0.2.1"
 dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "sem-application",
+ "sem-domain",
  "sem-infrastructure",
+ "serde_json",
  "sqlx",
  "tokio",
+ "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

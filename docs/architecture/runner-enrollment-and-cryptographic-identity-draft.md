@@ -235,3 +235,24 @@ Transport configuration must define HTTP/HTTPS selection, trust-store/CA-bundle 
 This revised proposal captures the GitLab-Runner-style operator workflow and the infrastructure/business authority split. It supersedes the previous D-01 proposal's AI-PM-created enrollment intent and AI-PM-issued primary Runner identity attestation.
 
 **Pending user ratification.** D-01 is not implementation-ready until open details affecting security and interoperability are closed in D-04/D-09. No code or migration is authorized.
+
+## 11. V1 implementation status (2026-12-04)
+
+The V1 subset of this design is **implemented and integration-tested** on `feat/computer-identity-enrollment-v1`; it has **not** passed an independent security review.
+
+Implemented and tested:
+- §1/§2 authority split: SEM-owned infrastructure identity; no business authority conferred.
+- §3 registration credential: SEM-issued one-time code `ComputerId + RandomCode` (256-bit CSPRNG random, base64url), default 600s TTL bounded to [60, 3600]s, revocable, stored **only as a SHA-256 verifier**, atomic single-use redemption (PostgreSQL constraints + transaction), `request_id` idempotency (identical retry replays the original result; different payload conflicts).
+- §3.3 key generation and redemption: Runner-generated Ed25519 keypair (private key never reaches SEM), public key bound to the SEM-issued immutable ComputerId; V1 Option A topology (one active Runner per Computer, DB-enforced).
+- Proof of possession over HTTP (transport-neutral variant of §4): 32-byte CSPRNG nonce, 60s single-use challenge bound to computer_id/runner_id/key_version/authority/purpose, Ed25519 over `SEM-RUNNER-HTTP-AUTH-V1
+ || RFC 8785 JCS(transcript)`, atomic nonce consumption; SEM signs the challenge envelope and the resulting short-lived identity assertion with its **Service Identity Key** (domain `SEM-RUNNER-ASSERTION-V1
+`).
+- §4 rotation subset: planned rotation with old-key proof, atomic switch (old version revoked immediately, no overlap), `new_key_version == current + 1` strictly enforced, concurrent rotations serialized with a deterministic 412 stale-key-version loss, `request_id` replay recovery after lost responses, ComputerId unchanged.
+- Administrator-authorized recovery for lost keys: local SEM-host CLI only (no anonymous HTTP recovery endpoint), append-only audit with operator/reason/versions; does not touch or release any execution-side state.
+- SEM service identity key: auto-generated on first startup, persisted atomically (temp file + hard link), fail-closed on corruption/permission errors, never regenerated silently; separate from the D-04 `SEM_SIGNING_KEY_B64` response-signing key.
+
+Differences from the draft as written:
+- Enrollment redemption and authentication are served over the versioned **HTTP** runner channel (`/internal/runner/v1`); persistent WSS remains deferred to the SEM 2.0 roadmap and was NOT implemented here.
+- Transport confidentiality is gated by `SEM_RUNNER_CHANNEL_MODE` (`disabled` default / `internal-http` audited dev mode / `https` attested TLS fronting). In-process TLS termination is not implemented in V1 — production must front the channel with TLS termination; client-side certificate validation is mandatory and no bypass configuration exists in SEM deliverables.
+
+Normative mapping, test matrix and residual limitations: [computer-identity-enrollment-v1-implementation-design.md](./computer-identity-enrollment-v1-implementation-design.md). Wire contract: [runner-identity-v1 OpenAPI](../protocol/openapi/runner-identity-v1-draft.yaml) / [JSON Schema](../protocol/json-schema/runner-identity-v1.schema.yaml) / [shape fixtures](../../tests/protocol/fixtures/runner-identity-v1-fixtures.json).
