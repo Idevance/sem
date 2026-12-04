@@ -80,17 +80,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let trusted_ingress_token = if mode == sem_infrastructure::identity::ChannelMode::Https {
-        let token = env::var("SEM_RUNNER_TRUSTED_INGRESS_TOKEN").map_err(|_| {
-            "SEM_RUNNER_TRUSTED_INGRESS_TOKEN is required when SEM_RUNNER_CHANNEL_MODE=https"
-        })?;
-        if token.len() < 32 {
-            return Err("SEM_RUNNER_TRUSTED_INGRESS_TOKEN must contain at least 32 bytes".into());
-        }
-        Some(token)
-    } else {
-        None
-    };
+    let trusted_ingress_token =
+        resolve_trusted_ingress_token(mode, env::var("SEM_RUNNER_TRUSTED_INGRESS_TOKEN").ok())?;
 
     let ports = Arc::new(sem_application::identity_ports::IdentityPorts {
         clock: Arc::new(sem_infrastructure::identity::crypto::SystemClock),
@@ -111,4 +102,61 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 
     sem_infrastructure::http::serve(bind_addr, Arc::new(state), Arc::new(runner_state)).await?;
     Ok(())
+}
+
+/// HTTPS 模式下解析并校验可信 ingress 令牌：必须存在且 ≥32 字节；
+/// 其他模式（disabled/internal-http）不读取该令牌。
+fn resolve_trusted_ingress_token(
+    mode: sem_infrastructure::identity::ChannelMode,
+    value: Option<String>,
+) -> Result<Option<String>, String> {
+    use sem_infrastructure::identity::ChannelMode;
+    if mode != ChannelMode::Https {
+        return Ok(None);
+    }
+    let Some(token) = value else {
+        return Err(
+            "SEM_RUNNER_TRUSTED_INGRESS_TOKEN is required when SEM_RUNNER_CHANNEL_MODE=https"
+                .to_owned(),
+        );
+    };
+    if token.len() < 32 {
+        return Err("SEM_RUNNER_TRUSTED_INGRESS_TOKEN must contain at least 32 bytes".to_owned());
+    }
+    Ok(Some(token))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_trusted_ingress_token;
+    use sem_infrastructure::identity::ChannelMode;
+
+    #[test]
+    fn https_requires_token() {
+        let err = resolve_trusted_ingress_token(ChannelMode::Https, None).unwrap_err();
+        assert!(err.contains("required"), "{err}");
+    }
+
+    #[test]
+    fn https_rejects_short_token() {
+        let short = "x".repeat(31);
+        let err = resolve_trusted_ingress_token(ChannelMode::Https, Some(short)).unwrap_err();
+        assert!(err.contains("at least 32 bytes"), "{err}");
+    }
+
+    #[test]
+    fn https_accepts_32_byte_token() {
+        let token = "x".repeat(32);
+        let resolved = resolve_trusted_ingress_token(ChannelMode::Https, Some(token.clone()))
+            .expect("32 字节令牌必须通过");
+        assert_eq!(resolved.as_deref(), Some(token.as_str()));
+    }
+
+    #[test]
+    fn non_https_modes_do_not_require_token() {
+        for mode in [ChannelMode::Disabled, ChannelMode::InternalHttp] {
+            let resolved = resolve_trusted_ingress_token(mode, None).expect("非 https 不读取令牌");
+            assert_eq!(resolved, None);
+        }
+    }
 }
