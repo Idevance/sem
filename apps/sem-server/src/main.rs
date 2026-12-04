@@ -81,8 +81,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let trusted_ingress_token = if mode == sem_infrastructure::identity::ChannelMode::Https {
-        let token = env::var("SEM_RUNNER_TRUSTED_INGRESS_TOKEN")
-            .map_err(|_| "SEM_RUNNER_TRUSTED_INGRESS_TOKEN is required when SEM_RUNNER_CHANNEL_MODE=https")?;
+        let token = env::var("SEM_RUNNER_TRUSTED_INGRESS_TOKEN").map_err(|_| {
+            "SEM_RUNNER_TRUSTED_INGRESS_TOKEN is required when SEM_RUNNER_CHANNEL_MODE=https"
+        })?;
         if token.as_bytes().len() < 32 {
             return Err("SEM_RUNNER_TRUSTED_INGRESS_TOKEN must contain at least 32 bytes".into());
         }

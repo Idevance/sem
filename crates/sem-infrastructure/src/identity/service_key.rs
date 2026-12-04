@@ -478,7 +478,10 @@ mod tests {
         ServiceIdentityKey::load_or_create(&path).expect("create");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         let result = ServiceIdentityKey::load_or_create(&path);
-        assert!(result.is_err(), "group/world-readable key file must fail closed");
+        assert!(
+            result.is_err(),
+            "group/world-readable key file must fail closed"
+        );
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o644,

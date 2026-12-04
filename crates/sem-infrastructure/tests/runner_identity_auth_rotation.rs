@@ -64,7 +64,10 @@ async fn post_json(app: &axum::Router, path: &str, body: Value) -> (StatusCode, 
         .uri(path)
         .header("content-type", "application/json")
         .header("host", "sem.internal:8080")
-        .header("x-sem-trusted-ingress-token", "test-ingress-token-0123456789abcdef")
+        .header(
+            "x-sem-trusted-ingress-token",
+            "test-ingress-token-0123456789abcdef",
+        )
         .body(Body::from(body.to_string()))
         .unwrap();
     let response = app.clone().oneshot(request).await.expect("responds");
@@ -365,7 +368,10 @@ async fn rotation_swaps_keys_atomically(pool: PgPool) {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(replay["replay"], true);
     assert_eq!(replay["key_version"], 2);
-    assert_eq!(replay["rotated_at"], rotated_at, "replay must preserve the original rotation timestamp");
+    assert_eq!(
+        replay["rotated_at"], rotated_at,
+        "replay must preserve the original rotation timestamp"
+    );
 
     // K1 立即失效：新 challenge（version 2）用 K1 签 → 401；K2 → 200。
     let (_, challenge) = request_auth_challenge(&app, computer_id, "authenticate").await;
