@@ -70,6 +70,7 @@ pub mod error_codes {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct RunnerRequestEnvelope<T> {
     pub message_type: String,
     pub schema_version: u16,
@@ -125,6 +126,7 @@ pub fn parse_enrollment_code(code: &str) -> Result<(Uuid, [u8; CODE_RANDOM_BYTES
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct EnrollmentRedeemPayload {
     pub computer_id: Uuid,
     pub enrollment_code: String,
@@ -152,6 +154,7 @@ pub struct EnrollmentRedeemResult {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct AuthChallengePayload {
     pub computer_id: Uuid,
     pub purpose: ChallengePurpose,
@@ -192,6 +195,7 @@ pub struct AuthChallengeResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct AuthVerifyPayload {
     pub challenge_id: Uuid,
     /// 挑战 nonce 回显（base64url）；服务端校验 SHA-256 后参与 transcript 重建。
@@ -226,6 +230,7 @@ pub struct AuthVerifyResult {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct KeyRotationPayload {
     pub computer_id: Uuid,
     pub challenge_id: Uuid,
@@ -468,6 +473,215 @@ mod tests {
                 .unwrap()
                 .to_bytes(),
             signature.to_bytes()
+        );
+    }
+
+    fn vector_hex(value: &str) -> Vec<u8> {
+        assert_eq!(value.len() % 2, 0);
+        (0..value.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&value[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn assert_crypto_vector(
+        vectors: &serde_json::Value,
+        name: &str,
+        signed_bytes: &[u8],
+        public_key: &[u8; 32],
+    ) {
+        let vector = &vectors["vectors"][name];
+        let mut expected = vector["domain_prefix_utf8"]
+            .as_str()
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        expected.extend_from_slice(vector["canonical_utf8"].as_str().unwrap().as_bytes());
+        assert_eq!(signed_bytes, expected, "{name}: exact signed bytes");
+        let signature_bytes = STANDARD
+            .decode(vector["signature_base64"].as_str().unwrap())
+            .unwrap();
+        let signature = Signature::from_slice(&signature_bytes).unwrap();
+        VerifyingKey::from_bytes(public_key)
+            .unwrap()
+            .verify(signed_bytes, &signature)
+            .unwrap_or_else(|_| panic!("{name}: deterministic signature must verify"));
+    }
+
+    #[test]
+    fn cross_language_crypto_vectors_v1_match_exact_bytes_and_signatures() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/protocol/fixtures/runner-identity-crypto-v1.json"
+        ))
+        .unwrap();
+        let runner_seed: [u8; 32] = vector_hex(
+            vectors["keys"]["runner"]["private_seed_hex_test_only"]
+                .as_str()
+                .unwrap(),
+        )
+        .try_into()
+        .unwrap();
+        let sem_seed: [u8; 32] = vector_hex(
+            vectors["keys"]["sem_service"]["private_seed_hex_test_only"]
+                .as_str()
+                .unwrap(),
+        )
+        .try_into()
+        .unwrap();
+        let runner_signing = SigningKey::from_bytes(&runner_seed);
+        let sem_signing = SigningKey::from_bytes(&sem_seed);
+        let runner_public = runner_signing.verifying_key().to_bytes();
+        let sem_public = sem_signing.verifying_key().to_bytes();
+        assert_eq!(
+            STANDARD.encode(runner_public),
+            vectors["keys"]["runner"]["public_key_base64"]
+                .as_str()
+                .unwrap()
+        );
+        assert_eq!(
+            STANDARD.encode(sem_public),
+            vectors["keys"]["sem_service"]["public_key_base64"]
+                .as_str()
+                .unwrap()
+        );
+
+        let mut envelope = ChallengeEnvelope {
+            challenge_id: Uuid::parse_str("0197aaaa-bbbb-7ccc-8ddd-eeeeffff0011").unwrap(),
+            purpose: ChallengePurpose::Authenticate,
+            computer_id: Uuid::parse_str("0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002").unwrap(),
+            runner_id: Uuid::parse_str("0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003").unwrap(),
+            key_version: 3,
+            nonce: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".to_string(),
+            issued_at: 1_795_608_000,
+            expires_at: 1_795_608_060,
+        };
+        let authority = "sem.example.net:8443";
+        let auth_bytes = auth_signed_bytes(&envelope, authority, None).unwrap();
+        assert_crypto_vector(&vectors, "runner_authenticate", &auth_bytes, &runner_public);
+
+        let new_seed: [u8; 32] = vector_hex(
+            vectors["keys"]["rotation_new_runner"]["private_seed_hex_test_only"]
+                .as_str()
+                .unwrap(),
+        )
+        .try_into()
+        .unwrap();
+        let new_public = SigningKey::from_bytes(&new_seed).verifying_key().to_bytes();
+        assert_eq!(
+            STANDARD.encode(new_public),
+            vectors["keys"]["rotation_new_runner"]["public_key_base64"]
+                .as_str()
+                .unwrap()
+        );
+        let rotation = RotationTranscriptFields {
+            request_id: Uuid::parse_str("0197aaaa-bbbb-7ccc-8ddd-eeeeffff0099").unwrap(),
+            new_public_key: STANDARD.encode(new_public),
+            new_key_version: 4,
+        };
+        envelope.purpose = ChallengePurpose::KeyRotation;
+        let rotation_bytes = auth_signed_bytes(&envelope, authority, Some(&rotation)).unwrap();
+        assert_crypto_vector(
+            &vectors,
+            "runner_key_rotation",
+            &rotation_bytes,
+            &runner_public,
+        );
+
+        let mut auth_envelope = envelope.clone();
+        auth_envelope.purpose = ChallengePurpose::Authenticate;
+        let challenge_auth_bytes =
+            challenge_envelope_signed_bytes(&auth_envelope, authority).unwrap();
+        assert_crypto_vector(
+            &vectors,
+            "sem_challenge_envelope_authenticate",
+            &challenge_auth_bytes,
+            &sem_public,
+        );
+        let challenge_rotation_bytes =
+            challenge_envelope_signed_bytes(&envelope, authority).unwrap();
+        assert_crypto_vector(
+            &vectors,
+            "sem_challenge_envelope_key_rotation",
+            &challenge_rotation_bytes,
+            &sem_public,
+        );
+
+        let assertion = IdentityAssertion {
+            assertion_id: Uuid::parse_str("0197aaaa-bbbb-7ccc-8ddd-eeeeffff0022").unwrap(),
+            audience: ASSERTION_AUDIENCE.to_string(),
+            computer_id: envelope.computer_id,
+            runner_id: envelope.runner_id,
+            key_version: 3,
+            authenticated_at: 1_795_608_001,
+            expires_at: 1_795_608_301,
+        };
+        let assertion_bytes = identity_assertion_signed_bytes(&assertion).unwrap();
+        assert_crypto_vector(
+            &vectors,
+            "sem_identity_assertion",
+            &assertion_bytes,
+            &sem_public,
+        );
+    }
+
+    /// Shape fixtures 与 Rust wire DTO / canonical transcript 的一致性：
+    /// 正样本必须严格反序列化（未知字段拒绝，对应 schema 的
+    /// additionalProperties:false），且 challenge canonical_transcript
+    /// 必须与 Rust RFC 8785 规范化输出逐字节一致。
+    #[test]
+    fn runner_identity_shape_fixtures_are_conformant() {
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/protocol/fixtures/runner-identity-v1-fixtures.json"
+        ))
+        .unwrap();
+        let positive = &fixtures["positive"];
+
+        let redeem: RunnerRequestEnvelope<EnrollmentRedeemPayload> =
+            serde_json::from_value(positive["redeem_request"].clone())
+                .expect("redeem_request 必须匹配 wire DTO");
+        assert_eq!(redeem.message_type, "runner.enrollment.redeem");
+        assert_eq!(redeem.schema_version, 1);
+
+        let redeem_result: EnrollmentRedeemResult =
+            serde_json::from_value(positive["redeem_result_201"].clone())
+                .expect("redeem_result_201 必须匹配 wire DTO");
+        assert!(!redeem_result.replay);
+
+        let rotation: RunnerRequestEnvelope<KeyRotationPayload> =
+            serde_json::from_value(positive["rotation_request"].clone())
+                .expect("rotation_request 必须匹配 wire DTO");
+        assert_eq!(rotation.message_type, "runner.key.rotation");
+
+        let challenge: AuthChallengeResult =
+            serde_json::from_value(positive["challenge_result"].clone())
+                .expect("challenge_result 必须匹配 wire DTO");
+        assert_eq!(challenge.envelope.purpose, ChallengePurpose::Authenticate);
+
+        // fixture 的 canonical_transcript 是该 envelope 的 Runner 侧
+        // proof transcript 的 JCS 字节；authority 为 fixture 样本值。
+        let transcript = auth_transcript(&challenge.envelope, "sem.internal:8080", None);
+        let canonical = crate::canonical::canonical_json(&transcript).expect("canonical");
+        assert_eq!(
+            String::from_utf8(canonical).unwrap(),
+            challenge.canonical_transcript,
+            "fixture canonical transcript 必须与 Rust 规范化逐字节一致"
+        );
+
+        // schema 声明 state-changing payload 拒绝未声明字段：Rust 解析必须
+        // 同样严格（信封层与 payload 层）。
+        let mut payload_extra = positive["redeem_request"].clone();
+        payload_extra["payload"]["unexpected"] = serde_json::json!(true);
+        assert!(
+            serde_json::from_value::<RunnerRequestEnvelope<EnrollmentRedeemPayload>>(payload_extra)
+                .is_err(),
+            "未声明的 payload 字段必须被拒绝"
+        );
+        let mut envelope_extra = positive["rotation_request"].clone();
+        envelope_extra["unexpected_top_level"] = serde_json::json!(1);
+        assert!(
+            serde_json::from_value::<RunnerRequestEnvelope<KeyRotationPayload>>(envelope_extra)
+                .is_err(),
+            "未声明的信封字段必须被拒绝"
         );
     }
 }

@@ -518,3 +518,64 @@ if (crypto.createHash("sha256").update(absentCorrelationJcs, "utf8").digest("hex
 }
 console.log("callback-idempotency-ok: event_type/occurred_at mutations change envelope hash; member order does not");
 
+
+// ---------------------------------------------------------------------------
+// Runner Identity V1 cross-language vectors (SEM-RUNNER-IDENTITY-HTTP-CRYPTO-V1).
+// Independent Node verification: JCS canonical-form round trip, Ed25519
+// signature verification against the committed public key, deterministic
+// re-signature from the TEST-ONLY seed, and public-key/seed consistency.
+// ---------------------------------------------------------------------------
+const runnerVectors = JSON.parse(
+  fs.readFileSync("tests/protocol/fixtures/runner-identity-crypto-v1.json", "utf8"),
+);
+
+function runnerKeyPair(entry) {
+  const seed = Buffer.from(entry.private_seed_hex_test_only, "hex");
+  const privateDerPrefix = Buffer.from("302e020100300506032b657004220420", "hex");
+  const privateKey = crypto.createPrivateKey({
+    key: Buffer.concat([privateDerPrefix, seed]),
+    format: "der",
+    type: "pkcs8",
+  });
+  const publicRaw = Buffer.from(entry.public_key_base64, "base64");
+  const publicDerPrefix = Buffer.from("302a300506032b6570032100", "hex");
+  const publicKey = crypto.createPublicKey({
+    key: Buffer.concat([publicDerPrefix, publicRaw]),
+    format: "der",
+    type: "spki",
+  });
+  return { privateKey, publicKey };
+}
+
+for (const [name, entry] of Object.entries(runnerVectors.keys)) {
+  const { privateKey, publicKey } = runnerKeyPair(entry);
+  const derivedPublic = publicKey.export({ format: "der", type: "spki" }).subarray(12);
+  if (!derivedPublic.equals(Buffer.from(entry.public_key_base64, "base64"))) {
+    throw new Error(`Runner vector key ${name}: public key does not derive from TEST-ONLY seed`);
+  }
+  runnerVectors[`${name}#keys`] = { privateKey, publicKey };
+}
+
+let verifiedRunnerVectors = 0;
+for (const [name, vector] of Object.entries(runnerVectors.vectors)) {
+  // 1. canonical_utf8 must be the exact JCS canonical form (parse -> JCS round trip).
+  const transcript = JSON.parse(vector.canonical_utf8);
+  if (jcs(transcript) !== vector.canonical_utf8) {
+    throw new Error(`Runner vector ${name}: canonical_utf8 is not the JCS canonical form`);
+  }
+  // 2. domain prefix + canonical bytes must verify against the committed signature.
+  const prefix = Buffer.from(vector.domain_prefix_utf8, "ascii");
+  const message = Buffer.concat([prefix, Buffer.from(vector.canonical_utf8, "utf8")]);
+  const keyOwner = name.startsWith("runner_") ? "runner" : "sem_service";
+  const { privateKey, publicKey } = runnerVectors[`${keyOwner}#keys`];
+  const signature = Buffer.from(vector.signature_base64, "base64");
+  if (!crypto.verify(null, message, publicKey, signature)) {
+    throw new Error(`Runner vector ${name}: Ed25519 verification failed`);
+  }
+  // 3. Deterministic Ed25519: re-signing from the seed must reproduce the signature.
+  if (!crypto.sign(null, message, privateKey).equals(signature)) {
+    throw new Error(`Runner vector ${name}: deterministic re-signature differs`);
+  }
+  verifiedRunnerVectors += 1;
+}
+console.log(`runner-identity-crypto-vectors-ok: ${verifiedRunnerVectors} vectors (JCS round trip + Ed25519 verify + deterministic re-sign)`);

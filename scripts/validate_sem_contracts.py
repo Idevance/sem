@@ -4,6 +4,7 @@
 This is documentation-contract validation only; it does not run SEM or AI-PM.
 """
 from pathlib import Path
+import json
 import sys
 import re
 import yaml
@@ -308,3 +309,86 @@ if not any(
 print("openapi-ok: release path, shared schema refs, tagged release, conditional 409, snapshot tombstone state")
 
 print(f"coverage-ok: {len(runner_types)} Runner WSS messages, {len(event_names)} SEM event payloads")
+
+# ---------------------------------------------------------------------------
+# Runner Identity V1（HTTP runner 通道）：schema、shape fixtures、
+# canonical transcript 独立复算、OpenAPI 路由一致性。
+# ---------------------------------------------------------------------------
+
+runner_identity = load("runner-identity-v1.schema.yaml")
+runner_identity_defs = runner_identity["components"]["schemas"]
+
+runner_fixtures_path = ROOT / "tests/protocol/fixtures/runner-identity-v1-fixtures.json"
+runner_fixtures = json.loads(runner_fixtures_path.read_text(encoding="utf-8"))
+positive = runner_fixtures["positive"]
+
+fixture_definition_map = {
+    "redeem_request": "RedeemRequest",
+    "redeem_result_201": "RedeemResult",
+    "challenge_result": "ChallengeResult",
+    "rotation_request": "RotationRequest",
+}
+if set(positive) != set(fixture_definition_map):
+    raise SystemExit(
+        "runner-identity-v1-fixtures.json positive keys changed without validation mapping: "
+        + ", ".join(sorted(set(positive) ^ set(fixture_definition_map)))
+    )
+for fixture_name, definition_name in fixture_definition_map.items():
+    Draft202012Validator(runner_identity_defs[definition_name]).validate(positive[fixture_name])
+    print(f"runner-identity-fixture-ok: {fixture_name} -> {definition_name}")
+
+# canonical transcript 独立复算（受限 JCS：ASCII 字符串 + 整数；
+# 与 Rust RFC 8785 实现对 ASCII/整数域等价）。
+challenge = positive["challenge_result"]
+transcript = json.loads(challenge["canonical_transcript"])
+envelope = challenge["envelope"]
+expected_fields = {"audience", "authority", "challenge_id", "computer_id", "runner_id",
+                   "key_version", "nonce", "issued_at", "expires_at", "purpose"}
+if set(transcript) != expected_fields:
+    raise SystemExit(
+        "challenge canonical_transcript field set drifted: "
+        + ", ".join(sorted(set(transcript) ^ expected_fields))
+    )
+for field in ("challenge_id", "computer_id", "runner_id", "key_version", "nonce",
+              "issued_at", "expires_at", "purpose"):
+    if transcript[field] != envelope[field]:
+        raise SystemExit(f"canonical_transcript.{field} must equal envelope.{field}")
+if transcript["audience"] != runner_fixtures["domains"]["audience"]:
+    raise SystemExit("canonical_transcript.audience must match domains.audience")
+recomputed = json.dumps(transcript, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+if recomputed != challenge["canonical_transcript"]:
+    raise SystemExit("canonical_transcript must be the restricted-JCS encoding of the transcript")
+print("runner-identity-canonical-transcript-ok: independent JCS recomputation matches fixture")
+
+# negative 表结构检查：每条必须带 case/expect_status/expect_error_code，
+# 且状态码为 4xx。
+for entry in runner_fixtures["negative"]:
+    missing = {"case", "expect_status", "expect_error_code"} - set(entry)
+    if missing:
+        raise SystemExit(f"negative fixture missing {missing}: {entry!r}")
+    # 4xx = 业务拒绝；5xx 仅允许显式 fail-closed（如 503 通道禁用）。
+    if not (400 <= entry["expect_status"] <= 599):
+        raise SystemExit(f"negative fixture status must be 4xx/5xx: {entry!r}")
+print(f"runner-identity-negative-ok: {len(runner_fixtures['negative'])} negative cases")
+
+# OpenAPI 与实现路由一致性（4 条 runner 通道路径）。
+runner_openapi_path = ROOT / "docs/protocol/openapi/runner-identity-v1-draft.yaml"
+runner_openapi = yaml.safe_load(runner_openapi_path.read_text(encoding="utf-8"))
+expected_paths = {
+    "/enrollments/redeem": "post",
+    "/auth/challenges": "post",
+    "/auth/verifications": "post",
+    "/keys/rotations": "post",
+}
+actual_paths = {
+    path: method
+    for path, operations in runner_openapi.get("paths", {}).items()
+    for method in operations
+    if isinstance(operations, dict)
+}
+if actual_paths != expected_paths:
+    raise SystemExit(
+        "runner-identity OpenAPI paths must match the implemented router: "
+        + repr(actual_paths)
+    )
+print("runner-identity-openapi-ok: 4 paths match the implemented runner router")

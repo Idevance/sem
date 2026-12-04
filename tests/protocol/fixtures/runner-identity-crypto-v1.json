@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "profile": "SEM-RUNNER-IDENTITY-HTTP-CRYPTO-V1",
+  "warning": "Deterministic TEST-ONLY seeds and identifiers. Never use any private seed or key in production.",
+  "keys": {
+    "runner": {
+      "private_seed_hex_test_only": "4242424242424242424242424242424242424242424242424242424242424242",
+      "public_key_base64": "IVL40Zt5HSRFMkLhXy6rbLfP+ntqXtMAl5YOBpiB2xI="
+    },
+    "sem_service": {
+      "private_seed_hex_test_only": "2424242424242424242424242424242424242424242424242424242424242424",
+      "public_key_base64": "WJNmBKvaESvJSTNWnIL40MwN35Kj+DKfL0SPf0hKWUw="
+    },
+    "rotation_new_runner": {
+      "private_seed_hex_test_only": "3333333333333333333333333333333333333333333333333333333333333333",
+      "public_key_base64": "F8t5+ytBIPKx7GXkGY1uCLKOgT/rAeSkAIObheGAgM4="
+    }
+  },
+  "vectors": {
+    "runner_authenticate": {
+      "domain_prefix_utf8": "SEM-RUNNER-HTTP-AUTH-V1\n",
+      "canonical_utf8": "{\"audience\":\"sem-runner-channel-v1\",\"authority\":\"sem.example.net:8443\",\"challenge_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0011\",\"computer_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002\",\"expires_at\":1795608060,\"issued_at\":1795608000,\"key_version\":3,\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"purpose\":\"authenticate\",\"runner_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003\"}",
+      "signature_base64": "XF1bBLU4efTsNYVx8d9NUQtSs7at4Au+jRVS77ZJMDU8IZUDUAT8luLTZhTZ0BhQNCHr6zklPsXaeshnIK8tAQ=="
+    },
+    "runner_key_rotation": {
+      "domain_prefix_utf8": "SEM-RUNNER-HTTP-AUTH-V1\n",
+      "canonical_utf8": "{\"audience\":\"sem-runner-channel-v1\",\"authority\":\"sem.example.net:8443\",\"challenge_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0011\",\"computer_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002\",\"expires_at\":1795608060,\"issued_at\":1795608000,\"key_version\":3,\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"purpose\":\"key_rotation\",\"rotation\":{\"new_key_version\":4,\"new_public_key\":\"F8t5+ytBIPKx7GXkGY1uCLKOgT/rAeSkAIObheGAgM4=\",\"request_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0099\"},\"runner_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003\"}",
+      "signature_base64": "ine6gZyd4v6ueZMOVrnGnPsHBxHdbkENRc/ezy22J3v+Yp3uZ3pxfQ4ntqwIb+jj4ompOSOgf8j0JHLDCPqxAg=="
+    },
+    "sem_challenge_envelope_authenticate": {
+      "domain_prefix_utf8": "SEM-RUNNER-ASSERTION-V1\n",
+      "canonical_utf8": "{\"audience\":\"sem-runner-channel-v1\",\"authority\":\"sem.example.net:8443\",\"challenge_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0011\",\"computer_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002\",\"expires_at\":1795608060,\"issued_at\":1795608000,\"key_version\":3,\"kind\":\"challenge\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"purpose\":\"authenticate\",\"runner_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003\"}",
+      "signature_base64": "tU/nTsklse9I9hXoSxOociBmBOzEzoXPUNifBcZTBtyxo/WvfuimPZhTtkqWL50aVW9PqtUJPsXUs/L+0YyKCg=="
+    },
+    "sem_challenge_envelope_key_rotation": {
+      "domain_prefix_utf8": "SEM-RUNNER-ASSERTION-V1\n",
+      "canonical_utf8": "{\"audience\":\"sem-runner-channel-v1\",\"authority\":\"sem.example.net:8443\",\"challenge_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0011\",\"computer_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002\",\"expires_at\":1795608060,\"issued_at\":1795608000,\"key_version\":3,\"kind\":\"challenge\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"purpose\":\"key_rotation\",\"runner_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003\"}",
+      "signature_base64": "S6wOBtqZ1nle2uspX3x+cM8yQu+2Ef6nhagrzgv7SClBE2dJDMWQix6lxVAfyJ+GNFQKCLK0rR1Xd1JyDkwDCQ=="
+    },
+    "sem_identity_assertion": {
+      "domain_prefix_utf8": "SEM-RUNNER-ASSERTION-V1\n",
+      "canonical_utf8": "{\"assertion_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0022\",\"audience\":\"sem-identity-assertion-v1\",\"authenticated_at\":1795608001,\"computer_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002\",\"expires_at\":1795608301,\"key_version\":3,\"kind\":\"identity_assertion\",\"runner_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003\"}",
+      "signature_base64": "lYEdcX0s12h6V3RILJR+2JGNuXBI2xQLLqgUqtH05ZF2dt/pKQd/8GE9YUsR1+qpt02mnXXu38SUbwZpA6p/Dw=="
+    }
+  }
+}
