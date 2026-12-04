@@ -43,7 +43,9 @@
   1. 同目录写唯一临时文件（`create_new`），完整写入 + flush；
   2. `hard_link(temp → final)`：目标已存在则失败（并发第二个实例输家）→ 输家删除自己的临时文件后**读取既有文件**加载（保证两实例同身份）；
   3. 删除临时文件。
-  - 平台限制：目录 fsync 无可移植 API，不承诺掉电级 durability（记录为已知限制）；Unix 下文件权限 0600（`PermissionsExt`），Windows 继承用户 profile ACL（记录为已知限制）。
+  - Unix：临时文件创建时通过 `OpenOptionsExt::mode(0o600)` 设置权限；加载既有文件时拒绝 symlink、非普通文件、非 0600 文件权限及 group/other 可写父目录；权限不安全时 fail-closed，不自动 chmod 或重写。
+  - Windows ACL 显式验证尚未实现；Windows 部署必须由管理员配置并验证仅 SEM 服务身份和批准的管理员可访问密钥文件。不能把 Unix mode 检查视为 Windows ACL 控制。
+  - 目录 fsync 无可移植 API，不承诺掉电级 durability（记录为已知限制）。
 - 后续启动：读取并解析；格式错、配对校验失败（私钥推导公钥 ≠ 文件内公钥）、权限错误 → **fail-closed 启动失败**，绝不静默再生成。
 - `Debug`/日志红线：私钥字节不进 `Debug`、tracing、错误信息（测试覆盖）。
 - 多实例：V1 单实例约束——两个 SEM 实例共享同一 `SEM_SERVICE_KEY_PATH` 时同身份，但 V1 不声明 HA 支持。
