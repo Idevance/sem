@@ -113,7 +113,20 @@ Controls required:
 7. Conduct independent security review against the remediated implementation.
 8. Only then propose protocol freeze and production enablement.
 
-Remediation status (2026-12-04): item 1 addressed in code and tests (replay timestamps, retry convergence, recovery quiescence gate + evidence attribution); item 2 implemented as an enforced token gate with a deployment-verification checklist, real ingress topology still unverified; item 3 Unix-enforced, Windows ACL explicitly not enforced; item 4 **deferred to SEM 2.0 by owner decision** (rate limiting), cleanup still open; item 5 database-level audit append-only implemented with runtime-role tests, redaction contract documented; item 6 open; items 7–8 not performed. See the per-finding table in `RUNNER-IDENTITY-PROTOCOL-REVIEW.md` §6.
+Remediation status (2026-12-04, updated after the R2 round):
+
+1. **Done in code and tests** (PRs #14/#15; R2 additions `e2d04ac`): replay timestamps, retry convergence, recovery quiescence gate + evidence attribution rewritten as SEM-observed facts vs. unverified operator references; `RIV1-P1-03` remains OPEN as a bounded P1 (no independent isolation evidence source exists in V1; future integration point is the SEM execution state machine, post-2.0 scope).
+2. **Owner decision changed the plan (2026-12-04)**: transport-security implementation (in-process TLS/HTTPS, fronting TLS ingress and its deployment rehearsal) is **deferred until after SEM 2.0** (`AGENTS.md` rule 2, PR #19). The existing token gate + declared https mode stays; the authority boundary (`SEM_RUNNER_PUBLIC_AUTHORITY`, byte-identical Host, `AUTHORITY_MISMATCH`/`AUTHORITY_NOT_CONFIGURED`, forwarded headers never read) IS implemented and tested (PR #16, IR-05). Real ingress topology: not built, not verified — must not be claimed.
+3. **Unix enforced**; **Windows ACL explicitly not runtime-enforced** — deployment prerequisite with a verification script (`scripts/verify-service-key-acl.ps1`, exercised on real Windows; aid, not enforcement). R2 additions (PR #17, IR-03): `service-key show`/`generate`, `SEM_SERVICE_KEY_MUST_EXIST` fail-closed redeployment, trust-bootstrap runbook; anchor rotation remains design-only.
+4. **Deferred to SEM 2.0 by owner decision** (rate limiting). Expired-challenge retention evaluated in R2: V1 retains expired rows (correctness-safe); `expires_at`-indexed sweeper recommended for 2.0.
+5. **Hardened (PR #18, IR-01, migration 0005)**: in-database boundary convergence + verification for dirty/pre-existing `sem_app`, fail-closed rollback with remediation hints, protective triggers ALWAYS-restored, read-only migration-ledger startup verification, `SEM_RUNTIME_ROLE_POLICY=restricted`, `admin identity runtime-role verify`; real-login test serves the runner channel as `sem_app`. Redaction contract documented.
+6. **Substantially done (PR #17 runbook)**: first deploy / redeploy / key loss / no-TOFU distribution / pinning semantics documented with implemented tooling; dual-trust-anchor rotation is design-only until client trust sets exist (Runner repositories).
+7. **Not performed.** This tracking document is not a sign-off.
+8. **Not proposed.** Production enablement remains blocked.
+
+See the per-finding tables in `RUNNER-IDENTITY-PROTOCOL-REVIEW.md` §4/§6 and the R2
+status-level table (§6.1) — every item there is at most "CI verified"; nothing is
+"independently reviewed", "deployment verified" or "production approved".
 
 ## 5. Production gate
 
