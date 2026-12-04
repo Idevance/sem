@@ -80,6 +80,17 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    let trusted_ingress_token = if mode == sem_infrastructure::identity::ChannelMode::Https {
+        let token = env::var("SEM_RUNNER_TRUSTED_INGRESS_TOKEN")
+            .map_err(|_| "SEM_RUNNER_TRUSTED_INGRESS_TOKEN is required when SEM_RUNNER_CHANNEL_MODE=https")?;
+        if token.as_bytes().len() < 32 {
+            return Err("SEM_RUNNER_TRUSTED_INGRESS_TOKEN must contain at least 32 bytes".into());
+        }
+        Some(token)
+    } else {
+        None
+    };
+
     let ports = Arc::new(sem_application::identity_ports::IdentityPorts {
         clock: Arc::new(sem_infrastructure::identity::crypto::SystemClock),
         ids: Arc::new(sem_infrastructure::identity::crypto::OsIdGenerator),
@@ -90,7 +101,12 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             sem_infrastructure::identity::crypto::ServiceKeySignerAdapter::new(service_key),
         ),
     });
-    let runner_state = sem_infrastructure::identity::RunnerChannelState { mode, ports, pool };
+    let runner_state = sem_infrastructure::identity::RunnerChannelState {
+        mode,
+        trusted_ingress_token,
+        ports,
+        pool,
+    };
 
     sem_infrastructure::http::serve(bind_addr, Arc::new(state), Arc::new(runner_state)).await?;
     Ok(())
