@@ -113,6 +113,8 @@ Controls required:
 7. Conduct independent security review against the remediated implementation.
 8. Only then propose protocol freeze and production enablement.
 
+Remediation status (2026-12-04): item 1 addressed in code and tests (replay timestamps, retry convergence, recovery quiescence gate + evidence attribution); item 2 implemented as an enforced token gate with a deployment-verification checklist, real ingress topology still unverified; item 3 Unix-enforced, Windows ACL explicitly not enforced; item 4 **deferred to SEM 2.0 by owner decision** (rate limiting), cleanup still open; item 5 database-level audit append-only implemented with runtime-role tests, redaction contract documented; item 6 open; items 7–8 not performed. See the per-finding table in `RUNNER-IDENTITY-PROTOCOL-REVIEW.md` §6.
+
 ## 5. Production gate
 
 Production enablement is blocked while any P1 finding remains open. P2 findings require either closure or a documented, owner-approved compensating control. A successful Rust test suite, C# test suite, or CI run does not by itself establish production security.

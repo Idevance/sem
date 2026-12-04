@@ -213,31 +213,39 @@ Document and test body redaction/no-body logging for the enrollment endpoint acr
 
 | Gate | Required evidence | Status |
 |---|---|---|
-| Wire contract consistency | One canonical endpoint/DTO/error contract; route and schema tests | Open |
-| Transcript correctness | Correct DTO comments; all signed bytes and signatures verified from shared fixture in Rust and C# | Open |
-| Idempotency | Original timestamps persisted; altered payload/authority/signature tests | Open |
-| Transport boundary | Documented and tested non-bypassable TLS ingress/backend topology | Open |
-| Key custody | Unix mode-at-create + existing mode validation; Windows ACL validation | Open |
-| Recovery safety | Identity recovery cannot release execution; independent isolation evidence required | Open |
-| Abuse controls | Challenge rate limits, retention cleanup, ingress/body logging redaction | Open |
-| Trust bootstrap | Authenticated service-key distribution and rollover procedure | Open |
-| Audit integrity | Runtime DB role cannot update/delete audit records | Open |
-| Independent security review | Separate security reviewer sign-off after remediation | Open |
+| Wire contract consistency | One canonical endpoint/DTO/error contract; route and schema tests | **Addressed in-repo** (2026-12-04): schema/fixture shape validation + OpenAPI 4-path check + 25 error codes cross-checked in `scripts/validate_sem_contracts.py`; C# harness still external |
+| Transcript correctness | Correct DTO comments; all signed bytes and signatures verified from shared fixture in Rust and C# | **Addressed (Rust)**: stale `sem_challenge_envelope_key_rotation` signature corrected; Rust test verifies exact bytes + deterministic signatures + fixture canonical transcript; C# side external |
+| Idempotency | Original timestamps persisted; altered payload/authority/signature tests | **Addressed**: microsecond-normalized timestamps; fingerprint binds authority+signature; concurrent identical retries converge to replay; conflict tests added |
+| Transport boundary | Documented and tested non-bypassable TLS ingress/backend topology | **Implemented + documented, deployment verification PENDING** (`docs/integration/runner-identity-trusted-ingress-deployment-verification.md`) |
+| Key custody | Unix mode-at-create + existing mode validation; Windows ACL validation | **Unix enforced** (0600 at create, symlink/regular-file/permissions/parent-dir checks, no chmod); **Windows ACL NOT enforced** — documented deployment prerequisite |
+| Recovery safety | Identity recovery cannot release execution; independent isolation evidence required | **Addressed as far as SEM-side state allows**: fail-closed 900s quiescence window from SEM-observed authentication history; accepted-execution snapshot in audit; recovery never releases slots; external isolation evidence remains operator-provided and explicitly marked unverified |
+| Abuse controls | Challenge rate limits, retention cleanup, ingress/body logging redaction | **Deferred scope**: rate limiting deferred to SEM 2.0 by owner decision; logging-redaction contract documented in deployment verification; retention cleanup still open |
+| Trust bootstrap | Authenticated service-key distribution and rollover procedure | Open (operational runbook, out of code scope) |
+| Audit integrity | Runtime DB role cannot update/delete audit records | **Addressed**: DB triggers reject UPDATE/DELETE/TRUNCATE; `sem_app` role has INSERT/SELECT only and no DDL; verified with real-database `SET ROLE` tests; owner-bypass limitation documented |
+| Independent security review | Separate security reviewer sign-off after remediation | **Not performed** — this tracking document is not a sign-off |
 
 ## 6. Remediation tracking (2026-12-04)
 
-The following stacked Draft PRs have been opened after this review:
+The following stacked Draft PRs were opened after this review:
 
 | Finding | Remediation PR | Current disposition |
 |---|---|---|
-| RIV1-P1-01 exact replay timestamps | [PR #14](https://github.com/luqizheng/smark-sem/pull/14) | Code + migration + integration assertions added; awaiting full CI |
-| RIV1-P1-02 TLS ingress bypass | [PR #16](https://github.com/luqizheng/smark-sem/pull/16) | Trusted ingress token gate added; deployment still must restrict backend network access and configure TLS ingress correctly; awaiting validation |
-| RIV1-P1-03 lost-key recovery isolation | [PR #15](https://github.com/luqizheng/smark-sem/pull/15) | Required evidence references and audit capture added; **partial mitigation only**. SEM does not independently verify process/host isolation or execution-ledger reconciliation |
-| RIV1-P2-04 rotation idempotency fingerprint | [PR #14](https://github.com/luqizheng/smark-sem/pull/14) | Authority and signature bytes added to fingerprint; awaiting CI |
+| RIV1-P1-01 exact replay timestamps | [PR #14](https://github.com/luqizheng/smark-sem/pull/14) | **Fixed**: `IdentityPorts::db_now` truncates to Postgres microsecond resolution; first response == persisted == replay byte-identically. Verified by `redeem_happy_path_and_replay`, `rotation_swaps_keys_atomically`, and concurrent-identical-retry tests |
+| RIV1-P1-02 TLS ingress bypass | [PR #16](https://github.com/luqizheng/smark-sem/pull/16) | **Gate implemented and tested** (disabled / 未配置 / 弱令牌 / 缺失 / 错误 / 正确令牌 matrix; constant-time compare; ≥32B enforced at startup and in-gate); deployment network isolation + header stripping remain deployment verification items, explicitly not claimed as verified |
+| RIV1-P1-03 lost-key recovery isolation | [PR #15](https://github.com/luqizheng/smark-sem/pull/15) | **Hardened**: SEM-verifiable quiescence gate (900s, fail-closed, no bypass), accepted-execution ledger snapshot, audit separates `sem_observed` (trusted) from `operator_evidence` (`operator_evidence_independently_verified=false`). External process/host isolation evidence is still operator-asserted by design; SEM does not claim to verify it |
+| RIV1-P1-04 challenge DTO comment | PR #10 (1ea052f, propagated) | **Fixed**: DTO comment and protocol guide state that `sem_service.signature` covers the challenge-envelope transcript (`kind=challenge`), not the returned `canonical_transcript` |
+| RIV1-P1-06 invalid Ed25519 vector | [PR #12](https://github.com/luqizheng/smark-sem/pull/12) | **Fixed**: stale `sem_challenge_envelope_key_rotation` signature recomputed from the TEST-ONLY seed and verified independently; schema base64 pattern corrected (`{86}==`), fixture placeholders repaired |
+| RIV1-P1-05 service-key provisioning/rollover | — | Open: operational runbook (deployment scope) |
+| RIV1-P2-01 challenge rate limiting | — | **Deferred to SEM 2.0 by owner decision**; not a V1 release blocker |
+| RIV1-P2-02 authority canonicalization / ingress | [PR #16](https://github.com/luqizheng/smark-sem/pull/16) | Ingress gate implemented; canonical-authority allowlist remains a deployment/ingress configuration contract |
+| RIV1-P2-03 service key file permissions | [PR #17](https://github.com/luqizheng/smark-sem/pull/17) | **Fixed**: 0600 at creation, existing-mode/symlink/regular-file/parent-dir validation, fail-closed without auto-chmod; Windows ACL limitation declared |
+| RIV1-P2-04 rotation idempotency fingerprint | [PR #14](https://github.com/luqizheng/smark-sem/pull/14) | **Fixed**: authority + proof bytes bound; same request_id with different authority → PAYLOAD_CONFLICT (tested) |
+| RIV1-P2-05 audit append-only is application-level only | [PR #18](https://github.com/luqizheng/smark-sem/pull/18) | **Fixed**: DB triggers reject UPDATE/DELETE/TRUNCATE for any role; runtime role boundary (`sem_app`, non-owner, INSERT/SELECT only) verified with real-DB `SET ROLE` tests; table-owner DISABLE-trigger residual risk documented and tested as a known limitation |
+| RIV1-P2-06 enrollment code in request body / logging contract | [PR #16](https://github.com/luqizheng/smark-sem/pull/16) | Logging-redaction and no-body-logging requirements captured in the deployment verification checklist; protocol shape unchanged in V1 |
 
-These PRs are stacked on the PR #10 implementation branch and remain Draft. They do not close the findings until CI, code review, and deployment evidence are available. RIV1-P1-03 remains open until the execution-control layer can validate independent isolation evidence and reconcile execution state. RIV1-P1-02 remains open until a production-like ingress deployment proves that direct backend access is blocked and the proxy strips client-supplied marker headers.
+These PRs are stacked on the PR #10 implementation branch and remain Draft. A finding is not closed by the mere existence of a fix; closure requires CI evidence, code review, and (for deployment items) real-environment verification. RIV1-P1-02 keeps its deployment-verification dependency. RIV1-P1-03 remains bounded by what SEM can independently observe. RIV1-P1-05 (trust bootstrap runbook) and the rate-limiting scope (SEM 2.0) stay open.
 
-No finding is considered closed solely because a remediation PR exists.
+No finding is considered closed solely because a remediation PR exists. Production enablement remains blocked until the P1 deployment/runbook items are verified in a production-like environment and an independent security review is completed.
 
 ## 5. Recommendation
 
