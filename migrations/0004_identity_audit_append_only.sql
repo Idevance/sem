@@ -35,12 +35,20 @@ CREATE TRIGGER identity_audit_event_no_truncate
     BEFORE TRUNCATE ON identity_audit_event
     FOR EACH STATEMENT EXECUTE FUNCTION sem_block_audit_mutation();
 
--- 运行时角色（集群级对象）：advisory 事务锁串行化并发创建，幂等。
-SELECT pg_advisory_xact_lock(hashtext('sem:role:sem_app'));
+-- 运行时角色（集群级对象，pg_roles 跨库共享）。
+-- 注意：advisory lock 是库级作用域，无法在"并发对多个数据库执行迁移"
+-- 时串行化集群级 CREATE ROLE；因此以 duplicate_object 异常处理跨库
+-- 创建竞态（先到者创建，后到者忽略），同库内仍保持幂等。
+-- 迁移连接需具备 CREATEROLE，或由部署侧预创建 sem_app。
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sem_app') THEN
-        CREATE ROLE sem_app LOGIN;
+        BEGIN
+            CREATE ROLE sem_app LOGIN;
+        EXCEPTION WHEN duplicate_object THEN
+            -- 并发迁移已在另一数据库（或另一会话）创建该角色。
+            NULL;
+        END;
     END IF;
 END
 $$;
