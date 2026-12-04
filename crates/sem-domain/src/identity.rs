@@ -139,6 +139,11 @@ pub const ENROLLMENT_TTL_DEFAULT_SECONDS: i64 = 600;
 pub const ENROLLMENT_TTL_MIN_SECONDS: i64 = 60;
 pub const ENROLLMENT_TTL_MAX_SECONDS: i64 = 3600;
 
+/// 丢钥恢复的静默窗口（秒）：runner 最近一次认证必须早于该窗口才允许
+/// 恢复（SEM 自身可验证的隔离前置条件）。窗口内有过认证说明旧进程可能
+/// 仍持有旧密钥提交请求，恢复会 fail-closed；不提供绕过开关。
+pub const RECOVERY_QUIESCE_SECONDS: i64 = 900;
+
 pub fn clamp_enrollment_ttl(ttl: Option<i64>) -> Result<i64, IdentityError> {
     let ttl = ttl.unwrap_or(ENROLLMENT_TTL_DEFAULT_SECONDS);
     if (ENROLLMENT_TTL_MIN_SECONDS..=ENROLLMENT_TTL_MAX_SECONDS).contains(&ttl) {
