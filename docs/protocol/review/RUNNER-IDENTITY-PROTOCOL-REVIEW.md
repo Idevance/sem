@@ -224,6 +224,21 @@ Document and test body redaction/no-body logging for the enrollment endpoint acr
 | Audit integrity | Runtime DB role cannot update/delete audit records | Open |
 | Independent security review | Separate security reviewer sign-off after remediation | Open |
 
+## 6. Remediation tracking (2026-12-04)
+
+The following stacked Draft PRs have been opened after this review:
+
+| Finding | Remediation PR | Current disposition |
+|---|---|---|
+| RIV1-P1-01 exact replay timestamps | [PR #14](https://github.com/luqizheng/smark-sem/pull/14) | Code + migration + integration assertions added; awaiting full CI |
+| RIV1-P1-02 TLS ingress bypass | [PR #16](https://github.com/luqizheng/smark-sem/pull/16) | Trusted ingress token gate added; deployment still must restrict backend network access and configure TLS ingress correctly; awaiting validation |
+| RIV1-P1-03 lost-key recovery isolation | [PR #15](https://github.com/luqizheng/smark-sem/pull/15) | Required evidence references and audit capture added; **partial mitigation only**. SEM does not independently verify process/host isolation or execution-ledger reconciliation |
+| RIV1-P2-04 rotation idempotency fingerprint | [PR #14](https://github.com/luqizheng/smark-sem/pull/14) | Authority and signature bytes added to fingerprint; awaiting CI |
+
+These PRs are stacked on the PR #10 implementation branch and remain Draft. They do not close the findings until CI, code review, and deployment evidence are available. RIV1-P1-03 remains open until the execution-control layer can validate independent isolation evidence and reconcile execution state. RIV1-P1-02 remains open until a production-like ingress deployment proves that direct backend access is blocked and the proxy strips client-supplied marker headers.
+
+No finding is considered closed solely because a remediation PR exists.
+
 ## 5. Recommendation
 
 - Keep PR #10, #11 and #12 Draft.
