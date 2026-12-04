@@ -122,6 +122,8 @@ No final algorithm suite is approved by this document. SC-02 must compare mainta
 
 ## 7. Identity binding and trust bootstrap
 
+> **Historical pre-R3/R4 baseline:** open bootstrap questions in this section are superseded by §§16.2 and 17.1. The current proposal is the administrator-delivered signed bundle plus pinned-key challenge-response redeem.
+
 The authenticated transcript must bind at minimum:
 
 - protocol name and major/minor version;
@@ -221,7 +223,7 @@ The existing Runner rotation implementation must be independently checked for ne
 The owner explicitly requires that the first enrollment not use this post-enrollment bilateral rotation protocol. Existing Enrollment remains the bootstrap authority, but SC-01 must specify exactly how the initial per-Runner SEM public key is authenticated and delivered/pinned, and how the initial Runner public key is bound to that SEM key record. The bootstrap must not trust a public key merely because it arrived over the same unauthenticated TCP connection. Any enrollment credential sent over an untrusted network must be protected by a separately trusted mechanism.
 
 
-## 15. SC-01-R2 main-branch baseline audit (2026-12-04)
+## 15. SC-01-R2 main-branch baseline audit (2026-12-04; HISTORICAL SNAPSHOT — NOT CURRENT SEQUENCING)
 
 This section records a source-level comparison against the current main baseline reviewed for SC-01-R2. It is an audit observation, not an assertion that the implementation has been changed.
 
@@ -333,3 +335,44 @@ The protocol must not leave revocation timing undefined. Proposed V1 acceptance 
 R3-01 through R3-05 are now addressed as normative design proposals in this addendum and the corresponding protocol, threat-model, and acceptance addenda. They remain subject to independent review; no claim of implementation or verification is made. R3-06 historical sequencing notes are retained as dated R2 observations and corrected by the R3 synchronization record.
 
 The current repository rule still defers transport-security implementation until after SEM 2.0. This addendum does not amend that rule or authorize SC-02. A roadmap amendment requires an explicit owner decision and corresponding updates to the governing `AGENTS.md` and `plan.md` records.
+
+## 17. SC-01-R4-FIX — enrollment redemption and revocation contract (2026-12-04)
+
+This addendum supersedes any earlier statement in §§7, 8, and 14.2 that first-enrollment transport selection remains open. The selected V1 bootstrap remains the administrator-delivered signed provisioning bundle. This addendum closes the transport question for redeeming that bundle; it does not select or freeze the later full Secure Channel handshake.
+
+### 17.1 Redeem transport: pinned-key authenticated challenge-response
+
+The Runner MUST NOT transmit the one-time enrollment authorization as a bearer value, in plaintext or inside an unauthenticated HTTP request. V1 redemption uses a narrowly scoped bootstrap challenge-response over TCP, authenticated by the exact per-Runner SEM public key already pinned from the trusted provisioning bundle.
+
+1. The Runner opens a TCP connection to the bundle's exact endpoint authority and sends a bootstrap hello containing the protocol/profile identifier, bundle ID, request ID, exact ComputerId/RunnerId, Runner public-key fingerprint, and a fresh CSPRNG client nonce. It sends no enrollment authorization secret.
+2. SEM resolves the exact pending relationship and replies with a challenge containing the same binding tuple, a fresh CSPRNG server nonce, challenge ID, expiry, and the SEM per-Runner key ID/version. SEM signs a domain-separated canonical challenge transcript with that per-Runner SEM identity key.
+3. Runner verifies the SEM signature against the pinned per-Runner SEM public key and checks every binding field, endpoint/audience, nonce, expiry, and bundle/request ID. It MUST abort on mismatch and MUST NOT disclose an authorization proof before this verification.
+4. Runner derives a one-time proof key from the high-entropy authorization secret using HKDF-SHA-256 with a bundle-specific salt and a fixed, domain-separated protocol label. Runner then sends (a) an Ed25519 signature proving possession of the enrolled Runner private key over the complete canonical challenge transcript and (b) an HMAC-SHA-256 proof over that same transcript using the derived proof key. The authorization secret and derived proof key are never transmitted.
+5. SEM verifies the Runner signature, HMAC proof, pending authorization, exact relationship/key binding, challenge freshness and unused status. It atomically consumes the one-time authorization and challenge ID with the enrollment state transition. Concurrent or repeated redemption cannot create a second enrollment.
+6. SEM returns a non-secret signed result bound to the request/challenge and resulting identity versions. Runner verifies it before recording the enrollment as complete.
+
+The server stores only the verifier material required to validate the HMAC proof (derived proof key), protected as an enrollment secret; it MUST NOT store or log the raw authorization secret. The authorization secret MUST be generated with at least 256 bits of CSPRNG entropy, short-lived, single-use, relationship- and Runner-key-bound, and rate-limited. The HMAC proof is challenge-bound and is not a reusable bearer credential. Challenge IDs and authorization consumption require durable atomic replay protection.
+
+This bootstrap exchange provides SEM authentication and enrollment authorization integrity; it does NOT provide confidentiality for arbitrary application data and MUST carry no task payloads or reusable secrets. The signed bundle and pinned SEM key prevent an active network attacker from substituting SEM. A transparent relay can at most forward the exact authenticated exchange; it cannot change the relationship, key, audience, endpoint, or authorization context. Network blocking remains a denial-of-service risk. After redemption, all sensitive business traffic MUST use the separately reviewed Secure Channel; there is no plaintext fallback.
+
+This challenge-response construction is a proposed protocol contract, not an invitation to invent ad hoc cryptography in code. Before implementation, the canonical encoding, domain-separation labels, HKDF inputs, HMAC input, signature input, nonce sizes, challenge expiry, atomic-consumption semantics, and Rust/C# test vectors MUST be independently reviewed and frozen. If that review rejects this construction, the alternative MUST preserve the same invariants: no bearer authorization transmission, prior SEM authentication from the trusted bundle, Runner PoP, audience/relationship binding, and atomic replay-resistant consumption.
+
+### 17.2 Revocation lease and bounded session fencing
+
+The proposed five-second target is narrowed to a measurable session-authority SLO: from durable revocation commit, every session using the revoked key MUST be unable to admit a new command and MUST be closed or fenced within five seconds. This is not a promise to forcibly terminate arbitrary operating-system processes or undo external side effects from work already admitted.
+
+- A session is valid only while holding an authority lease issued by SEM for its exact ComputerId/RunnerId, key IDs/versions, and session generation. A lease's maximum validity MUST be no greater than five seconds; implementations may use a shorter interval.
+- Lease expiry is evaluated using a monotonic clock. Wall-clock rollback, process pause, reconnect, or a network partition MUST NOT extend an already issued lease.
+- Before admitting each new command, Runner and SEM command-admission paths MUST verify that the session lease is unexpired and that its identity versions/generation are current. Expired or unverifiable authority is fail-closed: reject new command admission and close/fence the session.
+- Revocation durably increments the authoritative generation before acknowledgement and prevents further lease renewal for the revoked generation. Event fan-out accelerates closure but is not the correctness mechanism; lease expiry is the bounded fallback when events are delayed or lost.
+- A reconnect MUST perform a fresh handshake and obtain a lease for the current generation. A stale session cannot renew itself or resume authority.
+- Commands already admitted before revocation follow the existing execution-ownership and fencing contract. This five-second session SLO does not assert process kill or cancellation of arbitrary side effects. The implementation must separately prove that reconnect cannot duplicate an admitted command and must define whether/how an in-flight command is cancelled, drained, or allowed to finish. If existing execution ownership cannot fence that work safely, protocol freeze is blocked until the execution contract is amended.
+- Tests MUST measure the revocation-commit-to-command-admission-denial bound under partition, lost event, process pause/restart, concurrent reconnect, lease renewal race, and command admission race.
+
+The five-second SLO remains **proposed and requires explicit owner approval**. It MUST NOT be described as achieved until implementation tests demonstrate the bound on supported SEM/Runner deployments.
+
+### 17.3 Historical text and decision boundaries
+
+Earlier bootstrap descriptions in §§7, 8, and 14.2 are pre-R3/R4 design history wherever they say the first-contact transport is undecided; §16.2 and this §17.1 are the current selected proposal. Earlier sequencing observations in §15.4 remain historical snapshots, not current branch instructions. The D-04 issuer/subordinate hierarchy still requires a separate reviewed D-04 decision amendment before protocol freeze.
+
+No wire profile, algorithm suite, full channel handshake, implementation, migration, or roadmap change is authorized by this addendum.
