@@ -69,3 +69,40 @@
 - [ ] Version the Runner rotation contract and require both old-key authorization and new-key proof-of-possession; verify the same for SEM-key rotation.
 - [ ] Add cross-Runner substitution, missing-new-PoP, invalid-new-PoP, replay, concurrency, and recovery negative tests.
 - [ ] Complete the documented V1.0 foundation PR merge prerequisite before rebasing PR #20; then re-audit the complete diff and CI at the new HEAD.
+
+
+## F. SC-01-R3 trust bootstrap and identity hierarchy gates
+
+- [ ] D-04 service identity is explicitly defined as the SEM deployment trust root/issuer for subordinate per-Runner channel identities; no competing implicit trust root remains.
+- [ ] A separately reviewed D-04 amendment defines the issuer/subordinate identity relationship, binding statement format, canonical signed bytes, validity and revocation semantics.
+- [ ] Every per-Runner SEM binding is signed by the D-04 service identity and binds issuer, audience, exact ComputerId/RunnerId, SEM public key, key ID/version, purpose, validity and unique binding ID.
+- [ ] V1 first enrollment uses an administrator-delivered signed provisioning bundle; no unauthenticated TCP TOFU is permitted.
+- [ ] Runner Ed25519 private key is generated locally and never included in the enrollment request or provisioning bundle.
+- [ ] Bundle binds the exact Runner public-key fingerprint, ComputerId/RunnerId, SEM audience/endpoint, per-Runner SEM public key binding, service-root fingerprint, unique request/bundle ID, expiry and one-time authorization.
+- [ ] Runner verifies the service-root fingerprint through a trusted administrator delivery path and validates the entire bundle before sending enrollment authorization.
+- [ ] One-time authorization is short-lived, single-use, relationship- and Runner-key-bound, redacted from logs, rate-limited, and stored server-side as a verifier/hash where feasible.
+- [ ] Enrollment redemption proves possession of the Runner private key and atomically consumes the authorization.
+- [ ] Wrong issuer/root, signature, audience, endpoint, ComputerId/RunnerId, Runner-key fingerprint, expiry, replay, cancellation or PoP causes fail-closed rejection without activating identity state.
+- [ ] Bundle cancellation/reissue, Runner private-key loss before and after enrollment, SEM key loss, protected restore and explicit re-provisioning are specified and audited.
+- [ ] SEM never silently regenerates a per-Runner identity under an existing key ID/version and never falls back to a global channel signer.
+
+## G. SC-01-R3 rotation, revocation and compatibility gates
+
+- [ ] Existing HTTP V1 rotation DTOs and semantics remain unchanged.
+- [ ] New Runner rotation contract is separately versioned and requires old-key authorization plus new-key PoP.
+- [ ] SEM per-Runner key rotation requires old-key authorization, new-key PoP, and authenticated administrative authorization.
+- [ ] Rotation binds exact relationship, old/new key IDs and versions, new public key/fingerprint, request ID and freshness context.
+- [ ] Rotation state machine, bounded overlap, atomic version fencing, durable idempotency, lost-response retry, concurrency, replay and rollback behavior are normative.
+- [ ] SEM per-Runner key generation, access isolation, protected at-rest storage, backup confidentiality, restore validation, audit and fail-closed disaster recovery are specified.
+- [ ] Proposed active-session revocation target is explicitly approved by owner; current proposal target is ≤5 seconds from durable revocation commit to session termination/fencing.
+- [ ] Session generation is checked at command admission; delayed/lost revocation notifications are covered by bounded revalidation/lease.
+- [ ] Revocation races with in-flight commands and reconnects preserve existing Computer-level single-execution and execution fencing.
+- [ ] Rust/Linux and C#/Windows share positive/negative vectors for provisioning bundle validation, Runner PoP, both rotation directions, idempotent retry, concurrent rotation, revocation fan-out and stale-session command rejection.
+- [ ] The five-second revocation target is demonstrated under restart, network partition, dropped event, reconnect and command-admission race tests before it is claimed as achieved.
+
+## H. Repository sequencing and roadmap gates
+
+- [ ] R2-04 sequencing text remains clearly marked as a historical observation; current branch state is recorded as synchronized to main at `28b645b3f1f47459eae667c55cb0d18189230f10` (ahead 1 / behind 0 at R3 start).
+- [ ] R3 design changes remain documentation-only and independently reviewed against an exact commit SHA.
+- [ ] Current `AGENTS.md` transport-security deferral and `plan.md` SEM 2.0 evaluation-only status remain in force unless the owner explicitly approves a roadmap amendment.
+- [ ] No SC-02 implementation, SEM 1.x/V1.0 merge, or production-security claim is inferred from this proposal or passing CI.
