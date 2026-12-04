@@ -221,6 +221,9 @@ impl ServiceIdentityKey {
                 });
             }
         }
+        // Verify the effective mode after creation (umask may only make it
+        // more restrictive); unsafe or unusable modes fail closed.
+        validate_key_file_permissions(path)?;
 
         Ok(Arc::new(Self {
             key_id,
