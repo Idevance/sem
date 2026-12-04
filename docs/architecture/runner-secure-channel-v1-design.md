@@ -1,0 +1,253 @@
+# Runner Secure Channel V1 — Architecture Design (Draft)
+
+- Status: **DRAFT — SC-01 architecture proposal; not approved for implementation**
+- Date: 2026-12-04
+- Branch: `docs/runner-secure-channel-v1-design`
+- Scope: SEM ↔ Windows/Linux Runner communication without requiring customer-managed HTTPS certificates.
+- Owner decisions recorded: SC-01-Q1=A (independent TCP Secure Channel); SC-01-Q2=A (retain Ed25519 identity keys and add independent session key material).
+
+## 1. Executive summary
+
+Add an authenticated, encrypted, bidirectional TCP channel between SEM and Runner. The channel is an application-layer security protocol and does not require an HTTPS certificate, public DNS name, or public CA.
+
+This proposal does **not** replace Runner Identity, enrollment, Computer Identity, execution fencing, or the existing business message contract. Ed25519 remains the long-lived identity/signature algorithm. Fresh X25519 ephemeral key material is used for session key agreement; directional traffic keys are derived for authenticated encryption. Long-lived identity keys and ephemeral/session keys have separate purposes and lifecycles.
+
+The cryptographic handshake, transcript binding, framing, key schedule, replay rules, and recovery behavior must be frozen only after independent cryptographic and cross-language library review. This document deliberately does not invent a new primitive or claim that a proposed Noise composition is already safe.
+
+## 2. Confirmed decisions
+
+| ID | Decision | Consequence |
+|---|---|---|
+| SC-01-Q1 | Independent TCP Secure Channel | SEM exposes a separately configured TCP listener; Runner initiates an outbound TCP connection. No HTTP/TLS certificate is a deployment prerequisite. |
+| SC-01-Q2 | Retain Ed25519 and add independent session key material | Existing Ed25519 keys continue to identify/sign for their existing purpose. They are not reused as X25519 keys or AEAD keys. |
+| SC-01-D3 | V1 is bidirectional | Both directions are authenticated and encrypted after successful handshake. |
+| SC-01-D4 | Fail closed | No plaintext fallback, protocol downgrade, or unauthenticated business-message processing. |
+| SC-01-D5 | Preserve existing identity authority | SEM remains authoritative for Computer/Runner identity, key version, enrollment, revocation, and audit. |
+
+## 3. Existing baseline and compatibility constraints
+
+The repository's D-04 Cryptographic Profile Decision establishes Ed25519 for service/Runner identity proofs, JCS for the existing Runner WSS transcript, and distinct key ownership/purpose. It also states that TLS server authentication is independently mandatory for the WSS design and that the current HTTP profile provides no confidentiality. The repository PLAN.md currently defers WSS persistent transport and its runtime infrastructure to SEM 2.0.
+
+SC-01 therefore proposes a **new transport option and security boundary**, not an implicit reinterpretation of the old WSS decision. Before implementation, the owner must explicitly amend/supersede the applicable D-04/roadmap statements: TCP channel security is not WSS, and the new no-certificate requirement changes the prior assumption that Runner transport confidentiality is deferred.
+
+Known identity work in the PR stack includes Computer Identity/enrollment, Runner Identity HTTP protocol, cross-language crypto vectors, and follow-up security fixes. These are to be reused after their current merged/unmerged state and final approved contract are verified. Do not assume that an open Draft PR is an approved or merged baseline.
+
+Compatibility requirements:
+
+- Preserve ComputerId, RunnerId, key IDs, key versions, enrollment state, revocation state, and audit authority.
+- Do not create a second Runner identity registry.
+- Do not silently change existing HTTP identity endpoints or their semantics.
+- Do not change execution lifecycle, single-execution policy, fencing, outbox/inbox semantics, or process-exit evidence as a side effect of transport work.
+- Existing HTTP enrollment/bootstrap may remain separate from the TCP channel only if its credentials are not exposed over an untrusted plaintext network. The precise bootstrap path is an open design item.
+- Windows and Linux use one normative wire protocol and the same deterministic positive/negative test corpus.
+
+## 4. Logical architecture
+
+```text
+SEM
+ ├─ Identity Authority
+ │   ├─ Computer / Runner registry
+ │   ├─ Ed25519 public keys + key versions
+ │   ├─ enrollment / rotation / revocation
+ │   └─ audit
+ ├─ Secure Channel Endpoint (TCP)
+ │   ├─ bounded frame decoder
+ │   ├─ handshake state machine
+ │   ├─ identity/transcript verifier
+ │   ├─ session key schedule
+ │   ├─ AEAD record layer
+ │   └─ replay / sequence enforcement
+ └─ Existing Runner business protocol
+     ├─ task dispatch / control
+     ├─ heartbeat / execution status
+     └─ result / evidence
+
+Runner (Windows or Linux)
+ ├─ local Ed25519 identity private key
+ ├─ independent ephemeral X25519 key material
+ ├─ authenticated TCP client
+ ├─ directional session keys (memory only)
+ └─ existing Runner supervisor / execution protocol
+```
+
+The Secure Channel terminates before application business handlers. No business payload is decoded, persisted, scheduled, or acted upon until channel authentication and record authentication succeed.
+
+## 5. Cryptographic design constraints
+
+### 5.1 Identity versus session keys
+
+- Ed25519 remains the identity proof/signature key type.
+- Ed25519 private keys never leave their owning host.
+- Do not reinterpret Ed25519 key bytes as X25519 keys.
+- Do not use an Ed25519 public key directly as an X25519 DH public key.
+- X25519 ephemeral key pairs are generated using a cryptographically secure random source for each handshake.
+- Session traffic keys are derived from the authenticated key agreement using a reviewed KDF (HKDF-SHA-256 is the current candidate).
+- Use independent directional keys and nonce spaces for SEM→Runner and Runner→SEM.
+- Session keys are never persisted or reused across independent handshakes.
+
+### 5.2 Handshake candidate
+
+Noise is the preferred protocol-family candidate for evaluation because it specifies authenticated key agreement patterns and transport cipher states. It is **not yet selected/frozen**.
+
+The implementation review must establish a supported way to bind the existing Ed25519 identities to the handshake transcript. A safe candidate is to sign a domain-separated, canonical transcript containing both ephemeral contributions, both identity references, both nonces, protocol/version negotiation, endpoint/service identity, and the intended Runner/Computer identity. The exact Noise pattern, signature placement, transcript bytes, and ordering must be specified by the protocol review; do not improvise this composition in code.
+
+Do not use an Ed25519-to-X25519 conversion as a shortcut unless a dedicated cryptographic review explicitly approves it and its cross-language behavior is fully specified.
+
+### 5.3 Record protection
+
+After the handshake:
+
+- Encrypt every application record with an approved AEAD (ChaCha20-Poly1305 is a candidate; AES-256-GCM may be evaluated for platform acceleration).
+- Authenticate the record header as AEAD associated data.
+- Use monotonically increasing per-direction sequence numbers and a nonce construction proven safe for the selected AEAD.
+- Reject duplicate, skipped/out-of-window, malformed, oversized, or unauthenticated records according to the frozen protocol.
+- Rekey or close before any algorithm-specific key/nonce usage limit.
+- Never reuse a nonce with the same key.
+
+### 5.4 Algorithm selection gate
+
+No final algorithm suite is approved by this document. SC-02 must compare maintained Rust and C# implementations, protocol interoperability, security review status, platform support, dependency maintenance, licensing, FIPS/customer constraints if applicable, and testability. No custom cryptographic primitive or ad hoc key schedule is permitted.
+
+## 6. TCP transport and framing
+
+- Runner initiates outbound TCP connections to the configured SEM endpoint.
+- The TCP listener is independent of the existing HTTP listener.
+- TCP is a byte stream: V1 must define explicit length-delimited framing; never assume one read equals one message.
+- Apply strict maximum frame size before allocation and before cryptographic parsing.
+- Apply handshake timeout, idle timeout, per-IP/per-identity connection limits, and bounded concurrent handshakes.
+- Define keepalive/heartbeat separately from transport liveness.
+- Connection loss invalidates the in-memory session. Reconnect performs a fresh authenticated handshake; do not resume old traffic keys by default.
+- TCP reachability does not establish identity. Every connection must complete the full authenticated handshake before business traffic.
+- Listener binding, firewall guidance, port selection, IPv4/IPv6 behavior, proxy limitations, and deployment defaults remain to be specified.
+
+## 7. Identity binding and trust bootstrap
+
+The authenticated transcript must bind at minimum:
+
+- protocol name and major/minor version;
+- SEM service identity and intended SEM audience;
+- ComputerId and RunnerId;
+- active Runner identity key ID/version;
+- SEM identity key ID/version;
+- both handshake nonces and ephemeral public keys;
+- negotiated cipher suite and feature set;
+- connection/session identifier or its derivation context.
+
+First-contact trust cannot be TOFU over an unauthenticated network. A customer must obtain/verify the SEM identity public-key fingerprint through a trusted channel (for example, local console/CLI or an administrator-provided deployment bundle). Runner enrollment must bind the Runner to the verified SEM identity. The exact bootstrap and rotation procedure is an SC-01 open item.
+
+## 8. Key rotation and revocation
+
+- Runner Ed25519 identity rotation remains governed by the existing Runner Identity lifecycle and its proof/approval rules.
+- A newly authenticated identity key is not automatically a session key.
+- A key-version change invalidates sessions authenticated under the revoked key according to a defined revocation propagation contract.
+- Session rekeying is separate from identity-key rotation and must not mutate the Runner identity registry.
+- SEM service identity rotation must be supported with explicit trust-anchor update/overlap/revocation behavior.
+- Recovery after loss of the Runner identity private key remains an administrative recovery flow; a TCP session alone cannot authorize replacement when the old key is unavailable.
+
+## 9. Failure and downgrade behavior
+
+Fail closed for unknown/revoked identity keys, invalid signatures, transcript mismatch, wrong audience/endpoint, unsupported protocol version, unsupported cipher suite, nonce/sequence violations, AEAD failure, oversized frames, timeout, and malformed records.
+
+There is no plaintext fallback. There is no automatic fallback to the existing HTTP channel for sensitive commands after a Secure Channel failure. Operational health reporting may use a separately documented non-sensitive mechanism, but must not carry credentials, task payloads, or authority-bearing commands.
+
+## 10. Observability and audit
+
+Log security-relevant metadata only: connection/session ID, ComputerId, RunnerId, key IDs/versions, protocol version, selected suite, handshake outcome/reason code, peer network address, timestamps, and disconnect reason. Never log private keys, session keys, raw secret tokens, decrypted payloads, or reusable authentication proofs. Avoid logging full handshake payloads unless explicitly sanitized and approved.
+
+Audit events should cover identity-key activation/revocation, service trust-anchor changes, authentication failure classes, and administrative recovery. High-volume routine record traffic should not create unbounded audit writes.
+
+## 11. Open decisions before protocol freeze
+
+1. Exact Noise pattern or alternative reviewed protocol and exact Ed25519 transcript-binding construction.
+2. Exact Rust and C# libraries/versions and evidence of maintenance/security posture.
+3. Exact AEAD suite, HKDF labels, nonce construction, record header, framing, and rekey limits.
+4. SEM service identity bootstrap, fingerprint distribution, and service-key rotation.
+5. Whether existing enrollment HTTP endpoint can be safely retained in all deployment topologies or must be moved behind the authenticated channel/one-time local bootstrap.
+6. Connection authorization for multiple Runner processes per Computer and interaction with Computer-level single-execution.
+7. TCP listener defaults, network exposure, proxy/firewall behavior, rate limits, and denial-of-service controls.
+8. How revocation reaches already-established sessions and the maximum allowed propagation delay.
+9. Whether a separately signed/encrypted administrative diagnostic channel is needed.
+10. Formal relationship to D-04 and the SEM 2.0 transport deferral decision.
+
+## 12. Non-goals
+
+- Replacing Ed25519 identity keys with RSA.
+- Sending Runner private keys to SEM.
+- Building a custom cryptographic protocol from primitives.
+- Introducing HTTPS certificate management as a deployment prerequisite.
+- Implementing WSS as part of this TCP proposal.
+- Changing task semantics, execution lifecycle, runner scheduling, or artifact transfer semantics.
+- Claiming protection against endpoint compromise, malicious administrators, traffic analysis, traffic blocking, or a compromised SEM/Runner host.
+
+## 13. Implementation gate
+
+SC-01 is complete only when the threat model, wire protocol, algorithm/library decision, trust bootstrap, compatibility plan, and acceptance corpus have been reviewed independently and the owner explicitly authorizes SC-02. This draft alone does not authorize runtime implementation, migration, PR merge, or a production security claim.
+
+
+## 14. Per-Runner SEM identity and bilateral key rotation (owner-confirmed decision)
+
+The owner has confirmed that SEM maintains a distinct SEM identity key pair for every enrolled Runner. This is not one global SEM private key shared across all Runner relationships.
+
+| Relationship | SEM private key | Runner private key | Public keys held by peer |
+|---|---|---|---|
+| Runner A | SEM-A private key, stored only under SEM control | Runner-A private key, stored only on Runner A | SEM stores Runner-A public key; Runner A pins SEM-A public key |
+| Runner B | SEM-B private key, stored only under SEM control | Runner-B private key, stored only on Runner B | SEM stores Runner-B public key; Runner B pins SEM-B public key |
+
+Normative constraints:
+
+- Each SEM↔Runner relationship has its own SEM identity key ID/version and Runner identity key ID/version. SEM must enforce an immutable binding between the SEM key record and the intended ComputerId/RunnerId; a key belonging to Runner A must never authenticate Runner B.
+- SEM private keys remain on SEM infrastructure and are never sent to a Runner. Runner private keys remain on their respective Runner hosts and are never sent to SEM. Only public keys are exchanged or provisioned.
+- SEM must not reuse the same private key material across Runner relationships. Compromise, rotation, or revocation for one Runner must not require rotating another Runner's SEM identity key.
+- SEM-side per-Runner private keys require protected persistent storage, access control, backup/recovery policy, key-version metadata, and audit. SEM restart must not silently regenerate a different identity key. The storage mechanism (OS keystore, HSM, or protected secret store) remains an implementation decision.
+- Runner stores/pins only its corresponding SEM public key(s), with key ID/version and trust state. It must reject an unexpected SEM key or identity binding.
+- A channel handshake must authenticate the exact pair (ComputerId, RunnerId, SEM key ID/version, Runner key ID/version) and bind that pair to the transcript. A valid SEM-A proof cannot be replayed as SEM-B.
+
+### 14.1 Bilateral identity-key rotation
+
+Rotation of either party's long-lived identity key is distinct from ephemeral X25519 session establishment and AEAD session-key rekeying.
+
+For either direction, the required authorization pattern is:
+
+1. The currently trusted/active old identity key signs a domain-separated rotation statement authorizing the exact new public key, new key ID/version, target Runner binding, request ID, and freshness context.
+2. The new private key signs a separate proof-of-possession statement over the same rotation context. Verifying only the old-key authorization is insufficient: it does not prove that the requester controls the new private key.
+3. The receiving side verifies both proofs, identity binding, expected next version, freshness/replay constraints, and authorization policy before changing the active key.
+4. Activation is atomic and idempotent. The prior key may remain accepted only for a narrowly defined overlap/recovery period; stale versions cannot silently roll back the active version.
+5. Revocation/activation must invalidate or terminate sessions authenticated with the revoked identity within a specified, tested bound.
+
+The existing Runner rotation implementation must be independently checked for new-key possession proof. The current main-branch code review observed old-key authorization but did not establish that a new-key proof is present; do not assume it exists. SC-02 must close this gap if confirmed.
+
+### 14.2 First enrollment is a separate bootstrap path
+
+The owner explicitly requires that the first enrollment not use this post-enrollment bilateral rotation protocol. Existing Enrollment remains the bootstrap authority, but SC-01 must specify exactly how the initial per-Runner SEM public key is authenticated and delivered/pinned, and how the initial Runner public key is bound to that SEM key record. The bootstrap must not trust a public key merely because it arrived over the same unauthenticated TCP connection. Any enrollment credential sent over an untrusted network must be protected by a separately trusted mechanism.
+
+
+## 15. SC-01-R2 main-branch baseline audit (2026-12-04)
+
+This section records a source-level comparison against the current main baseline reviewed for SC-01-R2. It is an audit observation, not an assertion that the implementation has been changed.
+
+### 15.1 Existing SEM identity signer is global, not per-Runner
+
+The current main implementation does not yet satisfy the owner-confirmed per-Runner SEM identity decision:
+
+- `apps/sem-server/src/main.rs` loads one `ServiceIdentityKey` from the single configured service-key path and constructs one `ServiceKeySignerAdapter`.
+- That signer is injected once into the shared `IdentityPorts` used by the Runner API.
+- `crates/sem-application/src/identity.rs` uses that same `ports.signer` to sign both challenge envelopes and identity assertions. The resulting `key_id` is the same signer key ID, independent of Runner relationship.
+- The existing key-file persistence/permission model protects this one SEM service identity; it is not a per-Runner key registry.
+
+Therefore, per-Runner SEM identities are a new architecture requirement, not a configuration switch already supported by main. The implementation design must replace the single fixed signer dependency with a signer/key resolver scoped to the authenticated ComputerId/RunnerId relationship (or an equivalently safe abstraction). The lookup must be fail-closed and must not permit fallback to a global signer. Per-Runner key creation, durable protected storage, recovery, key IDs/versions, rotation, revocation, and audit must be specified together.
+
+### 15.2 Existing Runner rotation has old-key authorization but no new-key PoP
+
+The current main protocol DTO `KeyRotationPayload` contains one `signature` field. Application `RotateCommand` also carries one signature. `rotate_key` verifies that signature with the currently active Runner public key over a transcript containing the requested new public key and version, then atomically replaces the active key. The inspected path does not verify a second signature made by the proposed new private key.
+
+This is an observed protocol gap relative to the SC-01-R2 owner decision. It must be fixed in a separately scoped protocol/implementation change before claiming bilateral old-key authorization plus new-key possession proof. The same two-proof rule must apply to SEM-side rotation. Do not silently retrofit the new proof into the existing HTTP V1 contract without versioning and cross-language compatibility review.
+
+### 15.3 Existing first-enrollment bootstrap does not establish per-Runner SEM keys
+
+The current enrollment redeem flow binds the Runner public key using the one-time enrollment code. SEM challenge envelopes and identity assertions are then signed by the single global SEM service identity. The reviewed code does not generate, persist, or deliver a distinct SEM public key for each Runner during enrollment.
+
+The SC-01 design must define a trusted first-enrollment mechanism that provisions and pins the correct per-Runner SEM public key without relying on the later bilateral rotation protocol and without trusting a key first presented over unauthenticated TCP. The design must explicitly identify the trust anchor, operator action or authenticated delivery channel, binding to ComputerId/RunnerId, failure/recovery path, and how the enrollment credential itself is protected. This remains an open bootstrap design gate.
+
+### 15.4 Branch synchronization is intentionally deferred
+
+The repository's current PR-convergence report explicitly places PR #20 outside the SEM V1.0 merge queue and directs that it remain unchanged until the V1.0 foundation PRs are merged into main; only then should PR #20 be rebased and independently reviewed. The PR #10–#19 foundation stack remains unmerged at this audit point. Accordingly, SC-01-R2 performs the source/design audit now but does not rewrite the branch history or force-update the PR head. Rebase is deferred until the documented prerequisite is met.
