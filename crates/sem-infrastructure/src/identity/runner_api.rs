@@ -45,7 +45,6 @@ const HEADER_HOST: &str = "host";
 const HEADER_TRUSTED_INGRESS: &str = "x-sem-trusted-ingress-token";
 const TRANSPORT_INTERNAL_HTTP: &str = "internal-http";
 const TRANSPORT_HTTPS: &str = "https";
-const CHALLENGE_RATE_LIMIT_PER_MINUTE: i16 = 10;
 
 /// Runner 通道传输模式（见模块文档；默认 disabled = fail-closed）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -158,50 +157,6 @@ async fn gate(
         }
     }
     next.run(request).await
-}
-
-async fn challenge_rate_limit_allows(
-    pool: &PgPool,
-    computer_id: uuid::Uuid,
-) -> Result<Option<bool>, sqlx::Error> {
-    sqlx::query_scalar::<_, bool>(
-        "INSERT INTO runner_challenge_rate_limit (computer_id, window_started_at, request_count) \
-         SELECT computer_id, clock_timestamp(), 1 FROM computer WHERE computer_id = $1 \
-         ON CONFLICT (computer_id) DO UPDATE SET \
-           window_started_at = CASE \
-             WHEN runner_challenge_rate_limit.window_started_at <= clock_timestamp() - INTERVAL '60 seconds' \
-             THEN clock_timestamp() ELSE runner_challenge_rate_limit.window_started_at END, \
-           request_count = CASE \
-             WHEN runner_challenge_rate_limit.window_started_at <= clock_timestamp() - INTERVAL '60 seconds' \
-             THEN 1 ELSE LEAST(runner_challenge_rate_limit.request_count + 1, 11) END \
-         RETURNING request_count <= $2",
-    )
-    .bind(computer_id)
-    .bind(CHALLENGE_RATE_LIMIT_PER_MINUTE)
-    .fetch_optional(pool)
-    .await
-}
-
-fn challenge_rate_limited_response() -> Response {
-    (
-        StatusCode::TOO_MANY_REQUESTS,
-        [("retry-after", "60")],
-        Json(ProtocolErrorEnvelope {
-            message_id: None,
-            in_reply_to: None,
-            error: ProtocolError {
-                code: error_codes::CHALLENGE_RATE_LIMITED.to_string(),
-                class: ProtocolErrorClass::Transient,
-                retryable: true,
-                retry_after_ms: Some(60_000),
-                detail: "challenge issuance limit exceeded for this ComputerId; retry after 60 seconds".to_string(),
-                execution_id: None,
-                expected_sequence: None,
-                binding_epoch: None,
-            },
-        }),
-    )
-        .into_response()
 }
 
 fn host_authority(headers: &HeaderMap) -> Option<String> {
@@ -371,20 +326,6 @@ async fn challenge_endpoint(
         },
         authority,
     };
-
-    match challenge_rate_limit_allows(&state.pool, cmd.computer_id).await {
-        Ok(Some(true)) | Ok(None) => {}
-        Ok(Some(false)) => return challenge_rate_limited_response(),
-        Err(err) => {
-            tracing::error!(error = %err, "challenge rate-limit storage failure");
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error_codes::INTERNAL_STORAGE_FAILED,
-                ProtocolErrorClass::Transient,
-                "internal storage failure",
-            );
-        }
-    }
 
     let mut tx = match PgIdentityTx::begin(&state.pool).await {
         Ok(tx) => tx,
