@@ -509,6 +509,34 @@ async fn challenge_rate_limit_and_bounded_expiry_cleanup(pool: PgPool) {
     .unwrap();
     assert_eq!(bucket_count, 11, "counter is capped to prevent overflow");
 
+    // Concurrent callers share the same database bucket: exactly ten fit in a fresh window.
+    sqlx::query(
+        "UPDATE runner_challenge_rate_limit SET window_started_at = now() - INTERVAL '61 seconds', request_count = 1 WHERE computer_id = $1",
+    )
+    .bind(computer_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut requests = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let app = app.clone();
+        let body = challenge_body();
+        requests.spawn(async move {
+            post_json(&app, "/internal/runner/v1/auth/challenges", body).await.0
+        });
+    }
+    let mut concurrent_ok = 0;
+    let mut concurrent_limited = 0;
+    while let Some(result) = requests.join_next().await {
+        match result.unwrap() {
+            StatusCode::OK => concurrent_ok += 1,
+            StatusCode::TOO_MANY_REQUESTS => concurrent_limited += 1,
+            other => panic!("unexpected concurrent challenge status: {other}"),
+        }
+    }
+    assert_eq!(concurrent_ok, 10);
+    assert_eq!(concurrent_limited, 10);
+
     sqlx::query(
         "UPDATE runner_auth_challenge SET expires_at = now() - INTERVAL '2 days' WHERE computer_id = $1",
     )
@@ -520,7 +548,7 @@ async fn challenge_rate_limit_and_bounded_expiry_cleanup(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(deleted, 10);
+    assert_eq!(deleted, 20);
     let remaining: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM runner_auth_challenge WHERE computer_id = $1",
     )
