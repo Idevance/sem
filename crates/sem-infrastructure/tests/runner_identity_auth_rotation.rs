@@ -791,6 +791,8 @@ async fn recovery_via_admin_service_preserves_computer_and_executions(pool: PgPo
             new_public_key: new_public.to_vec(),
             operator: "ops-admin".into(),
             reason: "private key lost on host".into(),
+            process_isolation_evidence_ref: "incident/INC-204/host-isolation".into(),
+            execution_ledger_reconciliation_ref: "incident/INC-204/ledger-reconciliation".into(),
         },
     )
     .await

@@ -291,4 +291,17 @@ pub trait IdentityTx: Send {
     ) -> Result<(), IdentityError>;
 
     async fn audit_insert(&mut self, row: AuditEventRow) -> Result<(), IdentityError>;
+
+    /// 丢钥恢复的 SEM 自身账本观测：处于 `accepted`（尚未 release_requested）
+    /// 的执行槽位数。恢复不释放这些槽位（那是 release 通道的职责），但必须
+    /// 在审计事件中如实快照，供事后核对操作员的账本对账证据。
+    /// 跨域读取（platform 通道表）仅此一个只读快照，避免身份域对执行域
+    /// 产生写入耦合。
+    ///
+    /// **作用域如实声明**：V1 的 `execution.runner_id` / `binding_epoch`
+    /// 尚未写入（派发通道延期 SEM 2.0），因此这个计数是**全库范围、无法
+    /// 归属到被恢复的 runner** 的。它不是"该 runner 的未决执行数"，也不能
+    /// 用来判定该 runner 是否仍持有执行槽位——那需要执行↔runner 绑定，
+    /// 在 V1 中不存在。
+    async fn accepted_executions_pending_release(&mut self) -> Result<u64, IdentityError>;
 }

@@ -48,6 +48,11 @@ pub enum IdentityError {
     KeyVersionOverflow,
     #[error("replayed request id carries a different payload")]
     PayloadConflict,
+    #[error("recovery blocked: runner authenticated {seconds_ago_secs}s ago, within the {quiesce_secs}s quiesce window; an old runner process may still be submitting requests, fail closed until it stays quiet for the full window")]
+    RecoveryRunnerRecentlyActive {
+        seconds_ago_secs: i64,
+        quiesce_secs: i64,
+    },
     #[error("enrollment ttl out of configured bounds")]
     TtlOutOfBounds,
     #[error("runner metadata too large")]
