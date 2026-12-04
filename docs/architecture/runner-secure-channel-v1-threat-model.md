@@ -120,3 +120,43 @@ Do not equate encryption of a public key with authentication of that key. Public
 | R2-04: Rebase prerequisite not met | Current PR-convergence report keeps #20 outside V1.0 queue until foundation PRs merge; #10–#19 remain open at audit time | Rebasing now would contradict the repository's documented merge sequencing and create avoidable churn | Keep branch history untouched; rebase only after foundation stack is merged |
 
 These are source/design findings, not implementation changes. R2-01 through R2-03 remain open review blockers.
+
+
+## 10. SC-01-R3 threat-model addendum (2026-12-04)
+
+### 10.1 Trust hierarchy and provisioning-bundle threats
+
+The D-04 SEM deployment service identity is the trust root/issuer. A per-Runner SEM channel identity is a subordinate identity signed/bound by that root and scoped to exactly one ComputerId/RunnerId. The Runner pins the per-Runner public key only after validating the signed binding statement and trusted administrative delivery.
+
+| Threat | Required control | Required test |
+|---|---|---|
+| Provisioning bundle substituted in transit | Bundle signature under the D-04 service identity plus independently trusted service-root fingerprint | Modify bundle fields/signature; Runner rejects |
+| Wrong service root installed | Fingerprint verified through trusted admin channel; no network TOFU | Replace root key; Runner rejects |
+| Bundle issued for another Runner | Signed binding includes exact ComputerId, RunnerId and Runner public-key fingerprint | Swap Runner IDs/public key; reject |
+| Bundle stolen before redemption | Short-lived, single-use authorization bound to exact Runner key fingerprint and relationship; Runner PoP | Redeem with different key; reject |
+| Bundle replay after redemption/cancellation | Durable one-time consumption/cancellation state and request ID | Replay consumed/cancelled bundle; reject |
+| Enrollment relay / MITM | Runner validates SEM trust binding before sending authorization; authorization alone cannot register a different key; Runner signs challenge | MITM substitutes SEM key or Runner key; reject |
+| Enrollment secret leakage | Redaction, no secret logging, verifier/hash storage where feasible, expiry and rate limits | Log scan and expired/replayed-token tests |
+| SEM service-root key compromise | Explicit issuer-key rotation, scoped subordinate bindings, audited re-provisioning | Revoke root and verify subordinate trust invalidation |
+| Per-Runner key loss / accidental regeneration | Protected backup/restore; no silent regeneration under same key ID/version | Delete active key; service fails closed until restore/recovery |
+
+### 10.2 Rotation, recovery, and revocation threats
+
+| Threat | Required control | Required test |
+|---|---|---|
+| Existing HTTP V1 rotation compatibility break | Separate versioned rotation contract; existing DTO remains unchanged | V1 compatibility regression and V2 vector tests |
+| SEM-key rotation by unauthorized Runner | Authenticated administrative authorization plus old-key authorization and new-key PoP | Runner-only request cannot rotate SEM identity |
+| Lost rotation response causes duplicate activation | Durable idempotency record keyed by request ID and exact request digest | Retry same request after simulated lost response |
+| Conflicting concurrent rotations | One pending next-version transition; CAS/version fencing | Race two valid next-version requests; one wins |
+| Revoked key continues to issue commands | Session-generation check on command admission and bounded revocation propagation | Revoke while idle and during command admission |
+| Revocation event lost/delayed | Durable event plus bounded revalidation/lease | Drop event bus delivery; session fenced within target bound |
+| Reconnect revives stale authority | Fresh handshake checks authoritative key/session generation | Reconnect using stale version/generation; reject |
+| Backup restore substitutes a different key | Validate restored public-key fingerprint, key ID/version, and relationship | Restore wrong key blob; fail closed |
+
+### 10.3 Revocation bound
+
+The proposal's target is at most five seconds from durable revocation commit to termination/fencing of every session authenticated with the revoked key. This is a proposed acceptance threshold, not a proven property. It must be demonstrated under process restart, network partition, lost revocation notification, concurrent reconnect, and in-flight command races. If the architecture cannot meet it, the owner must approve a different bound before protocol freeze.
+
+### 10.4 Historical R2 sequencing correction
+
+Threat Model §9's R2-04 records the branch state observed during the R2 audit and remains historical. It must not be read as current state. After the V1.0 foundation PRs were completed, PR #20 was synchronized onto current main at commit `28b645b3f1f47459eae667c55cb0d18189230f10`; current comparison at R3 review was ahead 1 / behind 0. The R2 observation is preserved for audit history, not current sequencing guidance.
