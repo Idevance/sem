@@ -212,7 +212,7 @@ transcript = {
 ## 13. 明确未实现 / 未审查（防过度声明）
 
 - 进程内 TLS 终结未实现（§9 门禁 + 部署要求替代）；Runner 客户端（另一仓库）未实现；
-- WSS、执行派发、Computer-level slot：未实现（Roadmap/范围外）；Challenge issuance 已实现每 ComputerId 每 60 秒最多 10 次的原子数据库限流；按部署运维 §15.1 定时调用有界过期清理函数。
+- WSS、执行派发、Computer-level slot、注册码限流：未实现（Roadmap/范围外）；
 - 全部功能未通过独立安全审查——不能标记「生产安全已验证」；
 - SEM-AUTHORITY 模型不变：Runner 身份是基础设施身份，不是业务授权。
 
@@ -221,20 +221,6 @@ transcript = {
 - 采纳：V1 Option A 拓扑、computer/runner 身份分离、注册码 `ComputerId+RandomCode`、SEM 服务身份密钥首次初始化、旧钥证明轮换、管理员授权恢复。
 - 不纳入（范围外）：`computer_execution_slot`/派发事务/uncertainty quarantine（PR #9 的执行面属另一任务）；PR #9 保持 Draft 不动。
 - 新分支自最新 `origin/main`（964a136）创建；PR #9 中已被 main 更新文档取代的表述以 main 为准。
-
-## 15.1 Challenge issuance 防滥用与保留策略（2026-12-04）
-
-- `POST /auth/challenges` 按已存在的 ComputerId 做数据库原子限流：每个固定 60 秒窗口最多 10 次；第 11 次返回 HTTP 429、`CHALLENGE_RATE_LIMITED` 和 `Retry-After: 60`。
-- 计数器在数据库中以 ComputerId 为唯一键，跨 SEM 实例共享；请求计数封顶 11，避免持续超限时整数无限增长。未知 ComputerId 不创建限流桶，随后仍由原身份用例返回标准未知身份错误。
-- 此限流是身份级保护，不代替 ingress/WAF 的来源 IP、连接数、请求体大小和全局并发限制。生产 ingress 必须配置来源 IP 限流及连接/请求上限；不要信任 Runner 可自行提供的 forwarded-for 值。
-- Migration `0004_runner_challenge_rate_limit_cleanup.sql` 创建限流桶、challenge expiry 索引和 `sem_cleanup_expired_runner_challenges()`。
-- 清理函数每次最多删除 1,000 条过期超过 1 天的 challenge，使用 `FOR UPDATE SKIP LOCKED` 避免与并发验证请求互相长时间阻塞。部署调度器建议每 5 分钟调用一次：
-  ```sql
-  SELECT sem_cleanup_expired_runner_challenges();
-  ```
-  如果返回 1,000，调度器应在下一轮继续调用，直到返回 0。保留一天缓冲期，避免立即删除近期过期记录影响排障。
-- 集成测试覆盖 10 次成功、第 11 次限流、计数器封顶，以及过期 challenge 清理。
-- 运维必须监控 429 比例、challenge 表行数/增长率、清理函数返回值和数据库连接池饱和度。
 
 ## 15. 复审记录（2026-12-04，实现者自查 + 攻击者视角重读）
 
