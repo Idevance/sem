@@ -79,6 +79,20 @@ A client author following the DTO comment could verify the SEM signature against
 
 Correct the DTO comment and name/document both fields precisely. Prefer returning an explicit signed challenge transcript (or a clear transcript type/version) so clients do not reconstruct an undocumented object. Keep the current distinction only if the wire contract unambiguously defines it and both objects have shared test vectors.
 
+### RIV1-P1-06 — One proposed Ed25519 vector had an invalid signature
+
+**Evidence**
+- Independent Ed25519 verification of all five proposed PR #12 vector categories found that `sem_challenge_envelope_key_rotation` did not verify against its published SEM public key and exact canonical transcript.
+- The other four categories verified against their published test keys and transcript bytes.
+
+**Impact**
+
+The Rust conformance test would fail for this vector, and a C# client could not use it as an interoperable expected value. A fixture containing a false signature must not be used as a protocol oracle.
+
+**Disposition**
+
+Corrected the signature in PR #12 at commit `774413d3561dd14a93514c7f5dabc5bb75da1563`. The corrected signature was independently verified against the exact transcript and fixed TEST-ONLY SEM seed. This finding is **remediated in the proposed fixture**, pending SEM CI and Rust test confirmation; it is not yet a protocol-freeze pass.
+
 ### RIV1-P1-05 — SEM Service Identity key provisioning and rotation are not yet operationally specified
 
 **Evidence**
