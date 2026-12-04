@@ -49,6 +49,7 @@ fn service_key() -> Arc<ServiceIdentityKey> {
 fn runner_router(pool: PgPool, mode: ChannelMode) -> axum::Router {
     let state = RunnerChannelState {
         mode,
+        trusted_ingress_token: Some("test-ingress-token-0123456789abcdef".into()),
         ports: Arc::new(test_ports(service_key())),
         pool,
     };
@@ -61,6 +62,7 @@ async fn post_json(app: &axum::Router, path: &str, body: Value) -> (StatusCode, 
         .uri(path)
         .header("content-type", "application/json")
         .header("host", "sem.internal:8080")
+        .header("x-sem-trusted-ingress-token", "test-ingress-token-0123456789abcdef")
         .body(Body::from(body.to_string()))
         .unwrap();
     let response = app.clone().oneshot(request).await.expect("router responds");
