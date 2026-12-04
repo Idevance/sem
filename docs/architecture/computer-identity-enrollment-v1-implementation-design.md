@@ -285,6 +285,21 @@ transcript = {
 | 失败封闭与回滚 | `dangerous_attribute_fails_closed_and_rolls_back` 等 8 项 | 回滚无部分收敛、业务数据保全、修复后重跑收敛 |
 | 迁移账本完整性 | `migration_ledger_verification_detects_tampering` | 校验和/版本/失败残留逐项命中 |
 
+### 10.4 V2.0 延期项（DEFERRED_BY_VERSION_SCOPE，2026-12-04 owner 决定）
+
+以下数据库权限治理事项按 V1.0 版本范围决策**延期至 V2.0**。它们是**未完成的独立 Finding**，不是已修复项：本迁移（0005）与 R2.1 的收敛/验证提供了基础保护与部分有效权限检查，但**不声称权限漂移验证已经完整**，也不得把下述事项标记为 Fixed / Resolved / Approved。
+
+| 延期项 | 原始风险 | 当前状态 | V2.0 计划 |
+|---|---|---|---|
+| B7：`sem_app` 与 PUBLIC 直接权限**分别**验证 | 现有检查以"有效权限（直接 ∪ PUBLIC）"为主，部分场景单独看 PUBLIC；尚未对每类对象做逐 grantee 的分别断言与漂移监控 | 部分缓解（R2.1 的 PUBLIC 写权限撤销 + 有效权限检查，已测试） | 完整的逐 grantee 分别验证模型 + 权限漂移检测 |
+| B12：Migration Ledger 的直接权限分别验证 | 同上，针对 `_sqlx_migrations` 的更细粒度（per-grantee、含列级与授权链）分别验证 | 部分缓解（账本全撤重授 + 有效权限恰 {SELECT}，已测试） | 同上 |
+| TEMP 权限策略扩展检查 | PUBLIC 默认持有数据库 TEMP 权限，可建临时表；不在 0005 检查范围 | 未检查、未收敛（如实声明） | 评估 `REVOKE TEMP ON DATABASE ... FROM PUBLIC` 或等价策略并纳入验证 |
+| SECURITY DEFINER 函数/过程执行权限治理 | SECURITY DEFINER 函数以属主权限执行，可成为提权面；0005 的两个函数均为 SECURITY INVOKER，且属主检查覆盖用户 schema 函数，但未做专门的 DEFINER 治理检查 | 未专门检查（现有函数均 INVOKER） | 增加对 `prosecdef` 函数的盘点/验证/治理 |
+| 更完整的数据库权限漂移防护 | 迁移只在升级时收敛一次；运行期漂移（迁移后的人工 GRANT/ALTER DEFAULT PRIVILEGES 等）无持续检测 | 迁移时点保护（可重跑 0005 / `runtime-role verify` 做时点复查） | 常态化漂移检测（定期任务或启动时强校验）与告警 |
+
+**原因（版本范围决策）**：V1.0 的安全基线是"审计 append-only + 运行时角色最小权限的基础保护"（已实现并测试）；上述事项属于纵深加固，实现/验证成本高且不阻塞 V1.0 的威胁模型（运行时角色在迁移后即时点满足白名单）。
+**影响**：V1.0 存在运行期权限漂移无自动告警、TEMP/DEFINER 面未纳入检查的已知缺口；缓解手段是按需重跑 `sem-server admin identity runtime-role verify` 与迁移 0005（幂等）做时点复查，以及部署侧凭证管理。
+
 **状态分级（不得混用）**：以上全部处于 **Implemented + Automated-tested（真实 PostgreSQL）+ CI-verified**；**Independently-reviewed = 未进行**（等待独立复审）；**Deployment-verified = 未进行**（未在任何真实部署环境演练）；**Production-approved = 未给出**。本节不构成安全评审结论。
 
 | Crate | 新增 |
