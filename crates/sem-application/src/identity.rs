@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use sem_domain::{
     challenge_usable, clamp_enrollment_ttl, enrollment_redeemable, ChallengePurpose,
     ComputerStatus, EnrollmentFact, IdentityError, KeyStatus, KeyVersion, RunnerStatus,
+    RECOVERY_QUIESCE_SECONDS,
 };
 use sem_protocol::canonical::canonical_json;
 use sem_protocol::{
@@ -925,6 +926,27 @@ pub async fn recover_key(
         .ok_or(IdentityError::RunnerUnknown)?;
     let next_version = KeyVersion(current_key.key_version).next()?;
 
+    // SEM 自身可验证的隔离前置条件（fail-closed，不依赖操作员字符串）：
+    // runner 在静默窗口内有过认证 → 旧进程很可能仍持有旧密钥提交请求，
+    // 此时换密钥会造成新旧进程并存的不确定状态。必须等 runner 静默满
+    // 整个窗口（旧进程停止/被隔离后不会再有认证记录），才允许恢复。
+    // 丢钥场景下旧 runner 无法再认证（密钥已丢），窗口会自然过期；
+    // 若窗口不过期，说明有人仍在用旧密钥活动——这本身就是拒绝恢复的
+    // 理由。不提供绕过开关。
+    if let Some(last_authenticated_at) = runner.last_authenticated_at {
+        let since = now - last_authenticated_at;
+        if since.num_seconds() < RECOVERY_QUIESCE_SECONDS {
+            return Err(IdentityError::RecoveryRunnerRecentlyActive {
+                seconds_ago_secs: since.num_seconds().max(0),
+                quiesce_secs: RECOVERY_QUIESCE_SECONDS,
+            });
+        }
+    }
+
+    // SEM 自身账本快照：恢复绝不释放执行槽位（release 是唯一合法路径），
+    // 这里只读取 pending 数量供审计比对操作员的对账证据。
+    let pending_executions = tx.accepted_executions_pending_release().await?;
+
     // 恢复同样先撤旧再插新（partial unique 语句级约束；同事务回滚安全）。
     tx.key_revoke(runner.runner_id, current_key.key_version, now)
         .await?;
@@ -953,10 +975,21 @@ pub async fn recover_key(
         Some(&cmd.operator),
         serde_json::json!({
             "reason": cmd.reason,
-            "process_isolation_evidence_ref": cmd.process_isolation_evidence_ref,
-            "execution_ledger_reconciliation_ref": cmd.execution_ledger_reconciliation_ref,
             "from_key_version": current_key.key_version,
             "to_key_version": next_version.0,
+            // SEM 自身观测的事实（可信来源：本库）。
+            "sem_observed": {
+                "last_authenticated_at": runner.last_authenticated_at,
+                "quiesce_window_seconds": RECOVERY_QUIESCE_SECONDS,
+                "accepted_executions_pending_release": pending_executions,
+                // SEM 无法独立验证外部提供的证据字符串，如实标注。
+                "operator_evidence_independently_verified": false,
+            },
+            // 操作员提供的外部证据（SEM 未验证，仅归档可追溯）。
+            "operator_evidence": {
+                "process_isolation_evidence_ref": cmd.process_isolation_evidence_ref,
+                "execution_ledger_reconciliation_ref": cmd.execution_ledger_reconciliation_ref,
+            },
         }),
     ))
     .await?;
@@ -1088,6 +1121,8 @@ mod tests {
         challenges: HashMap<Uuid, ChallengeRow>,
         rotations: HashMap<Uuid, IdempotentRotationRow>,
         audit: Vec<AuditEventRow>,
+        /// 模拟 platform 通道的 accepted 执行槽位数（恢复快照用）。
+        accepted_executions: u64,
     }
 
     fn key_conflict() -> IdentityError {
@@ -1312,6 +1347,9 @@ mod tests {
         async fn audit_insert(&mut self, row: AuditEventRow) -> Result<(), IdentityError> {
             self.audit.push(row);
             Ok(())
+        }
+        async fn accepted_executions_pending_release(&mut self) -> Result<u64, IdentityError> {
+            Ok(self.accepted_executions)
         }
     }
 
@@ -1959,6 +1997,141 @@ mod tests {
             execution_ledger_reconciliation_ref: "incident/INC-104/ledger-reconciliation".into(),
         };
         assert!(futures_block(recover_key(&mut tx, &p, missing_evidence)).is_err());
+    }
+
+    #[test]
+    fn recovery_fails_closed_while_runner_recently_authenticated() {
+        let now = Utc::now();
+        let p = ports(now);
+        let mut tx = MemTx::default();
+        let computer_id = Uuid::new_v4();
+        let runner_id = seed_runner(&mut tx, &p, computer_id, 0x11);
+        tx.runners
+            .get_mut(&runner_id)
+            .unwrap()
+            .last_authenticated_at = Some(now - chrono::TimeDelta::seconds(60));
+
+        let err = futures_block(recover_key(
+            &mut tx,
+            &p,
+            RecoverKeyCommand {
+                computer_id,
+                new_public_key: vec![0x55; 32],
+                operator: "admin-1".into(),
+                reason: "private key lost".into(),
+                process_isolation_evidence_ref: "incident/INC-104/host-isolation".into(),
+                execution_ledger_reconciliation_ref: "incident/INC-104/ledger-reconciliation"
+                    .into(),
+            },
+        ))
+        .expect_err("静默窗口内必须 fail-closed");
+        assert!(
+            matches!(
+                err,
+                IdentityError::RecoveryRunnerRecentlyActive { quiesce_secs, .. }
+                    if quiesce_secs == RECOVERY_QUIESCE_SECONDS
+            ),
+            "必须是静默窗口拒绝：{err}"
+        );
+        // 拒绝路径不得有任何密钥状态变化。
+        assert!(tx.keys.get(&(runner_id, 1)).unwrap().status == KeyStatus::Active);
+        assert!(!tx.keys.contains_key(&(runner_id, 2)));
+        assert!(
+            !tx.audit
+                .iter()
+                .any(|a| a.action == audit_actions::RUNNER_KEY_RECOVERED),
+            "被拒绝的恢复不得写审计成功事件"
+        );
+    }
+
+    #[test]
+    fn recovery_proceeds_after_quiesce_window() {
+        let now = Utc::now();
+        let p = ports(now);
+        let mut tx = MemTx::default();
+        let computer_id = Uuid::new_v4();
+        let runner_id = seed_runner(&mut tx, &p, computer_id, 0x11);
+        tx.runners
+            .get_mut(&runner_id)
+            .unwrap()
+            .last_authenticated_at =
+            Some(now - chrono::TimeDelta::seconds(RECOVERY_QUIESCE_SECONDS + 60));
+
+        let out = futures_block(recover_key(
+            &mut tx,
+            &p,
+            RecoverKeyCommand {
+                computer_id,
+                new_public_key: vec![0x55; 32],
+                operator: "admin-1".into(),
+                reason: "private key lost".into(),
+                process_isolation_evidence_ref: "incident/INC-104/host-isolation".into(),
+                execution_ledger_reconciliation_ref: "incident/INC-104/ledger-reconciliation"
+                    .into(),
+            },
+        ))
+        .expect("静默窗口外恢复必须成功");
+        assert_eq!(out.new_key_version, 2);
+    }
+
+    #[test]
+    fn recovery_audit_separates_sem_observed_from_operator_evidence() {
+        let now = Utc::now();
+        let p = ports(now);
+        let mut tx = MemTx::default();
+        let computer_id = Uuid::new_v4();
+        let runner_id = seed_runner(&mut tx, &p, computer_id, 0x11);
+        tx.runners
+            .get_mut(&runner_id)
+            .unwrap()
+            .last_authenticated_at =
+            Some(now - chrono::TimeDelta::seconds(RECOVERY_QUIESCE_SECONDS + 120));
+        tx.accepted_executions = 3;
+
+        futures_block(recover_key(
+            &mut tx,
+            &p,
+            RecoverKeyCommand {
+                computer_id,
+                new_public_key: vec![0x55; 32],
+                operator: "admin-1".into(),
+                reason: "private key lost".into(),
+                process_isolation_evidence_ref: "incident/INC-104/host-isolation".into(),
+                execution_ledger_reconciliation_ref: "incident/INC-104/ledger-reconciliation"
+                    .into(),
+            },
+        ))
+        .expect("recover");
+
+        let detail = &tx
+            .audit
+            .iter()
+            .find(|a| a.action == audit_actions::RUNNER_KEY_RECOVERED)
+            .expect("恢复必须带审计")
+            .detail;
+        // SEM 自身观测的事实。
+        assert_eq!(
+            detail["sem_observed"]["accepted_executions_pending_release"],
+            serde_json::json!(3),
+            "账本快照必须来自 SEM 自身观测"
+        );
+        assert_eq!(
+            detail["sem_observed"]["operator_evidence_independently_verified"],
+            serde_json::json!(false),
+            "SEM 无法独立验证外部证据，必须如实标注"
+        );
+        assert!(detail["sem_observed"]["last_authenticated_at"].is_string());
+        // 操作员证据单独归档，与 SEM 观测分离。
+        assert_eq!(
+            detail["operator_evidence"]["process_isolation_evidence_ref"],
+            serde_json::json!("incident/INC-104/host-isolation")
+        );
+        assert_eq!(
+            detail["operator_evidence"]["execution_ledger_reconciliation_ref"],
+            serde_json::json!("incident/INC-104/ledger-reconciliation")
+        );
+        // 恢复绝不释放执行槽位。
+        assert_eq!(tx.accepted_executions, 3);
     }
 
     #[test]
