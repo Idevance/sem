@@ -18,7 +18,10 @@
         "enrollment_code": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
         "public_key": "qLOjAUKnuTCGyLp8X6MHQksLKoUqyseKuferQOnMb3o=",
         "algorithm": "ed25519",
-        "runner_metadata": { "runner_version": "0.1.0", "os": "linux" }
+        "runner_metadata": {
+          "runner_version": "0.1.0",
+          "os": "linux"
+        }
       }
     },
     "redeem_result_201": {
@@ -43,7 +46,7 @@
       "canonical_transcript": "{\"audience\":\"sem-runner-channel-v1\",\"authority\":\"sem.internal:8080\",\"challenge_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0004\",\"computer_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002\",\"expires_at\":1795608060,\"issued_at\":1795608000,\"key_version\":1,\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"purpose\":\"authenticate\",\"runner_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003\"}",
       "sem_service": {
         "key_id": "sem-identity-shape",
-        "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==AA=="
+        "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
       }
     },
     "rotation_request": {
@@ -56,7 +59,7 @@
         "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
         "new_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
         "new_key_version": 2,
-        "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==AA=="
+        "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
       }
     }
   },
