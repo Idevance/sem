@@ -38,6 +38,17 @@ pub enum ServiceKeyError {
     Corrupt { path: PathBuf, detail: String },
     #[error("service identity key file {path} key pair mismatch (fail-closed; restore from backup, never regenerate)")]
     KeyMismatch { path: PathBuf },
+    #[error(
+        "service identity key file {path} does not exist and generating a replacement is disabled: \
+         restore the original key file from backup. A new key would be a NEW SEM identity that \
+         every pinned Runner must reject"
+    )]
+    Missing { path: PathBuf },
+    #[error(
+        "refusing to generate a service identity key at {path}: the file already exists. \
+         Generation never overwrites an existing identity; choose a new path"
+    )]
+    Exists { path: PathBuf },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -88,7 +99,22 @@ impl ServiceIdentityKey {
     }
 
     /// 加载并校验配对；任何损坏都 fail-closed（调用方终止启动）。
+    /// 文件不存在时**绝不**生成：返回 [`ServiceKeyError::Missing`]。
     pub fn load(path: &Path) -> Result<Arc<Self>, ServiceKeyError> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ServiceKeyError::Missing {
+                    path: path.to_path_buf(),
+                });
+            }
+            Err(source) => {
+                return Err(ServiceKeyError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
         validate_key_file_permissions(path)?;
         let raw = fs::read_to_string(path).map_err(|source| ServiceKeyError::Io {
             path: path.to_path_buf(),
@@ -147,6 +173,30 @@ impl ServiceIdentityKey {
 
     /// 生成新密钥并原子落盘；并发首次启动时输家加载既有文件（同身份）。
     pub fn create(path: &Path) -> Result<Arc<Self>, ServiceKeyError> {
+        let (key, _loaded_existing) = Self::create_inner(path)?;
+        Ok(key)
+    }
+
+    /// 为信任锚轮换生成一把**新的**服务身份密钥，写入一个尚不存在的路径。
+    /// 与 [`Self::create`] 的区别：这里绝不允许"目标已存在就加载既有文件"
+    /// ——轮换的第一步必须产出一把与当前身份不同的新钥；目标已存在
+    /// （含并发竞态下由他人创建）一律 fail-closed，且不改动既有文件。
+    pub fn generate_at(path: &Path) -> Result<Arc<Self>, ServiceKeyError> {
+        if path.exists() {
+            return Err(ServiceKeyError::Exists {
+                path: path.to_path_buf(),
+            });
+        }
+        let (key, loaded_existing) = Self::create_inner(path)?;
+        if loaded_existing {
+            return Err(ServiceKeyError::Exists {
+                path: path.to_path_buf(),
+            });
+        }
+        Ok(key)
+    }
+
+    fn create_inner(path: &Path) -> Result<(Arc<Self>, bool), ServiceKeyError> {
         let signing = super::crypto::generate_signing_key();
         let public_key = signing.verifying_key().to_bytes();
         let key_id = format!(
@@ -212,7 +262,7 @@ impl ServiceIdentityKey {
         match linked {
             Ok(()) => {}
             Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Self::load(path);
+                return Self::load(path).map(|key| (key, true));
             }
             Err(source) => {
                 return Err(ServiceKeyError::Io {
@@ -225,12 +275,15 @@ impl ServiceIdentityKey {
         // more restrictive); unsafe or unusable modes fail closed.
         validate_key_file_permissions(path)?;
 
-        Ok(Arc::new(Self {
-            key_id,
-            signing,
-            public_key,
-            created_at,
-        }))
+        Ok((
+            Arc::new(Self {
+                key_id,
+                signing,
+                public_key,
+                created_at,
+            }),
+            false,
+        ))
     }
 
     pub fn key_id(&self) -> &str {
@@ -247,6 +300,18 @@ impl ServiceIdentityKey {
 
     pub fn public_key_base64(&self) -> String {
         base64_encode(&self.public_key)
+    }
+
+    /// 公钥的 SHA-256 指纹（对 32 字节原始公钥字节求哈希，小写 hex）。
+    /// 这是给管理员经独立渠道核对信任锚用的标识；`key_id` 只是公钥前
+    /// 4 字节的便于阅读的标签（32 bit，不是安全标识符），pin 必须核对
+    /// 完整公钥或本指纹。
+    pub fn public_key_sha256(&self) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(self.public_key)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 
     pub fn signing(&self) -> &ed25519_dalek::SigningKey {
@@ -526,6 +591,86 @@ mod tests {
             "service identity key 与 D-04 签名密钥是不同密钥"
         );
         assert!(service.key_id().starts_with("sem-identity-"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn load_never_generates_a_missing_key() {
+        let dir = tempdir();
+        let path = dir.join("missing.json");
+        match ServiceIdentityKey::load(&path) {
+            Err(ServiceKeyError::Missing { path: reported }) => assert_eq!(reported, path),
+            other => panic!("expected Missing, got {other:?}"),
+        }
+        assert!(!path.exists(), "load must not create the file");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn generate_at_creates_a_distinct_key_and_never_overwrites() {
+        let dir = tempdir();
+        let active = dir.join("sem-service-key.json");
+        let current = ServiceIdentityKey::load_or_create(&active).expect("current");
+
+        // 轮换第一步：在全新路径生成一把与当前身份不同的新钥。
+        let staged_path = dir.join("sem-service-key-next.json");
+        let staged = ServiceIdentityKey::generate_at(&staged_path).expect("generate");
+        assert_ne!(staged.key_id(), current.key_id());
+        assert_ne!(staged.public_key_bytes(), current.public_key_bytes());
+        assert_ne!(staged.public_key_sha256(), current.public_key_sha256());
+        let reloaded = ServiceIdentityKey::load(&staged_path).expect("reload staged");
+        assert_eq!(reloaded.public_key_bytes(), staged.public_key_bytes());
+
+        // 目标已存在：拒绝，且既有文件逐字节不变。
+        let before = fs::read(&staged_path).unwrap();
+        match ServiceIdentityKey::generate_at(&staged_path) {
+            Err(ServiceKeyError::Exists { .. }) => {}
+            other => panic!("expected Exists, got {other:?}"),
+        }
+        assert_eq!(fs::read(&staged_path).unwrap(), before);
+
+        // 对当前身份文件调用 generate 同样拒绝（最常见的误操作）。
+        let active_before = fs::read(&active).unwrap();
+        assert!(matches!(
+            ServiceIdentityKey::generate_at(&active),
+            Err(ServiceKeyError::Exists { .. })
+        ));
+        assert_eq!(fs::read(&active).unwrap(), active_before);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn public_key_fingerprint_is_sha256_of_the_raw_public_key_bytes() {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+        let hex =
+            |bytes: &[u8]| -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() };
+
+        let dir = tempdir();
+        let path = dir.join("sem-service-key.json");
+        let key = ServiceIdentityKey::load_or_create(&path).expect("create");
+        let fingerprint = key.public_key_sha256();
+        assert_eq!(fingerprint.len(), 64);
+        assert!(
+            fingerprint
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "小写 hex"
+        );
+        assert_eq!(fingerprint, hex(&Sha256::digest(key.public_key_bytes())));
+        // 对 base64 文本（而不是原始字节）求哈希是常见的误算——必须不成立。
+        assert_ne!(
+            fingerprint,
+            hex(&Sha256::digest(key.public_key_base64().as_bytes()))
+        );
+        assert_eq!(
+            STANDARD.decode(key.public_key_base64()).unwrap().as_slice(),
+            key.public_key_bytes()
+        );
+        // key_id 只是公钥前 4 字节的标签，不是安全标识符。
+        assert!(key.key_id().starts_with("sem-identity-"));
+        assert_eq!(key.key_id().len(), "sem-identity-".len() + 8);
         let _ = fs::remove_dir_all(dir);
     }
 }
