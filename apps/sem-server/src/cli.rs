@@ -207,11 +207,13 @@ pub async fn run_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                 new_public_key: public_key,
                 operator: flags.required("operator")?,
                 reason: flags.required("reason")?,
+                process_isolation_evidence_ref: flags.required("process-isolation-evidence-ref")?,
+                execution_ledger_reconciliation_ref: flags.required("ledger-reconciliation-ref")?,
             };
             let outcome = in_tx!(&pool, tx, recover_key(&mut tx, &ports, cmd))
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
             println!(
-                "runner {} recovered: new key_version {} (ComputerId unchanged, audited)",
+                "runner {} identity key replaced: new key_version {} (ComputerId unchanged, execution slot unchanged; evidence references audited)",
                 outcome.runner_id, outcome.new_key_version
             );
             Ok(())
