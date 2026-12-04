@@ -162,10 +162,11 @@ transcript = {
 | `POST /internal/runner/v1/keys/rotations` | rotation 签名 → 新 key_version | 持当前私钥 |
 
 - 请求/响应 DTO 在 `crates/sem-protocol`（`runner_identity` 模块），镜像现有 envelope 风格（`message_type`/`schema_version`/request_id），错误复用 `ProtocolErrorEnvelope` 形状（runner 通道自己的 code 枚举）。
-- **传输机密性门禁**（V1 事实：SEM 进程无 TLS 终结）：
-  - env `SEM_RUNNER_CHANNEL_MODE` ∈ `disabled`（**默认**，通道整体关闭，redeem 等 → 503 fail-closed）/ `internal-http`（显式声明内网明文，启动时高声告警，审计事件记录 transport 模式）/ `https`（操作者声明前置 TLS 终结已就位，注册码不得经明文 HTTP）。
-  - V1 **不实现进程内 TLS 终结**（已知限制，非安全豁免）：生产部署必须由 TLS 终结入口（网关）承载 runner 通道并以 `https` 模式启动；`internal-http` 仅限受控内网开发/试运行。
-  - Runner 客户端侧（另一仓库）职责：HTTPS 证书强校验、无跳过校验配置、不跟随跨 origin 重定向——SEM 侧文档明示要求；SEM 交付物中不存在任何「跳过校验」的服务端配置项。
+- **传输机密性与可信入口门禁**（V1 事实：SEM 进程无 TLS 终结）：
+  - env `SEM_RUNNER_CHANNEL_MODE` ∈ `disabled`（**默认**，通道整体关闭，redeem 等 → 503 fail-closed）/ `internal-http`（显式声明内网明文，启动时高声告警，审计事件记录 transport 模式）/ `https`（必须同时配置至少 32 字节的 `SEM_RUNNER_TRUSTED_INGRESS_TOKEN`）。
+  - `https` 模式下，SEM 仅接受带 `X-SEM-Trusted-Ingress-Token` 且常量时间匹配的请求；TLS ingress 必须删除外部客户端传入的同名 header，再注入内部共享令牌。无令牌/错误令牌的直连后端请求分别 fail-closed（503/403）。
+  - V1 **不实现进程内 TLS 终结**：可信 ingress 必须终结 TLS、验证 Runner 证书、剥离外部伪造 header 并注入令牌；SEM 后端还必须绑定私有接口/Unix socket 或受防火墙保护，不能暴露给不可信网络。共享令牌只认证 ingress→backend 跳，不代替 TLS，也不证明进程退出。
+  - `internal-http` 仅限受控内网开发/试运行。Runner 客户端必须验证 TLS 证书、禁止跳过校验和跨 origin 重定向。
 - 该通道不经过 Platform 通道的 D-04 验签中间件（身份模型不同）；两通道路由隔离。
 
 ## 10. 数据库迁移 `0002_computer_identity.sql`
