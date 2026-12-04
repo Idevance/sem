@@ -116,6 +116,10 @@ pub struct RecoverKeyCommand {
     pub new_public_key: Vec<u8>,
     pub operator: String,
     pub reason: String,
+    /// Reference to independently obtained host/process isolation evidence.
+    pub process_isolation_evidence_ref: String,
+    /// Reference to the execution-ledger reconciliation record.
+    pub execution_ledger_reconciliation_ref: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -893,6 +897,12 @@ pub async fn recover_key(
     if cmd.reason.trim().is_empty() {
         return Err(IdentityError::StoreConflict("reason required".into()));
     }
+    if cmd.process_isolation_evidence_ref.trim().is_empty() {
+        return Err(IdentityError::StoreConflict("process isolation evidence reference required".into()));
+    }
+    if cmd.execution_ledger_reconciliation_ref.trim().is_empty() {
+        return Err(IdentityError::StoreConflict("execution ledger reconciliation reference required".into()));
+    }
 
     let computer = tx
         .computer_get(cmd.computer_id)
@@ -939,6 +949,8 @@ pub async fn recover_key(
         Some(&cmd.operator),
         serde_json::json!({
             "reason": cmd.reason,
+            "process_isolation_evidence_ref": cmd.process_isolation_evidence_ref,
+            "execution_ledger_reconciliation_ref": cmd.execution_ledger_reconciliation_ref,
             "from_key_version": current_key.key_version,
             "to_key_version": next_version.0,
         }),
@@ -1898,6 +1910,8 @@ mod tests {
                 new_public_key: vec![0x55; 32],
                 operator: "admin-1".into(),
                 reason: "private key lost".into(),
+                process_isolation_evidence_ref: "incident/INC-104/host-isolation".into(),
+                execution_ledger_reconciliation_ref: "incident/INC-104/ledger-reconciliation".into(),
             },
         ))
         .expect("recover");
@@ -1923,6 +1937,8 @@ mod tests {
                 new_public_key: vec![0x66; 32],
                 operator: "admin-1".into(),
                 reason: "  ".into(),
+                process_isolation_evidence_ref: "incident/INC-104/host-isolation".into(),
+                execution_ledger_reconciliation_ref: "incident/INC-104/ledger-reconciliation".into(),
             },
         ))
         .is_err());
