@@ -17,7 +17,7 @@ use sem_infrastructure::identity::crypto::{
 };
 use sem_infrastructure::identity::service_key::ServiceIdentityKey;
 use sem_infrastructure::identity::store::PgIdentityTx;
-use sem_infrastructure::identity::{ChannelMode, RunnerChannelState};
+use sem_infrastructure::identity::{CanonicalAuthority, ChannelMode, RunnerChannelState};
 
 fn test_ports(service_key: Arc<ServiceIdentityKey>) -> IdentityPorts {
     IdentityPorts {
@@ -28,6 +28,10 @@ fn test_ports(service_key: Arc<ServiceIdentityKey>) -> IdentityPorts {
         verifier: Arc::new(Ed25519RunnerKeyVerifier),
         signer: Arc::new(ServiceKeySignerAdapter::new(service_key)),
     }
+}
+
+fn test_authority() -> CanonicalAuthority {
+    CanonicalAuthority::parse("sem.internal:8080").expect("canonical authority")
 }
 
 fn service_key() -> Arc<ServiceIdentityKey> {
@@ -50,6 +54,7 @@ fn runner_router(pool: PgPool, mode: ChannelMode) -> axum::Router {
     let state = RunnerChannelState {
         mode,
         trusted_ingress_token: Some("test-ingress-token-0123456789abcdef".into()),
+        authority: Some(test_authority()),
         ports: Arc::new(test_ports(service_key())),
         pool,
     };
@@ -132,6 +137,7 @@ async fn https_mode_rejects_requests_that_bypass_trusted_ingress(pool: PgPool) {
     let state = RunnerChannelState {
         mode: ChannelMode::Https,
         trusted_ingress_token: Some("test-ingress-token-0123456789abcdef".into()),
+        authority: Some(test_authority()),
         ports: Arc::new(test_ports(service_key())),
         pool,
     };

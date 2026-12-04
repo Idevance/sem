@@ -5,7 +5,10 @@
 //!   永不进 tracing/日志/错误信息；
 //! - admin 命令不做远程认证——同机执行即受信操作员，操作者身份以
 //!   `--operator` 显式记录进审计；
-//! - 丢钥恢复走本 CLI，不提供任何匿名 HTTP 恢复端点。
+//! - 丢钥恢复走本 CLI，不提供任何匿名 HTTP 恢复端点；
+//! - `identity service-key show|generate` 是信任锚的本地管理面：只输出公钥
+//!   材料（key_id / 公钥 / SHA-256 指纹），私钥永不离开密钥文件；`show`
+//!   只加载、绝不生成；`generate` 只写全新路径、绝不覆盖既有身份。
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -15,7 +18,9 @@ use sem_application::identity::{
 };
 use sem_application::identity_ports::{IdentityPorts, RunnerKeyVerifier, ServiceKeySigner};
 use sem_domain::IdentityError;
+use sem_infrastructure::identity::service_key::{ServiceIdentityKey, ServiceKeyError};
 use sqlx::PgPool;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -140,10 +145,137 @@ macro_rules! in_tx {
     }};
 }
 
+/// SEM Service Identity Key 的路径：`SEM_SERVICE_KEY_PATH`，默认
+/// `data/sem-service-key.json`。`serve` 与 `identity service-key show` 共用
+/// 同一解析，保证管理员看到的就是服务加载的那一把。
+pub(crate) fn service_key_path_from_env() -> String {
+    std::env::var("SEM_SERVICE_KEY_PATH").unwrap_or_else(|_| "data/sem-service-key.json".to_owned())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputFormat {
+    Text,
+    Json,
+}
+
+impl OutputFormat {
+    fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None | Some("text") => Ok(Self::Text),
+            Some("json") => Ok(Self::Json),
+            Some(other) => Err(format!(
+                "invalid --format {other:?} (expected text or json)"
+            )),
+        }
+    }
+}
+
+/// 信任锚的公钥材料。**只含公钥**：私钥 seed 不在本结构可触及的范围内
+/// （`ServiceIdentityKey` 不暴露 seed），因此任何格式化路径都输出不了它。
+pub(crate) fn render_service_key_public(
+    key: &ServiceIdentityKey,
+    heading: &str,
+    format: OutputFormat,
+) -> String {
+    match format {
+        OutputFormat::Text => format!(
+            "{heading}\n\
+             key_id:            {}\n\
+             public_key:        {}\n\
+             public_key_sha256: {}\n\
+             created_at:        {}\n",
+            key.key_id(),
+            key.public_key_base64(),
+            key.public_key_sha256(),
+            key.created_at(),
+        ),
+        OutputFormat::Json => serde_json::json!({
+            "key_id": key.key_id(),
+            "public_key": key.public_key_base64(),
+            "public_key_sha256": key.public_key_sha256(),
+            "created_at": key.created_at(),
+        })
+        .to_string(),
+    }
+}
+
+/// `main` 以 Debug 形式打印 `Err`，枚举会显示成 `Missing { path }` 而不是
+/// 面向运维的说明；转成字符串让 Display 文案原样到达 stderr（文案里只有
+/// 路径，没有密钥材料）。
+fn service_key_error(error: ServiceKeyError) -> Box<dyn std::error::Error> {
+    error.to_string().into()
+}
+
+/// `sem-server admin identity service-key show|generate`。
+///
+/// - `show [--service-key-path <path>] [--format text|json]`：读取既有信任锚，
+///   输出 key_id / 公钥 / SHA-256 指纹。文件不存在时**失败**，绝不生成。
+/// - `generate --out <path> [--format ...]`：在全新路径生成一把新钥（轮换
+///   第一步）。目标已存在时**失败**且不改动既有文件。
+///
+/// 这两个命令不需要数据库，因此在连接数据库之前处理。
+fn run_service_key_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(action) = args.first().map(String::as_str) else {
+        return Err("identity service-key requires an action: show | generate".into());
+    };
+    let flags = Flags::parse(&args[1..]).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let format = OutputFormat::parse(flags.optional("format").as_deref())?;
+    match action {
+        "show" => {
+            let path = flags
+                .optional("service-key-path")
+                .unwrap_or_else(service_key_path_from_env);
+            // 只加载：公钥导出绝不能成为"顺手生成一把新身份"的副作用。
+            let key = ServiceIdentityKey::load(Path::new(&path)).map_err(service_key_error)?;
+            print!(
+                "{}",
+                render_service_key_public(
+                    &key,
+                    "SEM service identity key (existing trust anchor)",
+                    format,
+                )
+            );
+            eprintln!(
+                "Distribute ONLY the public key and fingerprint above, through an independent \
+                 authenticated channel. Never trust a key learned from a Runner HTTP response \
+                 (no TOFU). The private key never leaves this file."
+            );
+            Ok(())
+        }
+        "generate" => {
+            let out: PathBuf = flags.required("out")?.into();
+            let key = ServiceIdentityKey::generate_at(&out).map_err(service_key_error)?;
+            print!(
+                "{}",
+                render_service_key_public(
+                    &key,
+                    "NEW SEM service identity key (staged; NOT active yet)",
+                    format,
+                )
+            );
+            eprintln!(
+                "Staged key written to {}. It is NOT active until the server is pointed at it. \
+                 Distribute its public key and fingerprint and have every Runner add it to its \
+                 trust set BEFORE switching. Generation never overwrites an existing key file.",
+                out.display()
+            );
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown identity service-key action {other:?}; expected: show | generate"
+        )
+        .into()),
+    }
+}
+
 pub async fn run_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let Some(command) = args.first() else {
         return Err("admin requires a subcommand (computer|enrollment|runner|identity)".into());
     };
+    // 信任锚管理不需要数据库：在 require_pool() 之前处理。
+    if command == "identity" && args.get(1).map(String::as_str) == Some("service-key") {
+        return run_service_key_command(&args[2..]);
+    }
     let pool = require_pool()
         .await
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
@@ -212,9 +344,29 @@ pub async fn run_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             };
             let outcome = in_tx!(&pool, tx, recover_key(&mut tx, &ports, cmd))
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            // 输出如实区分：这是身份密钥恢复，不是执行恢复。SEM 没有验证
+            // 操作员提供的证据引用，也没有建立任何进程隔离。
             println!(
-                "runner {} identity key replaced: new key_version {} (ComputerId unchanged, execution slot unchanged; evidence references audited)",
+                "runner {} identity key replaced: new key_version {} (ComputerId and RunnerId unchanged)",
                 outcome.runner_id, outcome.new_key_version
+            );
+            println!("the OLD key is revoked immediately and can no longer authenticate;");
+            println!(
+                "  install the new private key on the host and authenticate with key_version {}.",
+                outcome.new_key_version
+            );
+            println!();
+            println!("THIS IS IDENTITY RECOVERY ONLY. It does NOT:");
+            println!("  - release, reassign or authorize any execution slot (no execution state changed);");
+            println!("  - prove the old Runner process exited, the old host was isolated,");
+            println!("    or a partitioned old Runner lost its execution capability;");
+            println!("  - perform or replace execution-ledger reconciliation.");
+            println!("The 900s quiescence gate only shows no successful authentication within the");
+            println!("window; it is an activity observation, not process-isolation evidence.");
+            println!("The evidence references were recorded as UNVERIFIED operator references:");
+            println!("SEM cannot validate them. Execution release stays quarantined until the");
+            println!(
+                "execution-control layer independently confirms isolation and reconciliation."
             );
             Ok(())
         }
@@ -230,7 +382,8 @@ pub async fn run_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         }
         (other, _) => Err(format!(
             "unknown admin subcommand {other:?}; expected: computer create-enrollment | \
-             computer list | enrollment revoke | runner recover-key | identity audit"
+             computer list | enrollment revoke | runner recover-key | identity audit | \
+             identity service-key show | identity service-key generate"
         )
         .into()),
     }
@@ -324,4 +477,98 @@ async fn print_identity_audit(pool: &PgPool, computer_id: Uuid) -> Result<(), sq
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tempdir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sem-cli-key-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn private_seed_of(key_file: &Path) -> String {
+        let raw = std::fs::read_to_string(key_file).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        value["private_key"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn service_key_text_render_carries_public_material_only() {
+        let dir = tempdir();
+        let path = dir.join("sem-service-key.json");
+        let key = ServiceIdentityKey::load_or_create(&path).expect("create");
+        let rendered = render_service_key_public(&key, "HEADING", OutputFormat::Text);
+
+        assert!(rendered.starts_with("HEADING\n"));
+        assert!(rendered.contains(&format!("key_id:            {}\n", key.key_id())));
+        assert!(rendered.contains(&format!("public_key:        {}\n", key.public_key_base64())));
+        assert!(rendered.contains(&format!("public_key_sha256: {}\n", key.public_key_sha256())));
+        // 私钥 seed 的 base64 绝不出现在输出里。
+        let seed = private_seed_of(&path);
+        assert!(!seed.is_empty());
+        assert!(!rendered.contains(&seed), "私钥不得进入 show 输出");
+        assert!(!format!("{key:?}").contains(&seed), "Debug 同样不得带私钥");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn service_key_json_render_has_a_stable_public_only_shape() {
+        let dir = tempdir();
+        let path = dir.join("sem-service-key.json");
+        let key = ServiceIdentityKey::load_or_create(&path).expect("create");
+        let rendered = render_service_key_public(&key, "ignored", OutputFormat::Json);
+        let value: serde_json::Value = serde_json::from_str(&rendered).expect("valid json");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "key_id": key.key_id(),
+                "public_key": key.public_key_base64(),
+                "public_key_sha256": key.public_key_sha256(),
+                "created_at": key.created_at(),
+            })
+        );
+        assert_eq!(
+            value.as_object().unwrap().len(),
+            4,
+            "JSON 输出不得携带多余字段"
+        );
+        assert!(!rendered.contains(&private_seed_of(&path)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn output_format_is_strict() {
+        assert_eq!(OutputFormat::parse(None), Ok(OutputFormat::Text));
+        assert_eq!(OutputFormat::parse(Some("text")), Ok(OutputFormat::Text));
+        assert_eq!(OutputFormat::parse(Some("json")), Ok(OutputFormat::Json));
+        for bad in ["JSON", "", "yaml"] {
+            assert!(
+                OutputFormat::parse(Some(bad)).is_err(),
+                "{bad:?} 必须被拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_reject_values_without_a_flag_and_duplicate_flags() {
+        let args = ["--format".to_string()];
+        assert!(Flags::parse(&args).is_err());
+        let args = [
+            "--out".to_string(),
+            "a".to_string(),
+            "--out".to_string(),
+            "b".to_string(),
+        ];
+        assert!(Flags::parse(&args).is_err());
+    }
 }
