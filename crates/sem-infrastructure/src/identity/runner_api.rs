@@ -8,9 +8,9 @@
 //! - `disabled`（默认）：通道整体关闭，任何请求 → 503 fail-closed；
 //! - `internal-http`：显式声明的内网明文模式（启动时高声告警；审计记录
 //!   transport 模式）——仅限受控内网开发/试运行，不得用于生产；
-//! - `https`：操作者声明前置 TLS 终结已就位（注册码不得经明文 HTTP）。
+//! - `https`：前置 TLS ingress 必须注入独立共享令牌；SEM 验证令牌后才接受请求（注册码不得经明文 HTTP）。
 //!   V1 不实现进程内 TLS 终结（已知限制）；生产部署必须由 TLS 终结入口
-//!   承载 runner 通道，客户端证书强校验是 Runner 侧的强制要求（SEM 交付
+//!   承载 runner 通道、剥离外部同名头并注入 `SEM_RUNNER_TRUSTED_INGRESS_TOKEN`；客户端证书强校验是 Runner 侧的强制要求（SEM 交付
 //!   物中不存在任何「跳过校验」配置项）。
 
 use axum::body::Bytes;
@@ -42,6 +42,7 @@ use super::store::PgIdentityTx;
 
 pub const RUNNER_API_PREFIX: &str = "/internal/runner/v1";
 const HEADER_HOST: &str = "host";
+const HEADER_TRUSTED_INGRESS: &str = "x-sem-trusted-ingress-token";
 const TRANSPORT_INTERNAL_HTTP: &str = "internal-http";
 const TRANSPORT_HTTPS: &str = "https";
 
@@ -81,6 +82,8 @@ impl std::str::FromStr for ChannelMode {
 
 pub struct RunnerChannelState {
     pub mode: ChannelMode,
+    /// Shared secret injected only by the trusted TLS ingress; required in Https mode.
+    pub trusted_ingress_token: Option<String>,
     pub ports: Arc<IdentityPorts>,
     pub pool: PgPool,
 }
@@ -107,7 +110,19 @@ pub fn router(state: Arc<RunnerChannelState>) -> Router {
         .with_state(state)
 }
 
-/// fail-closed 门禁：默认 disabled 时整个通道 503。
+/// Constant-time comparison for the trusted-ingress bearer token.
+/// The reverse proxy MUST strip any client-supplied copy and inject its own value.
+fn constant_time_token_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right.iter())
+        .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+        == 0
+}
+
+/// fail-closed 门禁：默认 disabled 时整个通道 503；Https 模式只接受可信 TLS ingress 注入的令牌。
 async fn gate(
     State(state): State<Arc<RunnerChannelState>>,
     request: Request,
@@ -120,6 +135,26 @@ async fn gate(
             ProtocolErrorClass::Transient,
             "runner channel is disabled (set SEM_RUNNER_CHANNEL_MODE to enable)",
         );
+    }
+    if state.mode == ChannelMode::Https {
+        let Some(expected) = state.trusted_ingress_token.as_deref() else {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                error_codes::TRUSTED_INGRESS_REQUIRED,
+                ProtocolErrorClass::Transient,
+                "HTTPS mode is not ready: trusted ingress token is not configured",
+            );
+        };
+        let supplied = request.headers().get(HEADER_TRUSTED_INGRESS)
+            .and_then(|value| value.to_str().ok());
+        if !supplied.is_some_and(|value| constant_time_token_eq(value.as_bytes(), expected.as_bytes())) {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                error_codes::TRUSTED_INGRESS_REQUIRED,
+                ProtocolErrorClass::Protocol,
+                "request did not arrive through the configured trusted TLS ingress",
+            );
+        }
     }
     next.run(request).await
 }
