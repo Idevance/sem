@@ -117,9 +117,13 @@ pub struct RecoverKeyCommand {
     pub new_public_key: Vec<u8>,
     pub operator: String,
     pub reason: String,
-    /// Reference to independently obtained host/process isolation evidence.
+    /// 操作员提供的「主机/进程隔离证据」引用。**SEM 不验证该引用**：
+    /// V1 没有独立的进程隔离证据来源，此字段只是强制的审批留痕，在审计中
+    /// 以 `operator_evidence`（未验证）归档，与 `sem_observed`（SEM 自身
+    /// 观测）分开。传入非空字符串不代表隔离已成立。
     pub process_isolation_evidence_ref: String,
-    /// Reference to the execution-ledger reconciliation record.
+    /// 操作员提供的「执行台账对账记录」引用。同样是**未验证**的留痕；
+    /// 身份恢复不释放任何执行槽位，对账结论由执行控制层负责。
     pub execution_ledger_reconciliation_ref: String,
 }
 
@@ -961,13 +965,15 @@ pub async fn recover_key(
         .ok_or(IdentityError::RunnerUnknown)?;
     let next_version = KeyVersion(current_key.key_version).next()?;
 
-    // SEM 自身可验证的隔离前置条件（fail-closed，不依赖操作员字符串）：
-    // runner 在静默窗口内有过认证 → 旧进程很可能仍持有旧密钥提交请求，
-    // 此时换密钥会造成新旧进程并存的不确定状态。必须等 runner 静默满
-    // 整个窗口（旧进程停止/被隔离后不会再有认证记录），才允许恢复。
-    // 丢钥场景下旧 runner 无法再认证（密钥已丢），窗口会自然过期；
-    // 若窗口不过期，说明有人仍在用旧密钥活动——这本身就是拒绝恢复的
-    // 理由。不提供绕过开关。
+    // 活跃度静默门（fail-closed，只依赖 SEM 自身的认证账本，不依赖操作员
+    // 字符串）：窗口内有过成功认证 → 旧密钥仍在被使用，此时换钥会产生
+    // 新旧持钥者并存的不确定状态，拒绝恢复。丢钥场景下旧 runner 无法再
+    // 认证，窗口会自然过期。不提供绕过开关。
+    //
+    // 如实边界：静默满窗口 **不等于** 旧进程已退出或旧主机已被隔离——旧
+    // 进程可以存活但静默（被防火墙丢弃、网络分区、或只是暂时没有请求）。
+    // 本门只排除"仍在成功认证"这一种可观测情形，不是隔离证明，也不能被
+    // 当作隔离证明引用；真正的隔离证据在 V1 没有系统内来源。
     if let Some(last_authenticated_at) = runner.last_authenticated_at {
         let since = now - last_authenticated_at;
         if since.num_seconds() < RECOVERY_QUIESCE_SECONDS {
@@ -977,9 +983,16 @@ pub async fn recover_key(
             });
         }
     }
+    let quiesce_observation = if runner.last_authenticated_at.is_some() {
+        "no_successful_authentication_within_window"
+    } else {
+        "never_authenticated"
+    };
 
     // SEM 自身账本快照：恢复绝不释放执行槽位（release 是唯一合法路径），
-    // 这里只读取 pending 数量供审计比对操作员的对账证据。
+    // 这里只读取 pending 数量供审计比对操作员的对账证据。V1 没有
+    // execution ↔ runner 绑定，该计数是全库范围、无法归属到本 runner，
+    // 审计中必须如实标注作用域（见 identity_ports 的端口说明）。
     let pending_executions = tx.accepted_executions_pending_release().await?;
 
     // 恢复同样先撤旧再插新（partial unique 语句级约束；同事务回滚安全）。
@@ -1012,11 +1025,26 @@ pub async fn recover_key(
             "reason": cmd.reason,
             "from_key_version": current_key.key_version,
             "to_key_version": next_version.0,
-            // SEM 自身观测的事实（可信来源：本库）。
+            // 本次操作只是身份密钥恢复（Identity Recovery）；它与执行恢复
+            // （Execution Recovery）是两个独立状态转换——这里不释放任何
+            // 执行槽位、不改任何执行状态，也不授权第二个执行者。
+            "recovery_scope": {
+                "kind": "identity_key_recovery_only",
+                "runner_id": runner.runner_id.to_string(),
+                "execution_slots_released": 0,
+                "execution_state_changed": false,
+            },
+            // SEM 自身账本观测的事实（可信来源：本库）。静默窗口只是
+            // "窗口内无成功认证"，不是进程隔离证明。
             "sem_observed": {
                 "last_authenticated_at": runner.last_authenticated_at,
                 "quiesce_window_seconds": RECOVERY_QUIESCE_SECONDS,
+                "quiesce_observation": quiesce_observation,
+                // 身份恢复在定义上不建立进程隔离，恒为 false。
+                "process_isolation_established": false,
                 "accepted_executions_pending_release": pending_executions,
+                "accepted_executions_scope": "database_wide_unscoped",
+                "runner_execution_binding_available": false,
                 // SEM 无法独立验证外部提供的证据字符串，如实标注。
                 "operator_evidence_independently_verified": false,
             },
@@ -1024,6 +1052,7 @@ pub async fn recover_key(
             "operator_evidence": {
                 "process_isolation_evidence_ref": cmd.process_isolation_evidence_ref,
                 "execution_ledger_reconciliation_ref": cmd.execution_ledger_reconciliation_ref,
+                "verification": "unverified_operator_reference",
             },
         }),
     ))
@@ -2022,7 +2051,8 @@ mod tests {
         ))
         .is_err());
 
-        // 缺少独立隔离证据或执行台账核对引用时必须 fail-closed。
+        // 证据引用缺失时必须 fail-closed。注意：这里只校验"引用非空"，
+        // 是审批留痕的完整性检查——SEM 不验证引用内容，非空也不代表隔离成立。
         let missing_evidence = RecoverKeyCommand {
             computer_id,
             new_public_key: vec![0x66; 32],
@@ -2156,7 +2186,26 @@ mod tests {
             "SEM 无法独立验证外部证据，必须如实标注"
         );
         assert!(detail["sem_observed"]["last_authenticated_at"].is_string());
-        // 操作员证据单独归档，与 SEM 观测分离。
+        // 静默窗口只是活跃度观测，不是隔离证明：审计必须如实标注。
+        assert_eq!(
+            detail["sem_observed"]["process_isolation_established"],
+            serde_json::json!(false),
+            "身份恢复不建立进程隔离"
+        );
+        assert_eq!(
+            detail["sem_observed"]["quiesce_observation"],
+            serde_json::json!("no_successful_authentication_within_window")
+        );
+        assert_eq!(
+            detail["sem_observed"]["accepted_executions_scope"],
+            serde_json::json!("database_wide_unscoped"),
+            "V1 无 execution↔runner 绑定，账本快照是全库范围"
+        );
+        assert_eq!(
+            detail["sem_observed"]["runner_execution_binding_available"],
+            serde_json::json!(false)
+        );
+        // 操作员证据单独归档，与 SEM 观测分离，并显式标注为未验证。
         assert_eq!(
             detail["operator_evidence"]["process_isolation_evidence_ref"],
             serde_json::json!("incident/INC-104/host-isolation")
@@ -2165,8 +2214,69 @@ mod tests {
             detail["operator_evidence"]["execution_ledger_reconciliation_ref"],
             serde_json::json!("incident/INC-104/ledger-reconciliation")
         );
+        assert_eq!(
+            detail["operator_evidence"]["verification"],
+            serde_json::json!("unverified_operator_reference"),
+            "操作员字符串不是独立验证证据"
+        );
+        // 身份恢复 ≠ 执行恢复：不释放执行槽位。
+        assert_eq!(
+            detail["recovery_scope"]["execution_slots_released"],
+            serde_json::json!(0)
+        );
+        assert_eq!(
+            detail["recovery_scope"]["execution_state_changed"],
+            serde_json::json!(false)
+        );
         // 恢复绝不释放执行槽位。
         assert_eq!(tx.accepted_executions, 3);
+    }
+
+    #[test]
+    fn recovery_audit_marks_never_authenticated_runner() {
+        let now = Utc::now();
+        let p = ports(now);
+        let mut tx = MemTx::default();
+        let computer_id = Uuid::new_v4();
+        let runner_id = seed_runner(&mut tx, &p, computer_id, 0x11);
+        assert!(
+            tx.runners[&runner_id].last_authenticated_at.is_none(),
+            "从未认证的 runner 无静默窗口可等待"
+        );
+
+        futures_block(recover_key(
+            &mut tx,
+            &p,
+            RecoverKeyCommand {
+                computer_id,
+                new_public_key: vec![0x55; 32],
+                operator: "admin-1".into(),
+                reason: "private key lost".into(),
+                process_isolation_evidence_ref: "incident/INC-105/first-use-loss".into(),
+                execution_ledger_reconciliation_ref: "incident/INC-105/ledger".into(),
+            },
+        ))
+        .expect("recover");
+
+        let detail = &tx
+            .audit
+            .iter()
+            .find(|a| a.action == audit_actions::RUNNER_KEY_RECOVERED)
+            .expect("恢复必须带审计")
+            .detail;
+        assert_eq!(
+            detail["sem_observed"]["last_authenticated_at"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            detail["sem_observed"]["quiesce_observation"],
+            serde_json::json!("never_authenticated")
+        );
+        assert_eq!(
+            detail["sem_observed"]["process_isolation_established"],
+            serde_json::json!(false),
+            "从未认证同样不是隔离证明"
+        );
     }
 
     #[test]

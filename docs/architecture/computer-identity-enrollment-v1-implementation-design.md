@@ -129,15 +129,29 @@ transcript = {
 
 ## 7. 丢钥恢复（管理员授权）
 
+> **身份恢复 ≠ 执行恢复。** 本节描述的是 *Identity Recovery*（替换 Runner 身份密钥）。
+> 它不建立、不证明、也不替代 *Execution Recovery*（执行槽位的隔离与释放）——后者是
+> 执行控制层的独立状态转换，在 V1 中没有实现（派发/绑定通道延期 SEM 2.0）。
+
 - 无远程管理员认证体系（现状事实）→ 恢复只提供 SEM 主机本地 CLI，不新增匿名 HTTP 恢复端点。
 - `sem-server admin runner recover-key --computer-id <uuid> --public-key-file <path> --operator <id> --reason <text> --process-isolation-evidence-ref <ref> --ledger-reconciliation-ref <ref>`：
   - 两个证据引用均为必填：旧主机/进程隔离证据，以及执行台账核对记录。缺失或空白时 fail-closed。
-  - **SEM 自身可验证的静默前置条件（fail-closed，无绕过开关）**：runner 最近一次认证必须早于 `RECOVERY_QUIESCE_SECONDS`（900 秒）静默窗口，否则拒绝恢复（`RecoveryRunnerRecentlyActive`）。窗口内有认证 = 旧进程可能仍持旧密钥提交请求；丢钥场景下旧 runner 无法再认证，窗口自然过期。该条件来自 SEM 自身观测，不依赖操作员字符串。
-  - **证据归因分离**：审计事件的 `sem_observed`（SEM 自身事实：`last_authenticated_at`、静默窗口、`accepted_executions_pending_release` 快照、`operator_evidence_independently_verified=false` 恒定标注）与 `operator_evidence`（两个未验证的外部引用字符串）分开记录，杜绝把操作员声明伪装成 SEM 验证结果。
+    **必填只是审批留痕的完整性检查**：SEM 不解析、不验证引用内容，非空字符串不代表隔离或对账已成立。
+  - **活跃度静默门（fail-closed，无绕过开关）**：runner 最近一次**成功认证**必须早于 `RECOVERY_QUIESCE_SECONDS`（900 秒）静默窗口，否则拒绝恢复（`RecoveryRunnerRecentlyActive`）。窗口内有认证 = 旧密钥仍在被使用；丢钥场景下旧 runner 无法再认证，窗口自然过期。该条件来自 SEM 自身的认证账本，不依赖操作员字符串。
+  - **900 秒静默窗口的如实边界——它是活跃度观测，不是进程隔离证明**：
+    - 能证明：窗口内没有旧密钥成功通过认证（排除了"旧持钥者仍在正常发请求"这一种可观测情形）。
+    - **不能**证明：旧 Runner 进程已退出；旧主机已被隔离；网络分区中的旧 Runner 已失去执行能力；正在运行的执行已停止；执行账本已完成可信对账。
+    - 旧进程完全可以存活但静默（被防火墙丢弃、分区、或只是暂时没有请求）。因此静默窗口**不得**被引用为隔离证据，也不得被描述为"独立进程隔离"。
+  - **证据归因分离**：审计事件的 `sem_observed`（SEM 自身事实）与 `operator_evidence`（操作员提供、SEM 未验证）分开记录，杜绝把操作员声明伪装成 SEM 验证结果：
+    - `sem_observed`：`last_authenticated_at`、`quiesce_window_seconds`、`quiesce_observation`（`never_authenticated` / `no_successful_authentication_within_window`）、`process_isolation_established`（恒 `false`）、`accepted_executions_pending_release`、`accepted_executions_scope`（恒 `database_wide_unscoped`）、`runner_execution_binding_available`（恒 `false`）、`operator_evidence_independently_verified`（恒 `false`）。
+    - `operator_evidence`：两个外部引用字符串 + `verification: "unverified_operator_reference"`。
+    - `recovery_scope`：`kind: "identity_key_recovery_only"`、`execution_slots_released: 0`、`execution_state_changed: false`。
   - 引用和 operator/reason 一并写入身份审计，便于追溯；不能将普通文字引用等同于 SEM 已验证的进程退出证明。
-  - 单事务：锁 computer + active runner；`new_version = current+1`；旧 active key → revoked；新公钥 → active；审计含 operator、reason、证据引用、时间戳、新旧 key_version。
-  - ComputerId 不变；key_version 单调继续。
-- **不触碰 execution/inbox/release_log**：身份恢复不释放 active/uncertain reservation，不伪造 process-exit evidence。恢复通过 `IdentityTx::accepted_executions_pending_release` 只读快照 pending 槽位数写入审计，供事后比对操作员的对账证据；release 只能走 release 通道。证据引用只是强制运维审批记录；独立验证 host/process isolation 和 ledger reconciliation 的执行控制层仍是生产启用前置条件。
+  - 单事务：锁 computer + active runner；`new_version = current+1`；旧 active key → revoked；新公钥 → active；审计含 operator、reason、证据引用、时间戳、新旧 key_version。事务后段失败（如审计写入失败）整体回滚，不产生部分密钥更新。
+  - ComputerId / RunnerId 不变；key_version 单调继续；**旧密钥立即失效**（恢复前签发的 challenge 提交 → `STALE_KEY_VERSION`；恢复后新 challenge 用旧钥签名 → `SIGNATURE_INVALID`）。
+  - 并发：认证与恢复都锁 runner 行，线性化后恰有一个成功——认证先提交则静默门拒绝恢复；恢复先提交则旧钥认证得到 `STALE_KEY_VERSION` 且 challenge 未被消费。
+- **不触碰 execution/inbox/release_log**：身份恢复不释放 active/uncertain reservation，不转移任何执行的绑定，不伪造 process-exit evidence（集成测试用数据库绊线触发器证明恢复路径对这些表零写入）。恢复通过 `IdentityTx::accepted_executions_pending_release` 只读快照 pending 槽位数写入审计，供事后比对操作员的对账证据；**该计数是全库范围**——V1 的 `execution.runner_id` / `binding_epoch` 尚未写入，无法归属到被恢复的 runner，因此不能据此判定该 runner 是否仍持有执行槽位。release 只能走 release 通道。证据引用只是强制运维审批记录；独立验证 host/process isolation 和 ledger reconciliation 的执行控制层仍是生产启用前置条件。
+- **未关闭缺口（RIV1-P1-03，P1）**：SEM V1 没有独立的进程/主机隔离证据来源。关闭它需要：(1) Runner 侧上报经签名、防重放的进程退出/主机隔离证据（绑定 `runner_id` + `key_version` + `binding_epoch` + `boot_id`/`supervisor_instance_id`）；(2) SEM 执行状态机接收并裁决该证据，与账本对账一起驱动执行槽位的隔离/释放；(3) 身份恢复只在执行面完成独立裁决后才允许解锁执行。这三部分都依赖执行通道（WSS/派发），随 SEM 2.0 交付；在此之前，密钥恢复后旧执行必须保持隔离/不确定状态，不得因换钥而释放。
 - 普通在线轮换无法绕过旧钥证明（signature verify 用当前 active 公钥）；未持钥者只能走本 CLI（有审计）。
 
 ## 8. 管理员 CLI（受保护签发面）
