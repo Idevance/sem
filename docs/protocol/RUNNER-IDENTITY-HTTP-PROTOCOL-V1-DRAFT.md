@@ -578,7 +578,7 @@ Linux and Windows clients must share the same protocol conformance suite. At min
 - [ ] No client treats an identity assertion as a business authorization grant.
 - [ ] No client treats key recovery or network disconnect as proof of process exit.
 
-**Important test-vector gap:** the current SEM fixture file contains shape examples whose signature fields are placeholders, not verifiable cryptographic vectors. Before declaring cross-platform interoperability complete, SEM must publish real deterministic Ed25519/JCS vectors (public keys, transcript objects, canonical UTF-8 bytes/hex, signatures, and expected verification results) generated from fixed test seeds. Both clients must consume the same checked-in vectors. Do not invent or independently generate “matching” expected values in each client.
+**Crypto vectors are now proposed in SEM PR #12**: [Runner Identity V1 crypto fixture](https://github.com/luqizheng/smark-sem/blob/feat/runner-identity-cross-language-vectors/tests/protocol/fixtures/runner-identity-crypto-v1.json) and [provenance](https://github.com/luqizheng/smark-sem/blob/feat/runner-identity-cross-language-vectors/tests/protocol/fixtures/PROVENANCE-runner-identity-crypto-v1.md). They cover Runner authenticate, Runner key rotation, SEM challenge envelopes for both purposes, and SEM identity assertions, with fixed TEST-ONLY seeds, public keys, exact canonical UTF-8 strings, domain prefixes and real Ed25519 signatures. PR #12 is stacked on PR #10 and remains Draft/pending CI; treat the fixture as the shared implementation target, but do not mark protocol freeze complete until the stacked change is validated and incorporated into the agreed SEM baseline. Both clients must consume the same checked-in fixture. Do not independently generate expected values in each client.
 
 ## 13. Explicitly out of scope
 
@@ -596,7 +596,7 @@ These require separate contracts. Do not extend this identity API with ad hoc ex
 
 ## 14. Open items before V1 is frozen
 
-1. Publish real cross-language cryptographic test vectors.
+1. Validate and incorporate the deterministic cross-language cryptographic vectors proposed in [SEM PR #12](https://github.com/luqizheng/smark-sem/pull/12).
 2. Resolve and document canonical Host authority behavior through the production TLS ingress (including explicit ports and host normalization).
 3. Add challenge issuance rate limits and expired-challenge cleanup on SEM.
 4. Complete independent security review and fix its findings, including Service Identity Key file permissions and recovery/transport deployment controls.
