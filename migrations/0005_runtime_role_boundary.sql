@@ -1,4 +1,5 @@
--- 0005: 运行时角色边界收敛与验证（IR-01 / 独立评审整改 R2）。
+-- 0005: 运行时角色边界收敛与验证（IR-01 / 独立评审整改 R2；R2.1 强化账本与
+--       PUBLIC 有效权限）。
 --
 -- 0004 建立了 append-only 审计与 sem_app 运行时角色，但只做 GRANT，不做验证：
 -- 对**预先存在**的 sem_app（升级场景）或手工授权过的集群，危险属性、
@@ -9,29 +10,55 @@
 --        - 保护触发器强制 ENABLE ALWAYS，缺失则按 0004 的定义重建；
 --        - 审计表（含列级）授权收敛为 sem_app 恰好 {SELECT, INSERT}，
 --          PUBLIC 一律无授权；
---        - 业务表（含列级）sem_app 授权收敛为恰好 {SELECT, INSERT, UPDATE, DELETE}；
+--        - 业务表（**动态枚举** public schema 的用户表，普通表与分区表，
+--          不含审计表与迁移账本）：sem_app 授权收敛为恰好
+--          {SELECT, INSERT, UPDATE, DELETE}（全撤再授，剥除 grant option 与
+--          列级授权）；PUBLIC 只撤销**写权限**（INSERT/UPDATE/DELETE/TRUNCATE/
+--          REFERENCES/TRIGGER）与 grant option，保留既有只读访问——运行时
+--          白名单的写面不得经 PUBLIC 间接流入，而 PUBLIC 只读不属于该写面；
 --        - 撤销 sem_app 在 public schema 的 CREATE；
---        - 授予 sem_app 对 _sqlx_migrations 的 SELECT（只读迁移账本）。
+--        - 迁移账本 _sqlx_migrations：sem_app 与 PUBLIC **全撤**（表级 + 列级
+--          + grant option）后仅授 sem_app SELECT——运行时角色对账本只读。
 --   2. 验证（sem_verify_runtime_role_boundary，SECURITY INVOKER，可独立调用）。
 --      迁移末尾对 sem_app 断言；不满足即整体回滚（fail-closed，无部分收敛）。
+--
+-- 验证的关键语义（R2.1）：有效权限 = sem_app 直接授权 ∪ PUBLIC 授权
+-- （PUBLIC 的权限对所有角色生效，是真实的间接授权面）∪ 经角色成员关系的
+-- 继承面（成员关系本身被 B4 禁止）。只检查 has_table_privilege(role,...)
+-- 会漏掉 PUBLIC 与 grant option，本迁移逐项检查 aclexplode 的实际 ACL。
 --
 -- fail-closed（不自动修复，必须操作员介入）的情形：
 --   - 危险角色属性（SUPERUSER/CREATEDB/CREATEROLE/REPLICATION/BYPASSRLS/不可登录）：
 --     集群级，ALTER ROLE 影响该角色在所有库的身份；
 --   - 角色成员关系（任何 INHERIT/SET 途径的继承面）：集群级；
---   - 拥有任何用户 schema 对象（表/函数/schema/类型）：可能承载他人数据，
---     自动 REASSIGN 会掩盖严重的授权事故；
+--   - 拥有任何用户 schema 对象（表/函数/schema/类型，含迁移账本与审计表）：
+--     可能承载他人数据，自动 REASSIGN 会掩盖严重的授权事故；
 --   - PUBLIC 对 public schema 的 CREATE：影响本库所有角色，必须操作员确认；
 --   - default ACL（未来新建对象将自动授予 sem_app/PUBLIC）：语义取决于创建者，
 --     不能静默改写；
---   - session_replication_role 被固定（角色级 / 库级 / 参数授权）：replica 模式
---     会禁用普通触发器，等于给所有角色开后门。
+--   - session_replication_role 被固定（角色级 / 本库级 / 参数授权）：replica 模式
+--     会禁用普通触发器，等于给所有角色开后门；
+--   - 收敛性 REVOKE/GRANT 本身失败（如迁移连接不是目标表属主）：语句直接报错，
+--     整个迁移回滚，不会静默放行。
 --   每条错误信息都带 remediation 提示，修复后重跑迁移即可。
+--
+-- 范围与限制（如实声明）：
+--   - 序列（serial/identity 的支持对象）不在收敛与验证范围内：当前 schema 的
+--     主键全部为 UUID 默认值，不存在用户序列；未来引入序列的迁移必须同步
+--     扩展本迁移的收敛与验证；
+--   - 视图 / 物化视图 / 外部表不在枚举范围（relkind 限 'r'/'p'），引入时同理；
+--   - 在同一数据库、同一 schema 混布无关应用的表不是受支持的部署拓扑
+--     （见 README"SEM 私有持久化"）；升级前可用
+--     `sem-server admin identity runtime-role verify` 与 §五 的 SQL 预检。
 --
 -- 升级安全：函数 / 触发器 / REVOKE / GRANT 全部幂等；整个迁移在单事务内，
 -- 任何验证失败都会回滚到迁移前的状态。0001–0004 的对象定义不被改变
 -- （触发器重建使用与 0004 完全相同的函数体与触发器定义）。
 -- 对 PG15+ 额外检查 pg_parameter_acl（PG14 无此目录，自动跳过）。
+-- R2.1 说明：本迁移在 Draft 阶段（无生产库应用过旧版）修订了账本与业务表
+-- PUBLIC 的收敛/验证；若某库已应用旧版 0005，`verify_applied_migrations`
+-- 会报 ChecksumMismatch——这是防篡改护栏的预期行为，须按部署流程确认修订
+-- 或重建该库，不得回填旧校验和。
 
 -- ---------------------------------------------------------------------------
 -- 保护对象（与 0004 相同的定义；属主可能已 DISABLE/删除触发器，这里强制恢复）
@@ -241,20 +268,26 @@ BEGIN
         END LOOP;
     END IF;
 
-    -- [B8] 业务表：sem_app 直接授权必须恰好 {SELECT, INSERT, UPDATE, DELETE}，
-    --      无 grant option，无列级授权。（PUBLIC 在业务表上的授权属于其他
-    --      消费者，不在运行时边界内，也不在本迁移的收敛范围内。）
+    -- [B8] 业务表：动态枚举 public schema 的用户表（普通表与分区表，不含
+    --      审计表与迁移账本——二者有各自的专有边界）。对每张表：
+    --      a) sem_app 直接授权必须恰好 {SELECT, INSERT, UPDATE, DELETE}；
+    --      b) sem_app / PUBLIC 均不得持有 grant option；
+    --      c) PUBLIC 的表级有效权限必须 ⊆ {SELECT}（运行时白名单之外的
+    --         写权限不得经 PUBLIC 间接流入）；
+    --      d) sem_app / PUBLIC 均不得持有列级授权。
     FOR v_tbl IN
-        SELECT unnest(ARRAY['inbox', 'execution', 'release_log',
-                            'computer', 'computer_enrollment_code',
-                            'runner', 'runner_public_key', 'runner_auth_challenge',
-                            'runner_enrollment_request', 'runner_key_rotation']::text[])
+        SELECT c.relname
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relkind IN ('r', 'p')
+          AND c.relname NOT IN ('identity_audit_event', '_sqlx_migrations')
+        ORDER BY c.relname
     LOOP
-        CONTINUE WHEN to_regclass('public.' || v_tbl) IS NULL;
         SELECT string_agg(DISTINCT a.privilege_type, ',' ORDER BY a.privilege_type)
           INTO v_privs
           FROM aclexplode(COALESCE(
-              (SELECT relacl FROM pg_class WHERE oid = v_tbl::regclass),
+              (SELECT relacl FROM pg_class WHERE oid = to_regclass(format('public.%I', v_tbl))),
               NULL::aclitem[])) a
          WHERE a.grantee = v_oid;
         IF v_privs IS DISTINCT FROM 'DELETE,INSERT,SELECT,UPDATE' THEN
@@ -265,23 +298,35 @@ BEGIN
         IF EXISTS (
             SELECT 1
               FROM aclexplode(COALESCE(
-                  (SELECT relacl FROM pg_class WHERE oid = v_tbl::regclass),
+                  (SELECT relacl FROM pg_class WHERE oid = to_regclass(format('public.%I', v_tbl))),
                   NULL::aclitem[])) a
-             WHERE a.grantee = v_oid AND a.is_grantable
+             WHERE a.grantee IN (v_oid, 0::oid) AND a.is_grantable
         ) THEN
-            v_issues := v_issues || format(E'\n  - %s privileges carry grant option; remediation: REVOKE ALL ON %s FROM %s, then GRANT SELECT, INSERT, UPDATE, DELETE ON %s TO %s',
-                                           v_tbl, v_tbl, p_role, v_tbl, p_role);
+            v_issues := v_issues || format(E'\n  - %s privileges carry grant option (checked for %s and PUBLIC); remediation: REVOKE ALL ON %s FROM %s, then GRANT SELECT, INSERT, UPDATE, DELETE ON %s TO %s; REVOKE GRANT OPTION FOR SELECT ON %s FROM PUBLIC',
+                                           v_tbl, p_role, v_tbl, p_role, v_tbl, p_role, v_tbl);
             v_count  := v_count + 1;
         END IF;
         FOR v_row IN
+            SELECT a.privilege_type
+              FROM aclexplode(COALESCE(
+                  (SELECT relacl FROM pg_class WHERE oid = to_regclass(format('public.%I', v_tbl))),
+                  NULL::aclitem[])) a
+             WHERE a.grantee = 0::oid AND a.privilege_type <> 'SELECT'
+             ORDER BY a.privilege_type
+        LOOP
+            v_issues := v_issues || format(E'\n  - PUBLIC holds %s on %s (write access must not leak via PUBLIC); remediation: REVOKE %s ON %s FROM PUBLIC',
+                                           v_row.privilege_type, v_tbl, v_row.privilege_type, v_tbl);
+            v_count  := v_count + 1;
+        END LOOP;
+        FOR v_row IN
             SELECT pa.attname
             FROM pg_attribute pa
-            WHERE pa.attrelid = v_tbl::regclass
+            WHERE pa.attrelid = to_regclass(format('public.%I', v_tbl))
               AND pa.attnum > 0 AND NOT pa.attisdropped AND pa.attacl IS NOT NULL
-              AND EXISTS (SELECT 1 FROM aclexplode(pa.attacl) ca WHERE ca.grantee = v_oid)
+              AND EXISTS (SELECT 1 FROM aclexplode(pa.attacl) ca WHERE ca.grantee IN (v_oid, 0::oid))
             ORDER BY pa.attname
         LOOP
-            v_issues := v_issues || format(E'\n  - column-level grant on %s.%s; remediation: REVOKE ALL ON COLUMN %s.%s FROM %s',
+            v_issues := v_issues || format(E'\n  - column-level grant on %s.%s; remediation: REVOKE ALL ON COLUMN %s.%s FROM %s, PUBLIC',
                                            v_tbl, v_row.attname, v_tbl, v_row.attname, p_role);
             v_count  := v_count + 1;
         END LOOP;
@@ -372,11 +417,45 @@ BEGIN
         END LOOP;
     END IF;
 
-    -- [B12] 迁移账本只读权限（sqlx 启动时的只读校验需要）。
-    IF to_regclass('public._sqlx_migrations') IS NOT NULL
-       AND NOT has_table_privilege(v_oid, '_sqlx_migrations', 'SELECT') THEN
-        v_issues := v_issues || format(E'\n  - cannot read _sqlx_migrations; remediation: GRANT SELECT ON _sqlx_migrations TO %s', p_role);
-        v_count  := v_count + 1;
+    -- [B12] 迁移账本 _sqlx_migrations：sem_app ∪ PUBLIC 的表级有效权限必须
+    --       恰好 {SELECT}；sem_app / PUBLIC 均不得持有 grant option 或列级
+    --       授权。只检查 has_table_privilege(...,'SELECT') 是不够的——它既
+    --       不覆盖 PUBLIC 的间接授权，也不拒绝多余的写权限。
+    IF to_regclass('public._sqlx_migrations') IS NOT NULL THEN
+        SELECT string_agg(DISTINCT a.privilege_type, ',' ORDER BY a.privilege_type)
+          INTO v_privs
+          FROM aclexplode(COALESCE(
+              (SELECT relacl FROM pg_class WHERE oid = to_regclass('public._sqlx_migrations')),
+              NULL::aclitem[])) a
+         WHERE a.grantee IN (v_oid, 0::oid);
+        IF v_privs IS DISTINCT FROM 'SELECT' THEN
+            v_issues := v_issues || format(E'\n  - _sqlx_migrations effective privileges (for %s and PUBLIC combined) are %s (must be exactly SELECT); remediation: REVOKE ALL ON _sqlx_migrations FROM %s AND PUBLIC, then GRANT SELECT ON _sqlx_migrations TO %s',
+                                           p_role, COALESCE(v_privs, 'none'), p_role, p_role);
+            v_count  := v_count + 1;
+        END IF;
+        IF EXISTS (
+            SELECT 1
+              FROM aclexplode(COALESCE(
+                  (SELECT relacl FROM pg_class WHERE oid = to_regclass('public._sqlx_migrations')),
+                  NULL::aclitem[])) a
+             WHERE a.grantee IN (v_oid, 0::oid) AND a.is_grantable
+        ) THEN
+            v_issues := v_issues || format(E'\n  - _sqlx_migrations privileges carry grant option; remediation: REVOKE ALL ON _sqlx_migrations FROM %s AND PUBLIC, then GRANT SELECT ON _sqlx_migrations TO %s',
+                                           p_role, p_role);
+            v_count  := v_count + 1;
+        END IF;
+        FOR v_row IN
+            SELECT pa.attname
+            FROM pg_attribute pa
+            WHERE pa.attrelid = to_regclass('public._sqlx_migrations')
+              AND pa.attnum > 0 AND NOT pa.attisdropped AND pa.attacl IS NOT NULL
+              AND EXISTS (SELECT 1 FROM aclexplode(pa.attacl) ca WHERE ca.grantee IN (v_oid, 0::oid))
+            ORDER BY pa.attname
+        LOOP
+            v_issues := v_issues || format(E'\n  - column-level grant on _sqlx_migrations.%s; remediation: REVOKE ALL ON COLUMN _sqlx_migrations.%s FROM %s, PUBLIC',
+                                           v_row.attname, v_row.attname, p_role);
+            v_count  := v_count + 1;
+        END LOOP;
     END IF;
 
     IF v_count > 0 THEN
@@ -410,28 +489,37 @@ END
 $$;
 GRANT SELECT, INSERT ON TABLE identity_audit_event TO sem_app;
 
--- 业务表：sem_app 授权收敛为恰好 S/I/U/D；列级授权一并清除。
--- （PUBLIC 在业务表上的授权属于其他消费者，不在此收敛。）
+-- 业务表：动态枚举 public schema 的用户表（普通表与分区表，不含审计表与
+-- 迁移账本）。对每张表：
+--   - sem_app：全撤再授，恰好 S/I/U/D，无 grant option；
+--   - PUBLIC：只撤销写权限（INSERT/UPDATE/DELETE/TRUNCATE/REFERENCES/TRIGGER）
+--     并剥离 grant option，保留既有只读访问——应用以 sem_app 连接，PUBLIC
+--     只读不属于运行时白名单的写面，撤销它会误伤同一库内的只读消费者；
+--   - 列级授权（sem_app 与 PUBLIC）一律清除（表级授权已覆盖所需权限）。
 DO $$
 DECLARE
     v_tbl text;
     v_row record;
 BEGIN
     FOR v_tbl IN
-        SELECT unnest(ARRAY['inbox', 'execution', 'release_log',
-                            'computer', 'computer_enrollment_code',
-                            'runner', 'runner_public_key', 'runner_auth_challenge',
-                            'runner_enrollment_request', 'runner_key_rotation']::text[])
+        SELECT c.relname
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relkind IN ('r', 'p')
+          AND c.relname NOT IN ('identity_audit_event', '_sqlx_migrations')
+        ORDER BY c.relname
     LOOP
-        CONTINUE WHEN to_regclass('public.' || v_tbl) IS NULL;
-        EXECUTE format('REVOKE ALL ON TABLE %I FROM sem_app', v_tbl);
-        EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE %I TO sem_app', v_tbl);
+        EXECUTE format('REVOKE ALL ON TABLE public.%I FROM sem_app', v_tbl);
+        EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO sem_app', v_tbl);
+        EXECUTE format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public.%I FROM PUBLIC', v_tbl);
+        EXECUTE format('REVOKE GRANT OPTION FOR SELECT ON TABLE public.%I FROM PUBLIC', v_tbl);
         FOR v_row IN
             SELECT attname FROM pg_attribute
-            WHERE attrelid = v_tbl::regclass
+            WHERE attrelid = to_regclass(format('public.%I', v_tbl))
               AND attnum > 0 AND NOT attisdropped AND attacl IS NOT NULL
         LOOP
-            EXECUTE format('REVOKE ALL ON COLUMN %I.%I FROM sem_app', v_tbl, v_row.attname);
+            EXECUTE format('REVOKE ALL ON COLUMN public.%I.%I FROM sem_app, PUBLIC', v_tbl, v_row.attname);
         END LOOP;
     END LOOP;
 END
@@ -440,11 +528,25 @@ $$;
 -- sem_app 不得在本库再建对象（迁移只能由 Migration Owner 执行）。
 REVOKE CREATE ON SCHEMA public FROM sem_app;
 
--- 迁移账本只读（SEM_MIGRATE_ON_START=false 时启动校验需要）。
+-- 迁移账本 _sqlx_migrations：运行时角色只读。
+-- 全撤（表级 + 列级 + grant option，sem_app 与 PUBLIC）后仅授 SELECT。
+-- REVOKE 需要表属主/相应授权权：迁移连接不具备时该语句直接失败，
+-- 整个迁移回滚（fail-closed），不会静默放行。
 DO $$
+DECLARE
+    v_row record;
 BEGIN
     IF to_regclass('public._sqlx_migrations') IS NOT NULL THEN
-        EXECUTE 'GRANT SELECT ON _sqlx_migrations TO sem_app';
+        REVOKE ALL ON TABLE _sqlx_migrations FROM sem_app;
+        REVOKE ALL ON TABLE _sqlx_migrations FROM PUBLIC;
+        FOR v_row IN
+            SELECT attname FROM pg_attribute
+            WHERE attrelid = to_regclass('public._sqlx_migrations')
+              AND attnum > 0 AND NOT attisdropped AND attacl IS NOT NULL
+        LOOP
+            EXECUTE format('REVOKE ALL ON COLUMN _sqlx_migrations.%I FROM sem_app, PUBLIC', v_row.attname);
+        END LOOP;
+        GRANT SELECT ON TABLE _sqlx_migrations TO sem_app;
     END IF;
 END
 $$;
