@@ -5,7 +5,7 @@
 - Date: 2026-12-04
 - Scope: Linux Runner and Windows Desktop Agent client interoperability with SEM Runner Identity API.
 - Server implementation reference: [smark-sem PR #10](https://github.com/luqizheng/smark-sem/pull/10), branch `feat/computer-identity-enrollment-v1`.
-- Related artifacts on the implementation branch: OpenAPI `docs/protocol/openapi/runner-identity-v1-draft.yaml`, JSON Schema `docs/protocol/json-schema/runner-identity-v1.schema.yaml`, Rust wire DTOs `crates/sem-protocol/src/runner_identity.rs`.
+- Related artifacts on the implementation branch: [OpenAPI draft](https://github.com/luqizheng/smark-sem/blob/feat/computer-identity-enrollment-v1/docs/protocol/openapi/runner-identity-v1-draft.yaml), [JSON Schema](https://github.com/luqizheng/smark-sem/blob/feat/computer-identity-enrollment-v1/docs/protocol/json-schema/runner-identity-v1.schema.yaml), [Rust wire DTOs](https://github.com/luqizheng/smark-sem/blob/feat/computer-identity-enrollment-v1/crates/sem-protocol/src/runner_identity.rs).
 - Security status: **not independently security-reviewed; not a production-security certification**.
 
 > This document is the client-facing, cross-platform protocol guide. The OpenAPI/JSON Schema and server implementation are the detailed wire-shape references. If a discrepancy is found, do not silently guess: record it as a protocol defect and reconcile the documents and server together before shipping either client.
@@ -217,11 +217,36 @@ Response:
 }
 ```
 
-The response is not a generic signed JSON body. The SEM signature covers the exact canonical transcript described below. The Runner MUST:
-1. Check the expected SEM `key_id` and verify the signature using the pinned SEM Service Identity public key.
-2. Independently reconstruct the expected challenge transcript from the envelope and the exact authority used for this HTTP request.
-3. JCS-canonicalize that transcript and compare it byte-for-byte with `canonical_transcript`.
-4. Reject if the two canonical strings differ, if any envelope field is unexpected, if the purpose differs, or if the challenge is expired/not yet valid beyond the allowed clock-skew policy.
+The response has two related but distinct canonical objects; clients must not conflate them:
+
+- `canonical_transcript` is the JCS encoding of the Runner proof base transcript from §5.3 (the common fields, without a `kind` property and without a `rotation` object).
+- The SEM Service Identity signature covers a separate challenge-envelope transcript: the same base fields plus `"kind": "challenge"`.
+
+The SEM-signed challenge transcript is therefore:
+
+```json
+{
+  "kind": "challenge",
+  "audience": "sem-runner-channel-v1",
+  "authority": "sem.example.net",
+  "purpose": "authenticate",
+  "computer_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002",
+  "runner_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003",
+  "key_version": 1,
+  "challenge_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0011",
+  "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "issued_at": 1795608000,
+  "expires_at": 1795608060
+}
+```
+
+The SEM signature input is `UTF8("SEM-RUNNER-ASSERTION-V1\\n") || UTF8(JCS(challenge_envelope_transcript))`.
+
+The Runner MUST:
+1. Check the expected SEM `key_id` and verify the signature over the challenge-envelope transcript using the pinned SEM Service Identity public key.
+2. Independently reconstruct the base transcript from the envelope and exact HTTP authority; JCS-canonicalize it and compare it byte-for-byte with `canonical_transcript`.
+3. Independently add `"kind": "challenge"`, JCS-canonicalize the resulting challenge-envelope transcript, and verify the SEM signature over the exact domain-prefixed bytes.
+4. Reject if either canonical representation differs, if any envelope field is unexpected, if the purpose differs, or if the challenge is expired/not yet valid beyond the allowed clock-skew policy.
 5. Only after successful verification, use the challenge for the requested operation.
 
 Challenge lifetime is 60 seconds. The nonce is 32 random bytes encoded base64url without padding. Each challenge can be consumed once.
