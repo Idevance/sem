@@ -130,10 +130,12 @@ transcript = {
 ## 7. 丢钥恢复（管理员授权）
 
 - 无远程管理员认证体系（现状事实）→ 恢复只提供 SEM 主机本地 CLI，不新增匿名 HTTP 恢复端点。
-- `sem-server admin runner recover-key --computer-id <uuid> --public-key-file <path> --operator <id> --reason <text>`：
-  - 单事务：锁 computer + active runner；`new_version = current+1`；旧 active key → revoked；新公钥 → active；审计含 operator、reason、时间戳、新旧 key_version。
+- `sem-server admin runner recover-key --computer-id <uuid> --public-key-file <path> --operator <id> --reason <text> --process-isolation-evidence-ref <ref> --ledger-reconciliation-ref <ref>`：
+  - 两个证据引用均为必填：旧主机/进程隔离证据，以及执行台账核对记录。缺失或空白时 fail-closed。
+  - 引用和 operator/reason 一并写入身份审计，便于追溯；不能将普通文字引用等同于 SEM 已验证的进程退出证明。
+  - 单事务：锁 computer + active runner；`new_version = current+1`；旧 active key → revoked；新公钥 → active；审计含 operator、reason、证据引用、时间戳、新旧 key_version。
   - ComputerId 不变；key_version 单调继续。
-- **不触碰 execution/inbox/release_log**：恢复路径代码不引用这些表；集成测试断言恢复前后 execution 行逐字节不变（不释放 active/uncertain reservation，不伪造 process-exit evidence）。
+- **不触碰 execution/inbox/release_log**：身份恢复不释放 active/uncertain reservation，不伪造 process-exit evidence。证据引用只是强制运维审批记录；独立验证 host/process isolation 和 ledger reconciliation 的执行控制层仍是生产启用前置条件。
 - 普通在线轮换无法绕过旧钥证明（signature verify 用当前 active 公钥）；未持钥者只能走本 CLI（有审计）。
 
 ## 8. 管理员 CLI（受保护签发面）
