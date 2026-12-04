@@ -83,6 +83,7 @@ pub struct IdempotentRedeemRow {
     pub computer_id: Uuid,
     pub runner_id: Uuid,
     pub key_version: u64,
+    pub enrolled_at: DateTime<Utc>,
     pub payload_hash: [u8; 32],
 }
 
@@ -93,6 +94,7 @@ pub struct IdempotentRotationRow {
     pub runner_id: Uuid,
     pub from_key_version: u64,
     pub to_key_version: u64,
+    pub rotated_at: DateTime<Utc>,
     pub new_public_key_hash: [u8; 32],
     pub payload_hash: [u8; 32],
 }
