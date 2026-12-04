@@ -641,7 +641,21 @@ This protocol does not define:
 
 These require separate contracts. Do not extend this identity API with ad hoc execution endpoints.
 
-## 14. Open items before V1 is frozen
+## 14. Formal review status
+
+The protocol has undergone an initial repository-level consistency and security design review. The review artifacts are:
+
+- [Protocol review and findings](review/RUNNER-IDENTITY-PROTOCOL-REVIEW.md)
+- [Security review and remediation plan](review/RUNNER-IDENTITY-SECURITY-REVIEW.md)
+- [Cross-platform conformance test plan](review/RUNNER-IDENTITY-CONFORMANCE-TEST-PLAN.md)
+
+**Review decision: not approved for protocol freeze.** P1 findings include exact replay timestamps, TLS ingress bypass controls, recovery isolation evidence, and authenticated SEM Service Identity key provisioning. The misleading Rust DTO comment was corrected in PR #10 commit `1ea052f9c2f742eeb53263876680ee8b745d7088`; CI for that updated branch is pending. P2 findings include challenge abuse/retention controls, canonical authority policy, service-key file permissions/ACLs, complete rotation idempotency fingerprinting, audit immutability, and enrollment-body secret redaction.
+
+The initial review also found one invalid proposed signature in the PR #12 key-rotation challenge vector. The fixture signature was corrected in PR #12 commit `774413d3561dd14a93514c7f5dabc5bb75da1563` and independently verified against its fixed TEST-ONLY key and canonical transcript. SEM CI and Rust conformance test confirmation are still required.
+
+Linux and Windows may build local feature-flagged prototypes and fixture harnesses. They must not treat this draft as frozen, enable production enrollment/authentication, or infer execution authorization from identity assertions. Protocol freeze requires closure of all P1 findings, disposition of P2 findings, cross-platform conformance, and independent security sign-off.
+
+## 15. Open items before V1 is frozen
 
 1. Validate and incorporate the deterministic cross-language cryptographic vectors proposed in [SEM PR #12](https://github.com/luqizheng/smark-sem/pull/12). (Note: PR #12 is a sibling branch; it is not contained in the #14-#18 remediation stack.)
 2. RESOLVED (2026-12-04): canonical Host authority is a configured, byte-identical boundary (§3.1.1, §5.2); SEM applies no normalization and no ingress rule is involved. Transport/TLS deployment itself is deferred until after SEM 2.0 (owner decision, `AGENTS.md` rule 2).
