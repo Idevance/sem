@@ -527,11 +527,11 @@ mod tests {
         let sem_public = sem_signing.verifying_key().to_bytes();
         assert_eq!(
             STANDARD.encode(runner_public),
-            vectors["keys"]["runner"]["public_key_base64"]
+            vectors["keys"]["runner"]["public_key_base64"].as_str().unwrap()
         );
         assert_eq!(
             STANDARD.encode(sem_public),
-            vectors["keys"]["sem_service"]["public_key_base64"]
+            vectors["keys"]["sem_service"]["public_key_base64"].as_str().unwrap()
         );
 
         let mut envelope = ChallengeEnvelope {
@@ -558,7 +558,7 @@ mod tests {
         let new_public = SigningKey::from_bytes(&new_seed).verifying_key().to_bytes();
         assert_eq!(
             STANDARD.encode(new_public),
-            vectors["keys"]["rotation_new_runner"]["public_key_base64"]
+            vectors["keys"]["rotation_new_runner"]["public_key_base64"].as_str().unwrap()
         );
         let rotation = RotationTranscriptFields {
             request_id: Uuid::parse_str("0197aaaa-bbbb-7ccc-8ddd-eeeeffff0099").unwrap(),
