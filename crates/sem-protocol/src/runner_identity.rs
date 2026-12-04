@@ -40,6 +40,7 @@ pub const RUNNER_METADATA_MAX_BYTES: usize = 4096;
 /// Runner 通道错误码（`ProtocolErrorEnvelope.error.code`）。
 pub mod error_codes {
     pub const RUNNER_CHANNEL_DISABLED: &str = "RUNNER_CHANNEL_DISABLED";
+    pub const TRUSTED_INGRESS_REQUIRED: &str = "TRUSTED_INGRESS_REQUIRED";
     pub const PAYLOAD_INVALID: &str = "PAYLOAD_INVALID";
     pub const VERSION_UNSUPPORTED: &str = "VERSION_UNSUPPORTED";
     pub const CODE_MALFORMED: &str = "CODE_MALFORMED";
