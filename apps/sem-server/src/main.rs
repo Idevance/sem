@@ -17,6 +17,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+/// 解析布尔型安全开关：未设置 → 默认值；只接受 `true` / `false`（ASCII 不分
+/// 大小写）。其他取值一律报错——安全开关不做"宽松回退到默认值"。
+fn parse_bool_env(name: &str, default: bool) -> Result<bool, String> {
+    match env::var(name) {
+        Err(_) => Ok(default),
+        Ok(raw) if raw.trim().eq_ignore_ascii_case("true") => Ok(true),
+        Ok(raw) if raw.trim().eq_ignore_ascii_case("false") => Ok(false),
+        Ok(raw) => Err(format!("{name} must be true or false (got {raw:?})")),
+    }
+}
+
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -53,19 +64,37 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     )
     .map_err(|e| format!("signature material rejected: {e}"))?;
 
-    // SEM Service Identity Key（Runner 信任域）：首次启动自动生成并持久化，
-    // 之后同一身份；损坏/权限错误 fail-closed，绝不静默再生成。
-    let service_key_path =
-        env::var("SEM_SERVICE_KEY_PATH").unwrap_or_else(|_| "data/sem-service-key.json".to_owned());
-    let service_key = sem_infrastructure::identity::ServiceIdentityKey::load_or_create(
-        std::path::Path::new(&service_key_path),
-    )
+    // SEM Service Identity Key（Runner 信任域）。
+    // - 默认（首次部署）：文件不存在时生成并持久化，之后同一身份；
+    // - `SEM_SERVICE_KEY_MUST_EXIST=true`（重新部署 / 生产）：文件不存在即
+    //   fail-closed——路径配错、卷没挂上、文件被删都不会静默换一个新身份；
+    // - 已存在的文件损坏 / 权限错误：两种模式下都 fail-closed，绝不重写。
+    let must_exist = parse_bool_env("SEM_SERVICE_KEY_MUST_EXIST", false)?;
+    let service_key_path = cli::service_key_path_from_env();
+    let service_key = if must_exist {
+        sem_infrastructure::identity::ServiceIdentityKey::load(std::path::Path::new(
+            &service_key_path,
+        ))
+    } else {
+        sem_infrastructure::identity::ServiceIdentityKey::load_or_create(std::path::Path::new(
+            &service_key_path,
+        ))
+    }
     .map_err(|e| format!("service identity key rejected (fail-closed): {e}"))?;
     tracing::info!(
         key_id = service_key.key_id(),
         path = %service_key_path,
+        must_exist,
+        public_key_sha256 = %service_key.public_key_sha256(),
         "SEM service identity key ready"
     );
+    if !must_exist {
+        tracing::warn!(
+            "SEM_SERVICE_KEY_MUST_EXIST is not enabled: a missing key file would silently \
+             create a NEW SEM identity that every pinned Runner rejects. Set \
+             SEM_SERVICE_KEY_MUST_EXIST=true for any redeployment or production start."
+        );
+    }
 
     // Runner 通道传输门禁：默认 disabled（fail-closed）。
     let mode: sem_infrastructure::identity::ChannelMode = env::var("SEM_RUNNER_CHANNEL_MODE")
@@ -170,6 +199,44 @@ mod tests {
     fn https_requires_token() {
         let err = resolve_trusted_ingress_token(ChannelMode::Https, None).unwrap_err();
         assert!(err.contains("required"), "{err}");
+    }
+
+    // 环境变量读取：串行测试，避免与其他修改环境的用例互相干扰。
+    fn with_env_lock<R>(body: impl FnOnce() -> R) -> R {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        body()
+    }
+
+    #[test]
+    fn bool_env_switch_is_strict() {
+        with_env_lock(|| {
+            let name = "SEM_TEST_BOOL_SWITCH_FOR_PARSE_BOOL_ENV";
+            std::env::remove_var(name);
+            assert_eq!(super::parse_bool_env(name, true), Ok(true));
+            for (raw, expected) in [
+                ("true", true),
+                ("TRUE", true),
+                (" true ", true),
+                ("false", false),
+                ("False", false),
+            ] {
+                std::env::set_var(name, raw);
+                assert_eq!(
+                    super::parse_bool_env(name, !expected),
+                    Ok(expected),
+                    "{raw:?}"
+                );
+            }
+            for bad in ["", "yes", "1", "on", "enabled"] {
+                std::env::set_var(name, bad);
+                assert!(
+                    super::parse_bool_env(name, false).is_err(),
+                    "{bad:?} 必须被拒绝"
+                );
+            }
+            std::env::remove_var(name);
+        });
     }
 
     #[test]

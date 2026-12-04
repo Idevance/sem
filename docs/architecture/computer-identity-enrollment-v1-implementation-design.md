@@ -38,12 +38,18 @@
 ## 3. SEM Service Identity Key 初始化与持久化
 
 - 首次启动：`SEM_SERVICE_KEY_PATH`（默认 `<cwd>/data/sem-service-key.json`）不存在 → 生成 Ed25519 keypair（CSPRNG），组装 JSON `{version:1, key_id, created_at, private_key_b64, public_key_b64}`。
+- **何时允许生成**：默认行为（`SEM_SERVICE_KEY_MUST_EXIST=false`）只面向首次部署。重新部署与生产启动必须设置 `SEM_SERVICE_KEY_MUST_EXIST=true`：文件不存在即 fail-closed（`ServiceKeyError::Missing`），路径配错 / 卷未挂载 / 误删都不会静默换出一个新身份。开关只接受 `true` / `false`，其他取值启动失败。
+- **公钥导出（IR-03）**：`sem-server admin identity service-key show [--service-key-path <path>] [--format text|json]` 只加载既有密钥并输出 `key_id` / 公钥（标准 base64）/ `public_key_sha256`（对 32 字节原始公钥求 SHA-256）。不输出私钥；文件不存在时失败而不是生成。不需要数据库。
+- **轮换第一步（工具）**：`sem-server admin identity service-key generate --out <新路径>` 在全新路径生成一把新钥；目标已存在（含当前生效的身份文件）时拒绝且不改动既有文件。完整的双信任锚过渡流程是设计，见 [信任锚 Runbook](../integration/runner-identity-trust-bootstrap-runbook.md)。
 - `key_id` 形如 `sem-identity-<public_key 前 8 字节 hex>`，随文件持久化。
 - 写入协议（crash consistency + 并发首次启动）：
   1. 同目录写唯一临时文件（`create_new`），完整写入 + flush；
   2. `hard_link(temp → final)`：目标已存在则失败（并发第二个实例输家）→ 输家删除自己的临时文件后**读取既有文件**加载（保证两实例同身份）；
   3. 删除临时文件。
-  - 平台限制：目录 fsync 无可移植 API，不承诺掉电级 durability（记录为已知限制）；Unix 下文件权限 0600（`PermissionsExt`），Windows 继承用户 profile ACL（记录为已知限制）。
+  - Unix：临时文件创建时通过 `OpenOptionsExt::mode(0o600)` 设置权限；加载既有文件时拒绝 symlink、非普通文件、非 0600 文件权限及 group/other 可写父目录；权限不安全时 fail-closed，不自动 chmod 或重写。
+  - Windows ACL 显式验证尚未实现；Windows 部署必须由管理员配置并验证仅 SEM 服务身份和批准的管理员可访问密钥文件。不能把 Unix mode 检查视为 Windows ACL 控制。
+  - Windows 部署可用 `scripts/verify-service-key-acl.ps1` 核对 DACL（禁用继承、仅受权主体）；它是部署前置条件的验证辅助，**不是运行时强制**。
+  - 目录 fsync 无可移植 API，不承诺掉电级 durability（记录为已知限制）。
 - 后续启动：读取并解析；格式错、配对校验失败（私钥推导公钥 ≠ 文件内公钥）、权限错误 → **fail-closed 启动失败**，绝不静默再生成。
 - `Debug`/日志红线：私钥字节不进 `Debug`、tracing、错误信息（测试覆盖）。
 - 多实例：V1 单实例约束——两个 SEM 实例共享同一 `SEM_SERVICE_KEY_PATH` 时同身份，但 V1 不声明 HA 支持。
