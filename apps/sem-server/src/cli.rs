@@ -380,10 +380,12 @@ pub async fn run_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })
         }
+        ("identity", Some("runtime-role")) => run_runtime_role_command(&args[2..], &pool).await,
         (other, _) => Err(format!(
             "unknown admin subcommand {other:?}; expected: computer create-enrollment | \
              computer list | enrollment revoke | runner recover-key | identity audit | \
-             identity service-key show | identity service-key generate"
+             identity service-key show | identity service-key generate | \
+             identity runtime-role verify"
         )
         .into()),
     }
@@ -476,6 +478,49 @@ async fn print_identity_audit(pool: &PgPool, computer_id: Uuid) -> Result<(), sq
             detail
         );
     }
+    Ok(())
+}
+
+/// `admin identity runtime-role verify [--role <name>]`：
+/// 用迁移 0005 的库内断言校验运行时角色边界（IR-01）。默认校验当前连接
+/// 角色；`--role` 允许操作员在连接配置切换前预先核对目标角色。
+async fn run_runtime_role_command(
+    args: &[String],
+    pool: &PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(action) = args.first() else {
+        return Err("identity runtime-role requires an action (verify)".into());
+    };
+    if action != "verify" {
+        return Err(
+            format!("unknown identity runtime-role action {action:?}; expected: verify").into(),
+        );
+    }
+    let flags = Flags::parse(&args[1..]).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let role = match flags.optional("role") {
+        Some(role) => role,
+        None => sqlx::query_scalar::<_, String>("SELECT current_user")
+            .fetch_one(pool)
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> {
+                format!("resolve current user: {e}").into()
+            })?,
+    };
+    sem_infrastructure::schema::verify_runtime_role_boundary(pool, &role)
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    println!("runtime role boundary OK: {role}");
+    println!("  checked by sem_verify_runtime_role_boundary (migration 0005), all must hold:");
+    println!("  - LOGIN; no SUPERUSER / CREATEDB / CREATEROLE / REPLICATION / BYPASSRLS;");
+    println!("  - member of no role; owns no object in any user schema;");
+    println!("  - no CREATE privilege on any user schema (direct or via PUBLIC);");
+    println!("  - identity_audit_event: exactly SELECT+INSERT for the role and PUBLIC combined,");
+    println!("    no grant option, no column-level grants;");
+    println!("  - business tables: exactly SELECT/INSERT/UPDATE/DELETE for the role;");
+    println!("  - no default ACLs granting future objects to the role or PUBLIC;");
+    println!("  - session_replication_role not pinned (role / database / parameter ACL);");
+    println!("  - protective audit triggers present and ALWAYS-enabled;");
+    println!("  - _sqlx_migrations readable (SELECT).");
     Ok(())
 }
 

@@ -211,11 +211,96 @@ transcript = {
 - `runner_auth_challenge(challenge_id PK, runner_id FK, computer_id, purpose CHECK authenticate|key_rotation, nonce_hash BYTEA, issued_at, expires_at, consumed_at)`
 - `runner_enrollment_request(request_id PK, enrollment_code_id FK, computer_id, runner_id, payload_hash BYTEA, outcome, created_at)`
 - `runner_key_rotation(request_id PK, runner_id FK, from/to_key_version, new_public_key_hash, payload_hash, outcome, created_at)`
-- `identity_audit_event(event_id PK, occurred_at, action CHECK …, computer_id, runner_id, enrollment_code_id, key_version, operator, detail JSONB)` — 追加式：无 UPDATE/DELETE 代码路径。
+- `identity_audit_event(event_id PK, occurred_at, action CHECK …, computer_id, runner_id, enrollment_code_id, key_version, operator, detail JSONB)` — 追加式：无 UPDATE/DELETE 代码路径；迁移 0004 起数据库层强制（触发器拒绝 UPDATE/DELETE/TRUNCATE + 运行时角色边界）。
 
-数据库层兜底的不变量：ComputerId 永久唯一（PK）、一码最多一次消费（consumed_at 单向 + 事务条件更新）、一机最多一个有效 runner（partial unique）、一 runner 最多一把有效 key（partial unique）、key_version 严格递增（应用层 + FK 校验；撤销后不可复活由 CHECK + 无复活代码路径保证）、已消费/已撤销注册码不可复活（CHECK/条件更新）。
+数据库层兜底的不变量：ComputerId 永久唯一（PK）、一码最多一次消费（consumed_at 单向 + 事务条件更新）、一机最多一个有效 runner（partial unique）、一 runner 最多一把有效 key（partial unique）、key_version 严格递增（应用层 + FK 校验；撤销后不可复活由 CHECK + 无复活代码路径保证）、已消费/已撤销注册码不可复活（CHECK/条件更新）、审计日志 append-only（迁移 0004：`BEFORE UPDATE OR DELETE` 行级触发器 + `BEFORE TRUNCATE` 语句级触发器对任何角色硬错误）。
 
-## 11. 分层落点
+### 10.1 审计 append-only 的权限边界（迁移 0004）
+
+- **Migration Owner**：执行迁移、持有表属主权；凭证由部署侧保管，服务运行时不得使用。
+- **运行时角色 `sem_app`**：服务 `DATABASE_URL` 生产配置必须使用该角色。授权矩阵：业务表（inbox/execution/release_log/computer/computer_enrollment_code/runner/runner_public_key/runner_auth_challenge/runner_enrollment_request/runner_key_rotation）常规 DML；`identity_audit_event` 仅 `SELECT, INSERT`。它不是任何表的属主，因此不能 `DISABLE/DROP` 保护触发器，也不能修改表结构。
+- **验证**：`crates/sem-infrastructure/tests/identity_audit_append_only.rs` 以真库 + `SET ROLE sem_app` 实际验证拒绝矩阵（UPDATE/DELETE/TRUNCATE → 42501；ALTER/DROP 触发器 → 42501；INSERT 可用），并验证保护不误伤业务表。
+- **如实声明的残余风险**：PostgreSQL 无法对表属主做完全防御——属主/超级用户仍可 `ALTER TABLE … DISABLE TRIGGER` 或以 `session_replication_role=replica` 绕过。该风险由部署侧把 Migration Owner 凭证与运行时凭证分离来控制；测试以 `owner_trigger_bypass_remains_possible_documented_limitation` 明确记录此边界。
+
+### 10.2 运行时角色边界的收敛与验证（迁移 0005，IR-01）
+
+0004 只做 GRANT，不验证既有状态：对**预先存在**的 sem_app（升级场景）或手工授权过的集群，危险属性、成员关系、属主关系、超额授权都会原样留存。迁移 `0005_runtime_role_boundary.sql` 把边界变成库内可验证的不变量：
+
+- **收敛（幂等，仅触碰 sem_app / PUBLIC 在本库 SEM 自有对象上的授权）**：保护触发器强制 `ENABLE ALWAYS`（缺失则按 0004 定义重建）；审计表（含列级）收敛为 sem_app 恰好 `{SELECT, INSERT}`、PUBLIC 无授权；业务表（**动态枚举** public schema 的用户表，普通表与分区表，不含审计表与迁移账本——未来新增业务表无需扩展清单即被覆盖）sem_app 收敛为恰好 `{SELECT, INSERT, UPDATE, DELETE}`（全撤再授，剥除 grant option 与列级授权），PUBLIC 只撤销**写权限**（INSERT/UPDATE/DELETE/TRUNCATE/REFERENCES/TRIGGER）与 grant option、保留既有只读；撤销 sem_app 在 public schema 的 CREATE；**迁移账本 `_sqlx_migrations` 对 sem_app 与 PUBLIC 全撤（表级 + 列级 + grant option）后仅授 sem_app SELECT**——运行时角色对账本严格只读。
+- **验证函数 `sem_verify_runtime_role_boundary(role)`**（SECURITY INVOKER，可独立调用）：LOGIN、无 SUPERUSER/CREATEDB/CREATEROLE/REPLICATION/BYPASSRLS、无任何角色成员关系（INHERIT/SET 都堵死）、不拥有任何用户 schema 对象、无任何 schema 的 CREATE（含 PUBLIC 路径）、审计表有效授权（sem_app ∪ PUBLIC）恰好 S/I 且无 grant option/列级授权、业务表恰好 S/I/U/D 且 **PUBLIC 有效权限 ⊆ {SELECT}**（写路径不得经 PUBLIC 间接流入）且无 grant option / 列级授权、无 default ACL 指向 sem_app/PUBLIC、`session_replication_role` 未被固定（角色级 / 本库级 / PG15+ 参数 ACL）、保护触发器存在且 `tgenabled='A'`、**`_sqlx_migrations` 有效授权（sem_app ∪ PUBLIC）恰好 {SELECT} 且无 grant option / 列级授权**。每条违规都带 remediation 提示。关键语义：**有效权限 = sem_app 直接授权 ∪ PUBLIC 授权 ∪ 经成员关系的继承面**——PUBLIC 的授权对所有角色生效，是真实的间接授权面；只查 `has_table_privilege(role, ..., 'SELECT')` 既不覆盖 PUBLIC 也不拒绝多余写权限，因此验证逐项读 `aclexplode` 的实际 ACL。
+- **fail-closed**（不自动修复）：集群级或影响其他角色的状态（危险属性、成员关系、属主对象、PUBLIC schema CREATE、default ACL、参数固定）一律让迁移整体回滚——**无部分收敛**；修复后重跑同一迁移即可。
+- **启动路径**：`SEM_MIGRATE_ON_START=false`（迁移由部署侧以 Migration Owner 单独执行）时，启动用 `schema::verify_applied_migrations` 只读比对迁移账本（版本 + SHA-384 校验和，落后/领先/篡改/失败残留全部拒绝）；`SEM_RUNTIME_ROLE_POLICY=restricted` 时启动断言连接角色通过边界函数。两者互斥（restricted 与自动迁移不能同连接：迁移特权恰是边界禁止的）。默认 `any` 不校验（开发便利），生产必须 restricted。
+- **运维入口**：`sem-server admin identity runtime-role verify [--role <name>]`（不需要数据库以外的任何材料；函数未安装时明确提示先跑迁移 0005）。
+- **测试**：`crates/sem-infrastructure/tests/runtime_role_boundary.rs`（12 项，真实 PG）——预存 sem_app 脏授权收敛、危险属性 fail-closed + 回滚 + 修复重跑、成员关系/属主/PUBLIC CREATE/default ACL/三种 session_replication_role 固定逐项 fail-closed、被 DISABLE/DROP 的触发器由 0005 恢复 ALWAYS 且属主 replica 模式被挡、sem_app 真实登录跑通 redeem→challenge→verify 全流程、迁移账本校验逐项命中；`apps/sem-server/tests/runtime_role_cli.rs`（4 项进程级）。
+
+### 10.3 最小权限模型与升级预检（R2.1 强化，2026-12-04）
+
+**运行时角色 `sem_app` 的权限白名单（有效权限 = 直接授权 ∪ PUBLIC）：**
+
+| 对象 | 允许的有效权限 | 明确禁止 |
+|---|---|---|
+| 业务表（public schema 用户表，动态枚举） | `SELECT, INSERT, UPDATE, DELETE` | `TRUNCATE, REFERENCES, TRIGGER`、grant option、列级授权、PUBLIC 的任何写权限 |
+| `identity_audit_event` | `SELECT, INSERT` | 其余一切、grant option、列级授权、PUBLIC 的任何授权 |
+| `_sqlx_migrations`（迁移账本） | `SELECT` | 其余一切、grant option、列级授权、PUBLIC 的任何授权 |
+| schema `public` | `USAGE` | `CREATE`（sem_app 直接与 PUBLIC 路径都禁止） |
+| 角色面 | — | 任何成员关系、SUPERUSER/CREATEDB/CREATEROLE/REPLICATION/BYPASSRLS、`session_replication_role` 固定（角色/本库/参数 ACL）、default ACL、任何用户 schema 对象的属主 |
+
+**为什么账本必须只读**：`_sqlx_migrations` 是"库与二进制一致"的唯一账本（版本 + SHA-384 校验和）。能写它的会话可以抹掉失败记录（`success=false`）、替换校验和让篡改过的迁移文件通过 `verify_applied_migrations`、或删除版本行诱发重复应用。因此它是安全对象，与审计表同级对待。
+
+**PUBLIC 为什么不能忽略**：PUBLIC 的授权对数据库内**所有**角色（含 sem_app）生效。只撤销 sem_app 的直接授权而留着的 PUBLIC 写权限，等于"直接授权已撤销、有效权限未撤销"。同时收敛采取最小触碰：PUBLIC 在业务表上的既有**只读**被保留（应用以 sem_app 连接，PUBLIC 只读不属于写面，同一库内的只读消费者不被误伤）；写权限、TRUNCATE/TRIGGER、grant option、列级授权一律清除。
+
+**对象 owner 与角色成员关系**：任何用户 schema 对象（表/函数/schema/类型，含账本与审计表）的属主身份 fail-closed——属主可以 `DISABLE TRIGGER`、改结构、`REASSIGN`；角色成员关系（INHERIT/SET 两种继承途径）fail-closed。注意 PostgreSQL 的 `SET ROLE` 成员判定基于 **session user**：本仓库的验证测试以真实密码登录 sem_app（session user = sem_app）证明其无法 `SET ROLE` 到高权限角色，超级用户会话内的 SET ROLE 链不能证明这一点。
+
+**迁移收敛 vs 必须人工处理**：
+
+| 状态 | 处置 |
+|---|---|
+| sem_app/PUBLIC 在业务表、审计表、账本上的超额授权（表级/列级/grant option） | 迁移自动收敛 |
+| 保护触发器被 DISABLE/DROP | 迁移自动恢复（0004 同定义 + ENABLE ALWAYS） |
+| sem_app 在 public schema 的 CREATE | 迁移自动撤销 |
+| 危险角色属性、角色成员关系、对象属主、PUBLIC schema CREATE、default ACL、`session_replication_role` 固定 | **人工处理**（迁移报错 + 逐项 remediation，整体回滚） |
+| 收敛语句自身失败（如迁移连接不是表属主） | 迁移失败回滚，人工核对后重跑 |
+
+**生产数据库升级前的权限预检方法**：
+
+1. `sem-server admin identity runtime-role verify --role sem_app`（连接目标库；输出逐项检查面，函数未安装则提示先跑迁移 0005）。
+2. 检查集群级状态（迁移会 fail-closed 的项）：
+   `SELECT rolname, rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls FROM pg_roles WHERE rolname='sem_app';`
+   `SELECT g.rolname FROM pg_auth_members m JOIN pg_roles g ON g.oid=m.roleid WHERE m.member='sem_app'::regrole;`
+   `SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relowner='sem_app'::regrole AND n.nspname NOT IN ('pg_catalog','information_schema');`
+   `SELECT setdatabase, setrole, setconfig FROM pg_db_role_setting WHERE setconfig IS NOT NULL;`
+   `SELECT defaclrole::regrole, defaclobjtype, defaclacl FROM pg_default_acl WHERE defaclacl @> ARRAY[]::aclitem[] AND array_to_string(defaclacl, ',') LIKE '%sem_app%';`
+3. 备份确认：迁移在单事务内，失败整体回滚；但升级前仍应按部署流程做常规备份。
+4. 混布拓扑不是受支持场景：不要在 SEM 的数据库/schema 里放无关应用的表（PUBLIC 收敛会按 SEM 边界处理它们）。
+
+**测试覆盖矩阵（R2.1 后，`crates/sem-infrastructure/tests/runtime_role_boundary.rs` 16 项 + `apps/sem-server/tests/runtime_role_cli.rs` 4 项，全部真实 PostgreSQL 16）**：
+
+| 场景 | 测试 | 验证层面 |
+|---|---|---|
+| A 干净库全链迁移 | `clean_database_runtime_boundary_after_full_chain` | 有效权限 ACL + 行为级账本读/写 |
+| B 预存 sem_app 脏授权（表级写/列级/grant option/PUBLIC 超额） | `dirty_grants_converge_to_exact_boundary` | ACL + 行为级（含转授权无效的 ACL 事后验证） |
+| C PUBLIC 历史授权（账本写/业务写/TRUNCATE/TRIGGER/列级） | `public_historical_grants_converge_to_readonly` | 最终有效权限 ACL + 无特权第三角色行为级 |
+| D 真实 sem_app 登录 | `runtime_role_real_login_ledger_readonly_and_no_escalation` | 真实 42501 错误码 + SET ROLE 拒绝（session user 语义） |
+| E 从 0004 正式基线升级 | `upgrade_from_0004_baseline_preserves_data_and_history` | 数据/审计/账本历史保全 + 权限完好 |
+| 失败封闭与回滚 | `dangerous_attribute_fails_closed_and_rolls_back` 等 8 项 | 回滚无部分收敛、业务数据保全、修复后重跑收敛 |
+| 迁移账本完整性 | `migration_ledger_verification_detects_tampering` | 校验和/版本/失败残留逐项命中 |
+
+### 10.4 V2.0 延期项（DEFERRED_BY_VERSION_SCOPE，2026-12-04 owner 决定）
+
+以下数据库权限治理事项按 V1.0 版本范围决策**延期至 V2.0**。它们是**未完成的独立 Finding**，不是已修复项：本迁移（0005）与 R2.1 的收敛/验证提供了基础保护与部分有效权限检查，但**不声称权限漂移验证已经完整**，也不得把下述事项标记为 Fixed / Resolved / Approved。
+
+| 延期项 | 原始风险 | 当前状态 | V2.0 计划 |
+|---|---|---|---|
+| B7：`sem_app` 与 PUBLIC 直接权限**分别**验证 | 现有检查以"有效权限（直接 ∪ PUBLIC）"为主，部分场景单独看 PUBLIC；尚未对每类对象做逐 grantee 的分别断言与漂移监控 | 部分缓解（R2.1 的 PUBLIC 写权限撤销 + 有效权限检查，已测试） | 完整的逐 grantee 分别验证模型 + 权限漂移检测 |
+| B12：Migration Ledger 的直接权限分别验证 | 同上，针对 `_sqlx_migrations` 的更细粒度（per-grantee、含列级与授权链）分别验证 | 部分缓解（账本全撤重授 + 有效权限恰 {SELECT}，已测试） | 同上 |
+| TEMP 权限策略扩展检查 | PUBLIC 默认持有数据库 TEMP 权限，可建临时表；不在 0005 检查范围 | 未检查、未收敛（如实声明） | 评估 `REVOKE TEMP ON DATABASE ... FROM PUBLIC` 或等价策略并纳入验证 |
+| SECURITY DEFINER 函数/过程执行权限治理 | SECURITY DEFINER 函数以属主权限执行，可成为提权面；0005 的两个函数均为 SECURITY INVOKER，且属主检查覆盖用户 schema 函数，但未做专门的 DEFINER 治理检查 | 未专门检查（现有函数均 INVOKER） | 增加对 `prosecdef` 函数的盘点/验证/治理 |
+| 更完整的数据库权限漂移防护 | 迁移只在升级时收敛一次；运行期漂移（迁移后的人工 GRANT/ALTER DEFAULT PRIVILEGES 等）无持续检测 | 迁移时点保护（可重跑 0005 / `runtime-role verify` 做时点复查） | 常态化漂移检测（定期任务或启动时强校验）与告警 |
+
+**原因（版本范围决策）**：V1.0 的安全基线是"审计 append-only + 运行时角色最小权限的基础保护"（已实现并测试）；上述事项属于纵深加固，实现/验证成本高且不阻塞 V1.0 的威胁模型（运行时角色在迁移后即时点满足白名单）。
+**影响**：V1.0 存在运行期权限漂移无自动告警、TEMP/DEFINER 面未纳入检查的已知缺口；缓解手段是按需重跑 `sem-server admin identity runtime-role verify` 与迁移 0005（幂等）做时点复查，以及部署侧凭证管理。
+
+**状态分级（不得混用）**：以上全部处于 **Implemented + Automated-tested（真实 PostgreSQL）+ CI-verified**；**Independently-reviewed = 未进行**（等待独立复审）；**Deployment-verified = 未进行**（未在任何真实部署环境演练）；**Production-approved = 未给出**。本节不构成安全评审结论。
 
 | Crate | 新增 |
 |---|---|

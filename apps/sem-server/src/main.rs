@@ -28,6 +28,44 @@ fn parse_bool_env(name: &str, default: bool) -> Result<bool, String> {
     }
 }
 
+/// 运行时角色策略：`any`（默认，不校验连接角色）/ `restricted`（启动时用迁移
+/// 0005 的库内断言校验连接角色）。只接受小写原值。
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum RuntimeRolePolicy {
+    Any,
+    Restricted,
+}
+
+fn resolve_runtime_role_policy(raw: Option<String>) -> Result<RuntimeRolePolicy, String> {
+    match raw.as_deref() {
+        None => Ok(RuntimeRolePolicy::Any),
+        Some("any") => Ok(RuntimeRolePolicy::Any),
+        Some("restricted") => Ok(RuntimeRolePolicy::Restricted),
+        Some(other) => Err(format!(
+            "SEM_RUNTIME_ROLE_POLICY must be \"any\" or \"restricted\" (got {other:?})"
+        )),
+    }
+}
+
+/// 策略与迁移开关的组合检查：restricted 与自动迁移互斥——执行迁移需要表属主
+/// / DDL 特权，而运行时边界恰恰禁止这些特权；同一连接角色只能取其一。
+fn check_policy_migrate_conflict(
+    policy: RuntimeRolePolicy,
+    migrate_on_start: bool,
+) -> Result<(), String> {
+    if policy == RuntimeRolePolicy::Restricted && migrate_on_start {
+        return Err(
+            "SEM_RUNTIME_ROLE_POLICY=restricted conflicts with SEM_MIGRATE_ON_START=true: \
+             a connection role that runs migrations must hold owner privileges that the \
+             V1 runtime boundary forbids. Apply migrations separately as the migration \
+             owner, then start with SEM_MIGRATE_ON_START=false and DATABASE_URL pointing \
+             at the dedicated runtime role (sem_app)."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -40,6 +78,12 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "0.0.0.0:8080".to_owned())
         .parse()?;
 
+    // 启动策略开关在连接数据库之前解析：配置错误立即失败，不碰外部资源。
+    let migrate_on_start = parse_bool_env("SEM_MIGRATE_ON_START", true)?;
+    let runtime_role_policy =
+        resolve_runtime_role_policy(env::var("SEM_RUNTIME_ROLE_POLICY").ok())?;
+    check_policy_migrate_conflict(runtime_role_policy, migrate_on_start)?;
+
     // SEM 私有持久化（不连 Platform PostgreSQL）。
     let database_url = env::var("SEM_DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1:15432/sem".to_owned());
@@ -47,7 +91,22 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .max_connections(10)
         .connect(&database_url)
         .await?;
-    sqlx::migrate!("../../migrations").run(&pool).await?;
+    if migrate_on_start {
+        sqlx::migrate!("../../migrations").run(&pool).await?;
+    } else {
+        // 只读校验：库必须与该二进制的迁移源完全一致（版本 + 校验和），
+        // 否则拒绝启动。迁移由部署侧以 Migration Owner 身份单独执行。
+        sem_infrastructure::schema::verify_applied_migrations(&pool).await?;
+    }
+    if runtime_role_policy == RuntimeRolePolicy::Restricted {
+        // 迁移 0005 的库内断言：连接角色必须满足 V1 运行时边界
+        //（无危险属性/成员关系/属主对象/超额授权，保护触发器 ALWAYS 生效）。
+        let current_role: String = sqlx::query_scalar("SELECT current_user")
+            .fetch_one(&pool)
+            .await?;
+        sem_infrastructure::schema::verify_runtime_role_boundary(&pool, &current_role).await?;
+        tracing::info!(role = %current_role, "runtime role boundary verified");
+    }
 
     // D-04 签名对：平台公钥（验请求）+ SEM 私钥（签响应）。缺一 fail-closed。
     // 这两把 env 密钥只服务 Platform↔SEM HTTP 通道，与 Runner 信任域无关。
@@ -322,5 +381,40 @@ mod tests {
                 Some("sem.example.net:8443")
             );
         }
+    }
+
+    #[test]
+    fn runtime_role_policy_accepts_only_canonical_values() {
+        assert_eq!(
+            super::resolve_runtime_role_policy(None),
+            Ok(super::RuntimeRolePolicy::Any)
+        );
+        assert_eq!(
+            super::resolve_runtime_role_policy(Some("any".into())),
+            Ok(super::RuntimeRolePolicy::Any)
+        );
+        assert_eq!(
+            super::resolve_runtime_role_policy(Some("restricted".into())),
+            Ok(super::RuntimeRolePolicy::Restricted)
+        );
+        for bad in ["ANY", "Restricted", "", "strict", "none"] {
+            let err = super::resolve_runtime_role_policy(Some(bad.into())).unwrap_err();
+            assert!(err.contains("must be"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn restricted_policy_conflicts_with_migrate_on_start() {
+        assert!(
+            super::check_policy_migrate_conflict(super::RuntimeRolePolicy::Restricted, true)
+                .is_err(),
+            "restricted + 自动迁移必须被拒绝（迁移特权与运行时边界互斥）"
+        );
+        super::check_policy_migrate_conflict(super::RuntimeRolePolicy::Restricted, false)
+            .expect("restricted + 独立迁移是合法组合");
+        super::check_policy_migrate_conflict(super::RuntimeRolePolicy::Any, true)
+            .expect("any + 自动迁移是合法组合");
+        super::check_policy_migrate_conflict(super::RuntimeRolePolicy::Any, false)
+            .expect("any + 独立迁移是合法组合");
     }
 }
