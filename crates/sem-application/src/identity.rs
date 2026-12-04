@@ -68,6 +68,7 @@ pub struct RedeemOutcome {
     pub computer_id: Uuid,
     pub runner_id: Uuid,
     pub key_version: u64,
+    pub enrolled_at: DateTime<Utc>,
     pub replay: bool,
 }
 
@@ -105,6 +106,7 @@ pub struct RotateOutcome {
     pub computer_id: Uuid,
     pub runner_id: Uuid,
     pub new_key_version: u64,
+    pub rotated_at: DateTime<Utc>,
     pub replay: bool,
 }
 
@@ -351,6 +353,7 @@ pub async fn redeem(
                 computer_id: prior.computer_id,
                 runner_id: prior.runner_id,
                 key_version: prior.key_version,
+                enrolled_at: prior.enrolled_at,
                 replay: true,
             })
         } else {
@@ -417,6 +420,7 @@ pub async fn redeem(
         computer_id: enrollment.computer_id,
         runner_id,
         key_version: KeyVersion::FIRST.0,
+        enrolled_at: now,
         payload_hash: fingerprint,
     };
     if let Err(IdentityError::StoreConflict(_)) = tx.enrollment_request_insert(idem_row).await {
@@ -429,6 +433,7 @@ pub async fn redeem(
                 computer_id: prior.computer_id,
                 runner_id: prior.runner_id,
                 key_version: prior.key_version,
+                enrolled_at: prior.enrolled_at,
                 replay: true,
             })
         } else {
@@ -466,6 +471,7 @@ pub async fn redeem(
         computer_id: enrollment.computer_id,
         runner_id,
         key_version: KeyVersion::FIRST.0,
+        enrolled_at: now,
         replay: false,
     })
 }
@@ -711,6 +717,7 @@ pub async fn rotate_key(
                 computer_id: runner.computer_id,
                 runner_id: prior.runner_id,
                 new_key_version: prior.to_key_version,
+                rotated_at: prior.rotated_at,
                 replay: true,
             })
         } else {
@@ -822,6 +829,7 @@ pub async fn rotate_key(
         runner_id: runner.runner_id,
         from_key_version: runner.current_key_version,
         to_key_version: next_version.0,
+        rotated_at: now,
         new_public_key_hash: ports.hasher.hash(&new_public_key),
         payload_hash: fingerprint,
     };
@@ -835,6 +843,7 @@ pub async fn rotate_key(
                 computer_id: cmd.computer_id,
                 runner_id: prior.runner_id,
                 new_key_version: prior.to_key_version,
+                rotated_at: prior.rotated_at,
                 replay: true,
             })
         } else {
@@ -863,6 +872,7 @@ pub async fn rotate_key(
         computer_id: cmd.computer_id,
         runner_id: runner.runner_id,
         new_key_version: next_version.0,
+        rotated_at: now,
         replay: false,
     })
 }
