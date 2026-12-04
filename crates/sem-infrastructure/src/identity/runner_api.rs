@@ -12,10 +12,21 @@
 //!   V1 不实现进程内 TLS 终结（已知限制）；生产部署必须由 TLS 终结入口
 //!   承载 runner 通道、剥离外部同名头并注入 `SEM_RUNNER_TRUSTED_INGRESS_TOKEN`；客户端证书强校验是 Runner 侧的强制要求（SEM 交付
 //!   物中不存在任何「跳过校验」配置项）。
+//!
+//! Host / authority 边界（RIV1-P2-02 整改）：
+//! - 签名 transcript 里的 `authority` **只**来自运维配置的 canonical authority
+//!   （`SEM_RUNNER_PUBLIC_AUTHORITY`，启动期校验为 canonical form）；
+//! - 请求 `Host` 必须与它**逐字节相同**，否则 `400 AUTHORITY_MISMATCH`——服务端
+//!   不做大小写、端口、尾点或 IDNA 归一化，任何 `X-Forwarded-Host` /
+//!   `Forwarded` 值都不读取、不信任；
+//! - 通道启用但未配置 canonical authority → `503 AUTHORITY_NOT_CONFIGURED`
+//!   （fail-closed）；
+//! - 该校验对所有 runner 端点生效（含 redeem：redeem 没有签名 transcript，
+//!   但统一的入口边界能在 ingress 误配置的第一个请求上暴露问题）。
 
 use axum::body::Bytes;
-use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{Extension, Request, State};
+use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -28,10 +39,10 @@ use sem_application::identity::{
 use sem_application::identity_ports::IdentityPorts;
 use sem_domain::IdentityError;
 use sem_protocol::{
-    error_codes, AuthChallengePayload, AuthVerifyPayload, AuthVerifyResult, ChallengePurpose,
-    EnrollmentRedeemPayload, EnrollmentRedeemResult, KeyRotationPayload, KeyRotationResult,
-    RunnerRequestEnvelope, MT_AUTH_CHALLENGE, MT_AUTH_VERIFY, MT_ENROLLMENT_REDEEM,
-    MT_KEY_ROTATION, RUNNER_SCHEMA_VERSION,
+    error_codes, AuthChallengePayload, AuthVerifyPayload, AuthVerifyResult, CanonicalAuthority,
+    ChallengePurpose, EnrollmentRedeemPayload, EnrollmentRedeemResult, KeyRotationPayload,
+    KeyRotationResult, RunnerRequestEnvelope, MT_AUTH_CHALLENGE, MT_AUTH_VERIFY,
+    MT_ENROLLMENT_REDEEM, MT_KEY_ROTATION, RUNNER_SCHEMA_VERSION,
 };
 use serde::de::DeserializeOwned;
 use sqlx::PgPool;
@@ -84,8 +95,23 @@ pub struct RunnerChannelState {
     pub mode: ChannelMode,
     /// Shared secret injected only by the trusted TLS ingress; required in Https mode.
     pub trusted_ingress_token: Option<String>,
+    /// 运维配置的 canonical authority（`SEM_RUNNER_PUBLIC_AUTHORITY`）。
+    /// 通道启用时必须配置：`None` 时所有端点 fail-closed（503）。
+    pub authority: Option<CanonicalAuthority>,
     pub ports: Arc<IdentityPorts>,
     pub pool: PgPool,
+}
+
+/// gate 校验 Host 后放入 request extensions 的凭证；handler **只**从这里取
+/// authority，绝不自行读取 Host 头。extensions 里没有它 = gate 没有运行，
+/// handler 提取失败 → 500（fail-closed）。
+#[derive(Debug, Clone)]
+pub struct VerifiedAuthority(Arc<CanonicalAuthority>);
+
+impl VerifiedAuthority {
+    pub fn authority(&self) -> &str {
+        self.0.as_str()
+    }
 }
 
 pub fn router(state: Arc<RunnerChannelState>) -> Router {
@@ -155,10 +181,14 @@ async fn gate(
                 "HTTPS mode is not ready: trusted ingress token must contain at least 32 bytes",
             );
         }
-        let supplied = request
-            .headers()
-            .get(HEADER_TRUSTED_INGRESS)
-            .and_then(|value| value.to_str().ok());
+        // 可信 ingress 必须**替换**（而非追加）同名头：恰好一个值才可信。
+        // 缺失或重复一律视为"未经可信 ingress"（客户端伪造 + ingress 追加的
+        // 混淆场景 fail-closed）。
+        let mut token_values = request.headers().get_all(HEADER_TRUSTED_INGRESS).iter();
+        let supplied = match (token_values.next(), token_values.next()) {
+            (Some(value), None) => value.to_str().ok(),
+            _ => None,
+        };
         if !supplied
             .is_some_and(|value| constant_time_token_eq(value.as_bytes(), expected.as_bytes()))
         {
@@ -170,14 +200,47 @@ async fn gate(
             );
         }
     }
+
+    // Host 边界（在传输门禁之后）：transcript 的 authority 只来自配置，
+    // 请求 Host 必须逐字节相同。不读取任何 forwarded/代理头。
+    let mut request = request;
+    let Some(canonical) = state.authority.as_ref() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::AUTHORITY_NOT_CONFIGURED,
+            ProtocolErrorClass::Transient,
+            "runner channel is enabled but the canonical authority is not configured \
+             (set SEM_RUNNER_PUBLIC_AUTHORITY)",
+        );
+    };
+    let mut host_values = request.headers().get_all(HEADER_HOST).iter();
+    let host = match (host_values.next(), host_values.next()) {
+        (Some(value), None) => value,
+        (None, _) => return authority_mismatch("missing Host header"),
+        (Some(_), Some(_)) => return authority_mismatch("duplicate Host header"),
+    };
+    let Some(host) = host.to_str().ok() else {
+        return authority_mismatch("Host header is not a valid visible-ASCII string");
+    };
+    if !canonical.matches_host(host) {
+        // 不回显实际 Host 值：避免把代理注入的外部值写进错误响应/日志。
+        return authority_mismatch(
+            "Host header is not byte-identical to the configured canonical authority",
+        );
+    }
+    request
+        .extensions_mut()
+        .insert(VerifiedAuthority(Arc::new(canonical.clone())));
     next.run(request).await
 }
 
-fn host_authority(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get(HEADER_HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
+fn authority_mismatch(detail: &'static str) -> Response {
+    error_response(
+        StatusCode::BAD_REQUEST,
+        error_codes::AUTHORITY_MISMATCH,
+        ProtocolErrorClass::Protocol,
+        detail,
+    )
 }
 
 fn transport_mode(mode: ChannelMode) -> &'static str {
@@ -256,7 +319,8 @@ fn decode_base64_any(value: &str) -> Option<Vec<u8>> {
 // ---------------------------------------------------------------------------
 
 async fn redeem_endpoint(State(state): State<Arc<RunnerChannelState>>, body: Bytes) -> Response {
-    // redeem 靠注册码知识证明，无签名 transcript，不需要 Host 绑定。
+    // redeem 靠注册码知识证明，没有签名 transcript，不使用 authority；
+    // Host 边界由 gate 对所有端点统一强制。
     let envelope = match parse_envelope::<EnrollmentRedeemPayload>(&body, MT_ENROLLMENT_REDEEM) {
         Ok(envelope) => envelope,
         Err(err) => return envelope_parse_error_response(err),
@@ -317,17 +381,11 @@ async fn redeem_endpoint(State(state): State<Arc<RunnerChannelState>>, body: Byt
 
 async fn challenge_endpoint(
     State(state): State<Arc<RunnerChannelState>>,
-    headers: HeaderMap,
+    Extension(verified_authority): Extension<VerifiedAuthority>,
     body: Bytes,
 ) -> Response {
-    let Some(authority) = host_authority(&headers) else {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            error_codes::PAYLOAD_INVALID,
-            ProtocolErrorClass::Protocol,
-            "missing Host header",
-        );
-    };
+    // authority 只来自 gate 校验过的配置值；handler 不读 Host 头。
+    let authority = verified_authority.authority().to_string();
     let envelope = match parse_envelope::<AuthChallengePayload>(&body, MT_AUTH_CHALLENGE) {
         Ok(envelope) => envelope,
         Err(err) => return envelope_parse_error_response(err),
@@ -364,17 +422,11 @@ async fn challenge_endpoint(
 
 async fn verify_endpoint(
     State(state): State<Arc<RunnerChannelState>>,
-    headers: HeaderMap,
+    Extension(verified_authority): Extension<VerifiedAuthority>,
     body: Bytes,
 ) -> Response {
-    let Some(authority) = host_authority(&headers) else {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            error_codes::PAYLOAD_INVALID,
-            ProtocolErrorClass::Protocol,
-            "missing Host header",
-        );
-    };
+    // authority 只来自 gate 校验过的配置值；handler 不读 Host 头。
+    let authority = verified_authority.authority().to_string();
     let envelope = match parse_envelope::<AuthVerifyPayload>(&body, MT_AUTH_VERIFY) {
         Ok(envelope) => envelope,
         Err(err) => return envelope_parse_error_response(err),
@@ -413,17 +465,11 @@ async fn verify_endpoint(
 
 async fn rotation_endpoint(
     State(state): State<Arc<RunnerChannelState>>,
-    headers: HeaderMap,
+    Extension(verified_authority): Extension<VerifiedAuthority>,
     body: Bytes,
 ) -> Response {
-    let Some(authority) = host_authority(&headers) else {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            error_codes::PAYLOAD_INVALID,
-            ProtocolErrorClass::Protocol,
-            "missing Host header",
-        );
-    };
+    // authority 只来自 gate 校验过的配置值；handler 不读 Host 头。
+    let authority = verified_authority.authority().to_string();
     let envelope = match parse_envelope::<KeyRotationPayload>(&body, MT_KEY_ROTATION) {
         Ok(envelope) => envelope,
         Err(err) => return envelope_parse_error_response(err),

@@ -21,7 +21,7 @@ use sem_infrastructure::identity::crypto::{
 };
 use sem_infrastructure::identity::service_key::ServiceIdentityKey;
 use sem_infrastructure::identity::store::PgIdentityTx;
-use sem_infrastructure::identity::{ChannelMode, RunnerChannelState};
+use sem_infrastructure::identity::{CanonicalAuthority, ChannelMode, RunnerChannelState};
 use sem_protocol::{ChallengeEnvelope, RotationTranscriptFields, AUTH_DOMAIN_PREFIX};
 
 fn test_ports(service_key: Arc<ServiceIdentityKey>) -> IdentityPorts {
@@ -49,9 +49,20 @@ fn service_key() -> Arc<ServiceIdentityKey> {
 }
 
 fn runner_router_with_key(pool: PgPool, key: Arc<ServiceIdentityKey>) -> axum::Router {
+    runner_router_with_authority(pool, key, AUTHORITY)
+}
+
+/// 指定 canonical authority 的部署（同一数据库可并存多个，用于跨 authority
+/// 的 challenge/verify/rotation 一致性测试）。
+fn runner_router_with_authority(
+    pool: PgPool,
+    key: Arc<ServiceIdentityKey>,
+    authority: &str,
+) -> axum::Router {
     let state = RunnerChannelState {
         mode: ChannelMode::Https,
         trusted_ingress_token: Some("test-ingress-token-0123456789abcdef".into()),
+        authority: Some(CanonicalAuthority::parse(authority).expect("canonical authority")),
         ports: Arc::new(test_ports(key)),
         pool,
     };
@@ -594,8 +605,11 @@ async fn rotation_replay_with_different_payload_conflicts(pool: PgPool) {
     assert_eq!(err["error"]["code"], "PAYLOAD_CONFLICT");
 }
 
-/// 幂等指纹绑定 authority：同 request_id + 同 body 但 Host（authority）
-/// 不同 → 409 PAYLOAD_CONFLICT。
+/// 幂等指纹绑定 authority：轮换经 authority A 的部署提交成功后，同
+/// request_id + 同 body 经 authority B（另一 canonical 配置、同一数据库）重放
+/// → 指纹不同 → 409 PAYLOAD_CONFLICT，不得复用幂等回执。
+/// （Host 与配置不符的请求更早就被 gate 以 400 AUTHORITY_MISMATCH 拒绝，
+/// 见 runner_identity_authority.rs。）
 #[sqlx::test(migrations = "../../migrations")]
 async fn rotation_replay_with_different_authority_conflicts(pool: PgPool) {
     let key = service_key();
@@ -626,25 +640,37 @@ async fn rotation_replay_with_different_authority_conflicts(pool: PgPool) {
     let (status, _) = post_json(&app, "/internal/runner/v1/keys/rotations", body.clone()).await;
     assert_eq!(status, StatusCode::CREATED);
 
-    // 同 body、不同 Host → authority 进入指纹 → 幂等冲突。
+    // 另一个 canonical authority 的部署（同一数据库、同一 service key）：
+    // 同 body 重放 → authority 进入指纹 → 幂等冲突。
+    let other_authority = "runner.example.net:8443";
+    let other_app = runner_router_with_authority(pool.clone(), key, other_authority);
     let request = Request::builder()
         .method("POST")
         .uri("/internal/runner/v1/keys/rotations")
         .header("content-type", "application/json")
-        .header("host", "other-authority.internal:8080")
+        .header("host", other_authority)
         .header(
             "x-sem-trusted-ingress-token",
             "test-ingress-token-0123456789abcdef",
         )
         .body(Body::from(body.to_string()))
         .unwrap();
-    let response = app.clone().oneshot(request).await.expect("respond");
+    let response = other_app.clone().oneshot(request).await.expect("respond");
     assert_eq!(response.status(), StatusCode::CONFLICT);
     let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
         .await
         .unwrap();
     let err: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(err["error"]["code"], "PAYLOAD_CONFLICT");
+
+    // 指纹冲突不得产生第二把 key 或第二条幂等行。
+    let (active, rows): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM runner_public_key WHERE status = 'active'),          (SELECT count(*) FROM runner_key_rotation)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((active, rows), (1, 1));
 }
 
 /// 并发相同重试（丢失响应的重试风暴）：N 个字节级相同请求并发提交，

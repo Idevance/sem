@@ -13,10 +13,30 @@
 # X-SEM-Trusted-Ingress-Token header and inject the configured secret. SEM rejects
 # direct backend requests without it. The backend MUST also be private/firewalled;
 # this token authenticates the ingress hop but does not itself terminate TLS.
+# A duplicated X-SEM-Trusted-Ingress-Token header is rejected (403): the ingress must
+# replace, never append, the header.
+#
+# Authority boundary (SEM_RUNNER_PUBLIC_AUTHORITY):
+#   The `authority` bound into signed transcripts comes ONLY from the configured
+#   canonical authority. The request Host header MUST be byte-identical to it
+#   (400 AUTHORITY_MISMATCH otherwise) on every endpoint. SEM performs no
+#   case/port/trailing-dot/IDNA normalization and never reads X-Forwarded-Host or
+#   Forwarded. Canonical form: lowercase A-label DNS name (no trailing dot) or
+#   dotted-decimal IPv4 or bracketed RFC 5952 IPv6, optional :port (1..65535, no
+#   leading zeros, 80/443 omitted). Enabling the channel without it is a
+#   fail-closed 503 AUTHORITY_NOT_CONFIGURED. See
+#   tests/protocol/fixtures/runner-identity-v1-fixtures.json#authority.
 openapi: 3.1.0
 info:
   title: Cognivance SEM — Runner Identity & Enrollment Channel
   version: 1.0.0-draft
+  description: >
+    Runner identity channel. Every endpoint requires the HTTP `Host` header to be
+    byte-identical to SEM's configured canonical authority
+    (`SEM_RUNNER_PUBLIC_AUTHORITY`); otherwise the request is rejected with
+    `400 AUTHORITY_MISMATCH` before any business logic runs. Forwarded-host
+    headers are never trusted. In `https` mode every request must also carry the
+    trusted-ingress token injected by the TLS ingress.
 servers:
   - url: /internal/runner/v1
 paths:
@@ -72,10 +92,12 @@ paths:
             application/json:
               schema:
                 $ref: "../json-schema/runner-identity-v1.schema.yaml#/components/schemas/ChallengeResult"
+        "400": { $ref: "#/components/responses/ProtocolError" }
+        "403": { $ref: "#/components/responses/ProtocolError" }
+        "404": { $ref: "#/components/responses/ProtocolError" }
+        "409": { $ref: "#/components/responses/ProtocolError" }
         "4xx": { $ref: "#/components/responses/ProtocolError" }
-        "403": { $ref: "#/components/responses/ProtocolError" }
-        "5xx": { $ref: "#/components/responses/ProtocolError" }
-        "403": { $ref: "#/components/responses/ProtocolError" }
+        "503": { $ref: "#/components/responses/ProtocolError" }
   /auth/verifications:
     post:
       summary: Verify proof-of-possession (authenticate purpose)
@@ -99,10 +121,12 @@ paths:
             application/json:
               schema:
                 $ref: "../json-schema/runner-identity-v1.schema.yaml#/components/schemas/VerifyResult"
+        "400": { $ref: "#/components/responses/ProtocolError" }
         "401": { $ref: "#/components/responses/ProtocolError" }
         "409": { $ref: "#/components/responses/ProtocolError" }
         "410": { $ref: "#/components/responses/ProtocolError" }
         "4xx": { $ref: "#/components/responses/ProtocolError" }
+        "503": { $ref: "#/components/responses/ProtocolError" }
   /keys/rotations:
     post:
       summary: Online key rotation (old-key proof, same ComputerId)
@@ -133,6 +157,7 @@ paths:
         "410": { $ref: "#/components/responses/ProtocolError" }
         "412": { $ref: "#/components/responses/ProtocolError" }
         "4xx": { $ref: "#/components/responses/ProtocolError" }
+        "503": { $ref: "#/components/responses/ProtocolError" }
 components:
   responses:
     ProtocolError:
@@ -159,7 +184,8 @@ components:
                       KEY_INVALID | ALGORITHM_UNSUPPORTED | CHALLENGE_UNKNOWN |
                       CHALLENGE_EXPIRED | CHALLENGE_ALREADY_USED | CHALLENGE_PURPOSE_MISMATCH |
                       SIGNATURE_INVALID | STALE_KEY_VERSION | PAYLOAD_CONFLICT |
-                      METADATA_TOO_LARGE | INTERNAL_STORAGE_FAILED | TRUSTED_INGRESS_REQUIRED
+                      METADATA_TOO_LARGE | INTERNAL_STORAGE_FAILED | TRUSTED_INGRESS_REQUIRED |
+                      AUTHORITY_MISMATCH | AUTHORITY_NOT_CONFIGURED
                   class: { type: string, enum: [protocol, conflict, transient] }
                   retryable: { type: boolean }
                   retry_after_ms: { type: [integer, "null"] }

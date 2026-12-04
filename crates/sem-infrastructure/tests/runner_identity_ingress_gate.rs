@@ -21,11 +21,15 @@ use sem_infrastructure::identity::crypto::{
     Ed25519RunnerKeyVerifier, OsIdGenerator, OsRandomSource, Sha256CodeHasher, SystemClock,
 };
 use sem_infrastructure::identity::service_key::ServiceIdentityKey;
-use sem_infrastructure::identity::{ChannelMode, RunnerChannelState};
+use sem_infrastructure::identity::{CanonicalAuthority, ChannelMode, RunnerChannelState};
 use sqlx::PgPool;
 use tower::ServiceExt;
 
 const TOKEN: &str = "test-ingress-token-0123456789abcdef";
+
+fn test_authority() -> CanonicalAuthority {
+    CanonicalAuthority::parse("sem.internal:8080").expect("canonical authority")
+}
 
 fn service_key() -> Arc<ServiceIdentityKey> {
     let dir = std::env::temp_dir().join(format!(
@@ -55,6 +59,7 @@ fn app(pool: PgPool, mode: ChannelMode, trusted_ingress_token: Option<&str>) -> 
     sem_infrastructure::identity::router(Arc::new(RunnerChannelState {
         mode,
         trusted_ingress_token: trusted_ingress_token.map(str::to_string),
+        authority: Some(test_authority()),
         ports: ports(),
         pool,
     }))

@@ -5,9 +5,11 @@
 //! 契约见 `runner_identity` 与
 //! docs/architecture/computer-identity-enrollment-v1-implementation-design.md。
 
+pub mod authority;
 pub mod canonical;
 pub mod runner_identity;
 
+pub use authority::{AuthorityError, CanonicalAuthority};
 pub use canonical::CanonicalJsonError;
 pub use runner_identity::{
     auth_signed_bytes, auth_transcript, challenge_envelope_signed_bytes,
