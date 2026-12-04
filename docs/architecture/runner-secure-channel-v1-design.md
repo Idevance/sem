@@ -251,3 +251,85 @@ The SC-01 design must define a trusted first-enrollment mechanism that provision
 ### 15.4 Branch synchronization is intentionally deferred
 
 The repository's current PR-convergence report explicitly places PR #20 outside the SEM V1.0 merge queue and directs that it remain unchanged until the V1.0 foundation PRs are merged into main; only then should PR #20 be rebased and independently reviewed. The PR #10–#19 foundation stack remains unmerged at this audit point. Accordingly, SC-01-R2 performs the source/design audit now but does not rewrite the branch history or force-update the PR head. Rebase is deferred until the documented prerequisite is met.
+
+
+## 16. SC-01-R3 design addendum — bootstrap, identity hierarchy, lifecycle (2026-12-04)
+
+This addendum records the owner's approval to use an administrator-delivered, trusted provisioning bundle as the V1 first-enrollment trust path. It refines the proposal; it does not authorize implementation or override the SEM 2.0 roadmap deferral.
+
+### 16.1 Trust hierarchy: D-04 service identity and per-Runner SEM identities
+
+The existing D-04 SEM service identity remains the SEM deployment-level trust root / issuer identity. SC-01 per-Runner SEM identity keys are distinct subordinate channel identities, not competing independent roots and not replacements for the D-04 service identity.
+
+- The D-04 service identity private key remains under SEM control and signs a domain-separated per-Runner identity certificate/binding statement.
+- Each per-Runner SEM key pair is independently generated and stored; its private key is used only for that Runner relationship and never shared with another Runner.
+- The signed binding statement contains the SEM deployment/service identity, audience, ComputerId, RunnerId, per-Runner SEM key ID/version, public key, validity/activation metadata, and protocol identity purpose.
+- The Runner validates the binding statement using the D-04 service public key whose fingerprint was independently trusted through the administrator delivery process. It then pins the exact per-Runner SEM public key and binding tuple.
+- The SEM deployment-level service identity is not used as a fallback channel signer. Missing, invalid, expired, revoked, or mismatched per-Runner records fail closed.
+- D-04 must be amended by a separately reviewed decision record before wire freeze to define this issuer/subordinate identity hierarchy and its certificate/binding encoding. Until then, this is the SC-01 proposed reconciliation, not a claim that D-04 already specifies it.
+
+### 16.2 First Enrollment V1 — administrator-delivered provisioning bundle
+
+The first-enrollment flow is separate from bilateral post-enrollment rotation. V1 selects a trusted administrator-delivered provisioning bundle; unauthenticated TCP first-contact trust and TOFU are prohibited.
+
+1. **Create enrollment intent.** An authenticated SEM administrator creates a one-time enrollment intent for the exact ComputerId and RunnerId. SEM allocates the per-Runner SEM identity key pair and immutable relationship record before the Runner is allowed to connect.
+2. **Generate Runner identity locally.** The Runner host generates its Ed25519 identity key pair locally. The private key never leaves that host. The Runner CLI emits an enrollment request containing ComputerId, RunnerId, Runner public key, a fresh request identifier, and a proof signed by the new Runner private key.
+3. **Bind the request.** The administrator submits/imports that request through the authenticated SEM administration path. SEM validates the proof-of-possession and binds the exact Runner public-key fingerprint to the pending enrollment intent. The intent cannot be retargeted to another ComputerId or RunnerId.
+4. **Issue the bundle.** SEM produces a signed provisioning bundle containing: protocol/profile identifier; SEM deployment/service identity identifier and D-04 service-root public-key fingerprint; signed per-Runner SEM public-key binding statement; exact ComputerId and RunnerId; Runner public-key fingerprint; intended SEM audience and endpoint authority; per-Runner SEM key ID/version; one-time enrollment authorization; creation/expiry; and a unique bundle/request ID. The one-time authorization is scoped to this exact relationship and Runner public-key fingerprint.
+5. **Deliver and verify out of band.** The administrator transfers the bundle to the Runner using a trusted administrative channel (for example, authenticated configuration management, a controlled deployment artifact channel, or removable media under the customer's custody). The trust anchor for validating the bundle must itself be installed or fingerprint-verified through that trusted administrative channel. The TCP connection is not the delivery channel.
+6. **Redeem and pin.** Before sending enrollment authorization, the Runner validates the service-root signature, validity, audience, endpoint, ComputerId/RunnerId, Runner public-key fingerprint, and per-Runner SEM key binding. It proves possession of its Runner private key in the redeem exchange. SEM atomically consumes the one-time authorization and confirms the exact relationship. The Runner pins the per-Runner SEM public key and binding metadata only after successful validation.
+7. **Establish Secure Channel.** The first TCP handshake authenticates the pinned per-Runner SEM key and the enrolled Runner key. It does not accept a replacement SEM key from the network and does not use the rotation protocol to establish initial trust.
+
+The provisioning bundle is integrity-protected and signed, not treated as secret merely because it contains public keys. The one-time enrollment authorization is secret: it must be short-lived, single-use, scoped to the exact relationship and Runner public-key fingerprint, stored server-side only as a verifier/hash where feasible, redacted from logs, rate-limited, and invalidated on expiry, cancellation, or successful redemption. A stolen bundle must not permit enrollment with a different Runner key. Replaying the same bundle must be idempotently rejected after consumption.
+
+### 16.3 Failure, replacement, and recovery
+
+- Invalid signature, wrong service root, wrong audience/endpoint, wrong ComputerId/RunnerId, Runner public-key fingerprint mismatch, expired/consumed authorization, or failed Runner proof-of-possession aborts enrollment without changing active identity state.
+- If bundle delivery fails before redemption, an administrator may cancel and reissue a new bundle; the previous authorization is invalidated.
+- If the Runner loses its private key before redemption, the administrator cancels the pending intent and creates a new enrollment request and bundle.
+- If an already enrolled Runner loses its private key, first-enrollment is not silently repeated. Use the separately authorized administrative lost-key recovery process, which revokes the old Runner key/session and issues a replacement only after an auditable human authorization.
+- If SEM loses a per-Runner private key, it must not silently generate a different key under the same key ID/version. Restore from protected backup or enter an explicit administrative recovery/re-enrollment process that revokes the prior identity and re-provisions the Runner through a newly trusted bundle.
+- A restored key must be checked against its recorded public-key fingerprint, key ID/version, relationship binding, and audit metadata before activation.
+
+### 16.4 Per-Runner SEM key lifecycle invariants
+
+The storage technology remains an implementation choice, but the following operational contract is normative:
+
+- Generate each per-Runner SEM key pair with a CSPRNG and unique key material; key generation and activation are separately audited.
+- Enforce storage access isolation by ComputerId/RunnerId. A process or operator authorized for one relationship must not implicitly gain access to all other private keys.
+- Encrypt/protect private keys at rest using a supported OS keystore, HSM, or protected secret store; never store private-key bytes in ordinary application tables or logs.
+- Backups must preserve confidentiality and integrity, be access-controlled and auditable, and be restore-tested. Backup material must not be delivered to Runners.
+- Persist key ID, version, public-key fingerprint, relationship binding, status, creation/activation/revocation timestamps, and audit references durably.
+- SEM restart must load the same active identity or fail closed; it must never regenerate a replacement identity automatically.
+- No global service signer fallback is permitted for a missing per-Runner key record.
+
+### 16.5 Rotation and compatibility state contract
+
+Identity-key rotation is a versioned identity-lifecycle operation, not a Secure Channel session rekey.
+
+- Existing HTTP V1 Runner rotation DTO/endpoint semantics remain unchanged. A new versioned contract is required for old-key authorization plus new-key proof-of-possession; no implicit optional field or silent wire-contract mutation is permitted.
+- The same two-proof rule applies to SEM per-Runner key rotation. SEM rotation is initiated only by an authenticated, audited administrative authority; possession of a Runner channel session alone is not sufficient to authorize changing the SEM trust identity.
+- A rotation request binds the relationship, old key ID/version, exact new public key and fingerprint, next key ID/version, request ID, issue/expiry context, and both signatures over domain-separated canonical statements.
+- States are explicit: pending → authorized-and-PoP-verified → scheduled/overlap → active → old-key-revoked. Only one next-version transition may be pending for a relationship at a time.
+- Activation uses compare-and-swap/version fencing and an idempotency key. A retry with the same request ID and identical body returns the recorded outcome; same request ID with different content is rejected. A lost response must not create a second activation.
+- Overlap is opt-in, time-bounded, and purpose-limited to migration/recovery. The old key cannot authorize a second next-version rotation once the new version is active. Expired overlap cannot be extended by a stale request.
+- Stale versions, concurrent conflicting rotations, replayed proofs, skipped versions, and rollback attempts fail closed.
+- Revocation/activation events are durably committed before acknowledgement and propagated to every active session owner.
+
+### 16.6 Active-session revocation and execution fencing
+
+The protocol must not leave revocation timing undefined. Proposed V1 acceptance target: **no more than 5 seconds** from durable revocation commit to termination/fencing of every session authenticated with that key. This is a design target requiring owner approval and load/race testing, not a measured guarantee.
+
+- SEM's identity authority is the source of truth. Every session is bound to ComputerId, RunnerId, key IDs/versions, and a monotonically increasing session generation.
+- Revocation increments the authoritative identity/session generation and emits a durable revocation event.
+- Every command admission checks that its session generation and identity versions are still current; a stale session cannot begin new work.
+- The active session owner must receive revocation and close the channel. If event delivery is delayed or lost, a bounded revalidation/lease mechanism must enforce the five-second ceiling.
+- In-flight command handling must define a linearization point: work not yet admitted is rejected; already admitted work is fenced according to existing execution ownership rules and cannot be duplicated by a reconnect.
+- A reconnect always performs a fresh handshake and obtains the current generation. Old sessions cannot resume or regain authority.
+- The five-second bound must be tested under process restart, network partition, concurrent reconnect, command admission race, and revocation fan-out. If the architecture cannot meet the bound, the owner must explicitly choose a different bound before protocol freeze.
+
+### 16.7 R3 disposition and roadmap boundary
+
+R3-01 through R3-05 are now addressed as normative design proposals in this addendum and the corresponding protocol, threat-model, and acceptance addenda. They remain subject to independent review; no claim of implementation or verification is made. R3-06 historical sequencing notes are retained as dated R2 observations and corrected by the R3 synchronization record.
+
+The current repository rule still defers transport-security implementation until after SEM 2.0. This addendum does not amend that rule or authorize SC-02. A roadmap amendment requires an explicit owner decision and corresponding updates to the governing `AGENTS.md` and `plan.md` records.
