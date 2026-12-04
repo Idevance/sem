@@ -545,6 +545,178 @@ async fn same_request_id_different_payload_conflicts(pool: PgPool) {
     assert_eq!(rows, 0, "失败轮换零副作用");
 }
 
+/// 成功的轮换后，同 request_id + 不同 payload（换新公钥并重新签名）
+/// 必须 409 PAYLOAD_CONFLICT，不得复用幂等回执。
+#[sqlx::test(migrations = "../../migrations")]
+async fn rotation_replay_with_different_payload_conflicts(pool: PgPool) {
+    let key = service_key();
+    let app = runner_router_with_key(pool.clone(), key.clone());
+    let (computer_id, _runner_id, k1) = enroll_runner(&pool, &key).await;
+
+    let (_, challenge) = request_auth_challenge(&app, computer_id, "key_rotation").await;
+    let envelope = envelope_from(&challenge);
+    let request_id = uuid::Uuid::new_v4();
+    let k2 = SigningKey::from_bytes(&[0x66; 32]);
+    let rotation = RotationTranscriptFields {
+        request_id,
+        new_public_key: STANDARD.encode(k2.verifying_key().to_bytes()),
+        new_key_version: 2,
+    };
+    let body = json!({
+        "message_type": "runner.key.rotation", "schema_version": 1,
+        "request_id": request_id,
+        "payload": {
+            "computer_id": computer_id,
+            "challenge_id": envelope.challenge_id,
+            "nonce": envelope.nonce,
+            "new_public_key": rotation.new_public_key,
+            "new_key_version": 2,
+            "signature": sign_rotation(&envelope, AUTHORITY, &rotation, &k1)
+        }
+    });
+    let (status, _) = post_json(&app, "/internal/runner/v1/keys/rotations", body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // 同 request_id、不同 new_public_key（重新签名），挑战字段保持原样。
+    let k3 = SigningKey::from_bytes(&[0x67; 32]);
+    let conflicting = RotationTranscriptFields {
+        request_id,
+        new_public_key: STANDARD.encode(k3.verifying_key().to_bytes()),
+        new_key_version: 2,
+    };
+    let mut different = body;
+    different["payload"]["new_public_key"] = json!(conflicting.new_public_key);
+    different["payload"]["signature"] =
+        json!(sign_rotation(&envelope, AUTHORITY, &conflicting, &k1));
+
+    let (status, err) = post_json(&app, "/internal/runner/v1/keys/rotations", different).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["error"]["code"], "PAYLOAD_CONFLICT");
+}
+
+/// 幂等指纹绑定 authority：同 request_id + 同 body 但 Host（authority）
+/// 不同 → 409 PAYLOAD_CONFLICT。
+#[sqlx::test(migrations = "../../migrations")]
+async fn rotation_replay_with_different_authority_conflicts(pool: PgPool) {
+    let key = service_key();
+    let app = runner_router_with_key(pool.clone(), key.clone());
+    let (computer_id, _runner_id, k1) = enroll_runner(&pool, &key).await;
+
+    let (_, challenge) = request_auth_challenge(&app, computer_id, "key_rotation").await;
+    let envelope = envelope_from(&challenge);
+    let request_id = uuid::Uuid::new_v4();
+    let k2 = SigningKey::from_bytes(&[0x66; 32]);
+    let rotation = RotationTranscriptFields {
+        request_id,
+        new_public_key: STANDARD.encode(k2.verifying_key().to_bytes()),
+        new_key_version: 2,
+    };
+    let body = json!({
+        "message_type": "runner.key.rotation", "schema_version": 1,
+        "request_id": request_id,
+        "payload": {
+            "computer_id": computer_id,
+            "challenge_id": envelope.challenge_id,
+            "nonce": envelope.nonce,
+            "new_public_key": rotation.new_public_key,
+            "new_key_version": 2,
+            "signature": sign_rotation(&envelope, AUTHORITY, &rotation, &k1)
+        }
+    });
+    let (status, _) = post_json(&app, "/internal/runner/v1/keys/rotations", body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // 同 body、不同 Host → authority 进入指纹 → 幂等冲突。
+    let request = Request::builder()
+        .method("POST")
+        .uri("/internal/runner/v1/keys/rotations")
+        .header("content-type", "application/json")
+        .header("host", "other-authority.internal:8080")
+        .header(
+            "x-sem-trusted-ingress-token",
+            "test-ingress-token-0123456789abcdef",
+        )
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.expect("respond");
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let err: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(err["error"]["code"], "PAYLOAD_CONFLICT");
+}
+
+/// 并发相同重试（丢失响应的重试风暴）：N 个字节级相同请求并发提交，
+/// 恰一个 201，其余全部 200 幂等回执且结果一致；不得出现 409/500，
+/// 也不得产生第二把 key。
+#[sqlx::test(migrations = "../../migrations")]
+async fn concurrent_identical_rotation_retries_collapse_to_one(pool: PgPool) {
+    let key = service_key();
+    let app = Arc::new(runner_router_with_key(pool.clone(), key.clone()));
+    let (computer_id, _runner_id, k1) = enroll_runner(&pool, &key).await;
+
+    let (_, challenge) = request_auth_challenge(&app, computer_id, "key_rotation").await;
+    let envelope = envelope_from(&challenge);
+    let request_id = uuid::Uuid::new_v4();
+    let k2 = SigningKey::from_bytes(&[0x66; 32]);
+    let rotation = RotationTranscriptFields {
+        request_id,
+        new_public_key: STANDARD.encode(k2.verifying_key().to_bytes()),
+        new_key_version: 2,
+    };
+    let body = json!({
+        "message_type": "runner.key.rotation", "schema_version": 1,
+        "request_id": request_id,
+        "payload": {
+            "computer_id": computer_id,
+            "challenge_id": envelope.challenge_id,
+            "nonce": envelope.nonce,
+            "new_public_key": rotation.new_public_key,
+            "new_key_version": 2,
+            "signature": sign_rotation(&envelope, AUTHORITY, &rotation, &k1)
+        }
+    });
+
+    let mut joinset = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let app = Arc::clone(&app);
+        let body = body.clone();
+        joinset.spawn(
+            async move { post_json(&app, "/internal/runner/v1/keys/rotations", body).await },
+        );
+    }
+    let mut created = 0u32;
+    let mut replayed = 0u32;
+    let mut rotated_at = None;
+    while let Some(joined) = joinset.join_next().await {
+        let (status, result) = joined.expect("task");
+        match status {
+            StatusCode::CREATED => {
+                assert_eq!(result["replay"], false);
+                created += 1;
+            }
+            StatusCode::OK => {
+                assert_eq!(result["replay"], true, "并发重试必须走幂等回执");
+                replayed += 1;
+            }
+            other => panic!("unexpected status {other}: {result}"),
+        }
+        assert_eq!(result["key_version"], 2);
+        match &rotated_at {
+            None => rotated_at = Some(result["rotated_at"].clone()),
+            Some(expected) => assert_eq!(&result["rotated_at"], expected, "回执时间戳必须一致"),
+        }
+    }
+    assert_eq!((created, replayed), (1, 7), "恰一次执行 + 七次回执");
+    let active_keys: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM runner_public_key WHERE status = 'active'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(active_keys, 1, "并发重试不得产生第二把 active key");
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn restart_preserves_rotated_identity(pool: PgPool) {
     let key = service_key();

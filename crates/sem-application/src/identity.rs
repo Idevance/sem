@@ -353,17 +353,7 @@ pub async fn redeem(
 
     // 2. 幂等锚点：成功过的 request_id 直接回原结果。
     if let Some(prior) = tx.enrollment_request_get(cmd.request_id).await? {
-        return if prior.payload_hash == fingerprint {
-            Ok(RedeemOutcome {
-                computer_id: prior.computer_id,
-                runner_id: prior.runner_id,
-                key_version: prior.key_version,
-                enrolled_at: prior.enrolled_at,
-                replay: true,
-            })
-        } else {
-            Err(IdentityError::PayloadConflict)
-        };
+        return redeem_replay(prior, fingerprint);
     }
 
     // 3. 定位注册码并裁决状态（FOR UPDATE：并发兑换在同一码上串行化，
@@ -373,6 +363,15 @@ pub async fn redeem(
         .enrollment_lock_by_code_hash(hash)
         .await?
         .ok_or(IdentityError::CodeUnknown)?;
+    // 并发相同重试的竞态：幂等预检查在锁外，赢家可能在检查之后才提交。
+    // 输家拿到码行锁后发现已消费时，必须重查幂等行——同 request_id +
+    // 同 payload 收敛为原始回执，而不是把丢失响应的重试打成错误。
+    if enrollment.consumed_at.is_some() {
+        if let Some(prior) = tx.enrollment_request_get(cmd.request_id).await? {
+            return redeem_replay(prior, fingerprint);
+        }
+        return Err(IdentityError::CodeAlreadyConsumed);
+    }
     let fact = EnrollmentFact {
         expires_at: enrollment.expires_at,
         consumed_at: enrollment.consumed_at,
@@ -704,6 +703,46 @@ fn rotation_fingerprint(cmd: &RotateCommand) -> serde_json::Value {
     })
 }
 
+/// 幂等回执（redeem）：payload 一致才返回原结果。
+fn redeem_replay(
+    prior: IdempotentRedeemRow,
+    fingerprint: [u8; 32],
+) -> Result<RedeemOutcome, IdentityError> {
+    if prior.payload_hash != fingerprint {
+        return Err(IdentityError::PayloadConflict);
+    }
+    Ok(RedeemOutcome {
+        computer_id: prior.computer_id,
+        runner_id: prior.runner_id,
+        key_version: prior.key_version,
+        enrolled_at: prior.enrolled_at,
+        replay: true,
+    })
+}
+
+/// 幂等回执（rotation）：payload 一致才返回原结果。runner 行提供
+/// computer_id（rotation 幂等行只存 runner_id）。
+async fn rotation_replay_outcome(
+    tx: &mut dyn IdentityTx,
+    prior: IdempotentRotationRow,
+    fingerprint: [u8; 32],
+) -> Result<RotateOutcome, IdentityError> {
+    if prior.payload_hash != fingerprint {
+        return Err(IdentityError::PayloadConflict);
+    }
+    let runner = tx
+        .runner_get(prior.runner_id)
+        .await?
+        .ok_or(IdentityError::RunnerUnknown)?;
+    Ok(RotateOutcome {
+        computer_id: runner.computer_id,
+        runner_id: prior.runner_id,
+        new_key_version: prior.to_key_version,
+        rotated_at: prior.rotated_at,
+        replay: true,
+    })
+}
+
 pub async fn rotate_key(
     tx: &mut dyn IdentityTx,
     ports: &IdentityPorts,
@@ -715,21 +754,7 @@ pub async fn rotate_key(
 
     // 幂等锚点：响应丢失后同 request_id 重试回原结果。
     if let Some(prior) = tx.rotation_request_get(cmd.request_id).await? {
-        return if prior.payload_hash == fingerprint {
-            let runner = tx
-                .runner_get(prior.runner_id)
-                .await?
-                .ok_or(IdentityError::RunnerUnknown)?;
-            Ok(RotateOutcome {
-                computer_id: runner.computer_id,
-                runner_id: prior.runner_id,
-                new_key_version: prior.to_key_version,
-                rotated_at: prior.rotated_at,
-                replay: true,
-            })
-        } else {
-            Err(IdentityError::PayloadConflict)
-        };
+        return rotation_replay_outcome(tx, prior, fingerprint).await;
     }
 
     let computer = tx
@@ -751,6 +776,16 @@ pub async fn rotate_key(
     }
     if challenge.computer_id != cmd.computer_id {
         return Err(IdentityError::SignatureInvalid);
+    }
+    // 并发相同重试的竞态：幂等预检查在锁外，赢家可能在检查之后才提交。
+    // 输家拿到 challenge 行锁后发现已消费时，必须重查幂等行——同
+    // request_id + 同 payload 收敛为原始回执，而不是把丢失响应的重试
+    // 打成 CHALLENGE_ALREADY_USED。
+    if challenge.consumed_at.is_some() {
+        if let Some(prior) = tx.rotation_request_get(cmd.request_id).await? {
+            return rotation_replay_outcome(tx, prior, fingerprint).await;
+        }
+        return Err(IdentityError::ChallengeAlreadyUsed);
     }
     challenge_usable(
         &sem_domain::ChallengeFact {

@@ -145,6 +145,16 @@ async fn gate(
                 "HTTPS mode is not ready: trusted ingress token is not configured",
             );
         };
+        // 纵深防御：启动路径已拒绝 <32 字节令牌，但通道自身也必须
+        // fail-closed，避免任何装配方式把弱令牌送进 gate。
+        if expected.len() < 32 {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                error_codes::TRUSTED_INGRESS_REQUIRED,
+                ProtocolErrorClass::Transient,
+                "HTTPS mode is not ready: trusted ingress token must contain at least 32 bytes",
+            );
+        }
         let supplied = request
             .headers()
             .get(HEADER_TRUSTED_INGRESS)
