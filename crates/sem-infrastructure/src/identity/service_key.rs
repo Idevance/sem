@@ -281,9 +281,10 @@ fn humantime_now() -> String {
 #[cfg(unix)]
 fn validate_parent_directory_permissions(path: &Path) -> Result<(), ServiceKeyError> {
     use std::os::unix::fs::PermissionsExt;
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let metadata = fs::metadata(parent).map_err(|source| ServiceKeyError::Io {
         path: parent.to_path_buf(),
         source,
