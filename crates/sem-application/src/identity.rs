@@ -694,6 +694,8 @@ fn rotation_fingerprint(cmd: &RotateCommand) -> serde_json::Value {
         "nonce": cmd.nonce,
         "new_public_key": STANDARD.encode(&cmd.new_public_key),
         "new_key_version": cmd.new_key_version,
+        "authority": cmd.authority,
+        "signature": STANDARD.encode(&cmd.signature),
     })
 }
 
