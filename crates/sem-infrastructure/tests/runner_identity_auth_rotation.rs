@@ -341,6 +341,7 @@ async fn rotation_swaps_keys_atomically(pool: PgPool) {
     assert_eq!(status, StatusCode::CREATED, "{result}");
     assert_eq!(result["key_version"], 2);
     assert_eq!(result["replay"], false);
+    let rotated_at = result["rotated_at"].clone();
 
     // 原子切换：v1 revoked、v2 active、current_key_version=2。
     let (v1_status, v2_status, current): (String, String, i64) = sqlx::query_as(
@@ -362,6 +363,7 @@ async fn rotation_swaps_keys_atomically(pool: PgPool) {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(replay["replay"], true);
     assert_eq!(replay["key_version"], 2);
+    assert_eq!(replay["rotated_at"], rotated_at, "replay must preserve the original rotation timestamp");
 
     // K1 立即失效：新 challenge（version 2）用 K1 签 → 401；K2 → 200。
     let (_, challenge) = request_auth_challenge(&app, computer_id, "authenticate").await;
