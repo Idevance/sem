@@ -375,6 +375,12 @@ async fn concurrent_redeem_single_winner(pool: PgPool) {
                 .uri("/internal/runner/v1/enrollments/redeem")
                 .header("content-type", "application/json")
                 .header("host", "sem.internal:8080")
+                // 与 post_json 一致：HTTPS 模式必须经可信 ingress 注入令牌，
+                // 否则 fail-closed 门禁会以 403 拒绝。
+                .header(
+                    "x-sem-trusted-ingress-token",
+                    "test-ingress-token-0123456789abcdef",
+                )
                 .body(Body::from(body.to_string()))
                 .unwrap();
             let response = axum::Router::clone(&app)
