@@ -594,7 +594,7 @@ This protocol does not define:
 
 These require separate contracts. Do not extend this identity API with ad hoc execution endpoints.
 
-## 15. Formal review status
+## 14. Formal review status
 
 The protocol has undergone an initial repository-level consistency and security design review. The review artifacts are:
 
@@ -608,7 +608,7 @@ The initial review also found one invalid proposed signature in the PR #12 key-r
 
 Linux and Windows may build local feature-flagged prototypes and fixture harnesses. They must not treat this draft as frozen, enable production enrollment/authentication, or infer execution authorization from identity assertions. Protocol freeze requires closure of all P1 findings, disposition of P2 findings, cross-platform conformance, and independent security sign-off.
 
-## 14. Open items before V1 is frozen
+## 15. Open items before V1 is frozen
 
 1. Validate and incorporate the deterministic cross-language cryptographic vectors proposed in [SEM PR #12](https://github.com/luqizheng/smark-sem/pull/12).
 2. Resolve and document canonical Host authority behavior through the production TLS ingress (including explicit ports and host normalization).
