@@ -93,6 +93,10 @@ The Rust conformance test would fail for this vector, and a C# client could not 
 
 Corrected the signature in PR #12 at commit `774413d3561dd14a93514c7f5dabc5bb75da1563`. The corrected signature was independently verified against the exact transcript and fixed TEST-ONLY SEM seed. This finding is **remediated in the proposed fixture**, pending SEM CI and Rust test confirmation; it is not yet a protocol-freeze pass.
 
+**Disposition**
+
+The misleading DTO comment was corrected on the PR #10 branch at commit `1ea052f9c2f742eeb53263876680ee8b745d7088`. The comment now explicitly distinguishes the unsigned-by-itself `canonical_transcript` field from the SEM-signed challenge-envelope transcript. CI for the updated PR #10 head is running; keep this finding open until that CI passes and the change is reviewed with the final wire contract.
+
 ### RIV1-P1-05 — SEM Service Identity key provisioning and rotation are not yet operationally specified
 
 **Evidence**
