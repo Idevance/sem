@@ -463,3 +463,71 @@ async fn disabled_mode_fails_closed(pool: PgPool) {
             .unwrap();
     assert_eq!(consumed, None);
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn challenge_rate_limit_and_bounded_expiry_cleanup(pool: PgPool) {
+    let app = runner_router(pool.clone(), ChannelMode::Https);
+    let (computer_id, code, _) = issue_code(&pool).await;
+    let (redeem_status, redeem_result) =
+        post_json(&app, "/internal/runner/v1/enrollments/redeem", redeem_body(computer_id, &code, &[0x37; 32])).await;
+    assert_eq!(redeem_status, StatusCode::CREATED, "{redeem_result}");
+
+    let challenge_body = || json!({
+        "message_type": "runner.auth.challenge",
+        "schema_version": 1,
+        "request_id": uuid::Uuid::new_v4(),
+        "payload": {
+            "computer_id": computer_id,
+            "purpose": "authenticate"
+        }
+    });
+
+    for attempt in 0..10 {
+        let (status, result) = post_json(
+            &app,
+            "/internal/runner/v1/auth/challenges",
+            challenge_body(),
+        ).await;
+        assert_eq!(status, StatusCode::OK, "attempt {attempt}: {result}");
+    }
+
+    let (status, limited) = post_json(
+        &app,
+        "/internal/runner/v1/auth/challenges",
+        challenge_body(),
+    ).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited["error"]["code"], "CHALLENGE_RATE_LIMITED");
+    assert_eq!(limited["error"]["retry_after_ms"], 60_000);
+
+    let bucket_count: i16 = sqlx::query_scalar(
+        "SELECT request_count FROM runner_challenge_rate_limit WHERE computer_id = $1",
+    )
+    .bind(computer_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(bucket_count, 11, "counter is capped to prevent overflow");
+
+    sqlx::query(
+        "UPDATE runner_auth_challenge SET expires_at = now() - INTERVAL '2 days' WHERE computer_id = $1",
+    )
+    .bind(computer_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let deleted: i32 = sqlx::query_scalar("SELECT sem_cleanup_expired_runner_challenges()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 10);
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM runner_auth_challenge WHERE computer_id = $1",
+    )
+    .bind(computer_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining, 0);
+}
+
