@@ -84,7 +84,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         let token = env::var("SEM_RUNNER_TRUSTED_INGRESS_TOKEN").map_err(|_| {
             "SEM_RUNNER_TRUSTED_INGRESS_TOKEN is required when SEM_RUNNER_CHANNEL_MODE=https"
         })?;
-        if token.as_bytes().len() < 32 {
+        if token.len() < 32 {
             return Err("SEM_RUNNER_TRUSTED_INGRESS_TOKEN must contain at least 32 bytes".into());
         }
         Some(token)

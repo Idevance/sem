@@ -765,6 +765,12 @@ async fn concurrent_nonce_verification_single_winner(pool: PgPool) {
                 .uri("/internal/runner/v1/auth/verifications")
                 .header("content-type", "application/json")
                 .header("host", AUTHORITY)
+                // 与 post_json 一致：HTTPS 模式必须经可信 ingress 注入令牌，
+                // 否则 fail-closed 门禁会以 403 拒绝。
+                .header(
+                    "x-sem-trusted-ingress-token",
+                    "test-ingress-token-0123456789abcdef",
+                )
                 .body(Body::from(
                     json!({
                         "message_type": "runner.auth.verify",
