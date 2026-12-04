@@ -95,6 +95,8 @@ Session traffic-key rekeying is independent of Ed25519 identity rotation.
 
 ## 8. Bootstrap and trust anchors
 
+> **Historical pre-R3/R4 baseline:** open transport-selection statements below are superseded by §§13.2 and 14.1. The current proposal is an administrator-delivered signed bundle followed by pinned-key authenticated challenge-response redeem.
+
 A Runner must not accept an arbitrary SEM public key received from the same unauthenticated TCP connection it is attempting to authenticate.
 
 V1 requires a trusted SEM identity fingerprint distribution/verification step, such as a local CLI display and administrator confirmation or a signed deployment bundle. Exact UX, provisioning, renewal, and recovery are open.
@@ -230,3 +232,34 @@ Proposed V1 target: no more than five seconds from durable revocation commit to 
 
 Every session is bound to identity key versions and a monotonically increasing session generation. Command admission MUST check that the generation and identity versions remain current. Revocation durably increments the authoritative generation, emits a revocation event, and closes active sessions. A bounded revalidation/lease mechanism MUST cover lost/delayed events. Work not yet admitted is rejected; already admitted work follows existing execution ownership/fencing rules and MUST NOT be duplicated by reconnect. Reconnect always performs a fresh handshake using current authority state. The five-second bound MUST be tested under restart, partition, dropped event, reconnect, and command-admission races.
 
+
+## 14. SC-01-R4 normative proposal — secure enrollment redemption and revocation lease
+
+### 14.1 Enrollment authorization is never sent as a bearer value
+
+V1 redemption MUST use the per-Runner SEM public key authenticated by the administrator-delivered provisioning bundle. The Runner MUST NOT send the raw one-time authorization secret over TCP/HTTP, even when the route is on a private network.
+
+The proposed bootstrap challenge-response is:
+
+1. Runner sends a hello containing bundle/request IDs, ComputerId/RunnerId, Runner public-key fingerprint, profile ID and a fresh client nonce. No authorization secret is sent.
+2. SEM returns a fresh server nonce, unique challenge ID, expiry and exact relationship/key/audience/endpoint tuple, signed by the pinned per-Runner SEM identity key.
+3. Runner verifies the SEM signature and every binding before disclosing any proof.
+4. Runner sends an Ed25519 PoP signature over the canonical challenge transcript plus an HMAC-SHA-256 proof using a proof key derived from the 256-bit-or-greater one-time authorization secret via HKDF-SHA-256 with bundle-specific salt and domain-separated info. The raw secret and proof key are never sent.
+5. SEM verifies both proofs and atomically consumes the authorization and challenge ID with the enrollment transition. Replays and concurrent duplicate redemption fail closed.
+6. SEM returns a non-secret signed result bound to the request, challenge and resulting key versions.
+
+The exchange is bootstrap-only and provides no confidentiality for application records. It MUST NOT carry task payloads, reusable credentials or other secrets. A transparent relay can forward but cannot alter the authenticated transcript or enroll a different Runner. Network denial remains possible. After enrollment, sensitive traffic requires the separately reviewed Secure Channel.
+
+The following MUST be independently reviewed before implementation: canonical transcript encoding; domain-separation labels; HKDF salt/info; HMAC and Ed25519 input bytes; nonce/challenge sizes and expiry; durable atomic replay/consume behavior; rate limits; and cross-language positive/negative vectors. This proposal does not freeze those bytes or authorize implementation.
+
+### 14.2 Session-authority lease
+
+The proposed revocation SLO is ≤5 seconds from durable revocation commit to session closure/fencing and denial of new command admission. Every session requires an SEM-issued lease bound to ComputerId/RunnerId, identity key IDs/versions and session generation. Lease validity MUST be at most five seconds and measured with a monotonic clock. Every command admission checks lease expiry and current generation; expiry, uncertainty, partition, or stale generation fails closed. Revocation increments the durable generation before acknowledgement and stops renewal; event fan-out is an optimization, while bounded lease expiry enforces the ceiling. Reconnect requires fresh authentication and a lease for the current generation.
+
+This SLO does not promise forced termination of arbitrary processes or reversal of side effects from commands admitted before revocation. In-flight work remains governed by execution ownership/fencing and MUST NOT be duplicated by reconnect. The implementation must specify and test cancellation/drain/finish behavior separately. If the existing execution model cannot safely fence in-flight work, protocol freeze is blocked.
+
+The five-second target remains proposed until explicitly approved by the owner and demonstrated by tests under partition, dropped events, process pause/restart, renewal races, reconnect and command-admission races.
+
+### 14.3 Supersession
+
+This §14 supersedes the pre-R3/R4 open bootstrap-transport statements in §§8 and earlier bootstrap notes. The administrator-delivered provisioning bundle remains the trust path; this section defines the proposed redeem exchange. D-04 issuer/subordinate hierarchy amendment remains a separate protocol-freeze prerequisite. R2 sequencing notes are historical snapshots only.
