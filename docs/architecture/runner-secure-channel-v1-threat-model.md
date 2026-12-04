@@ -110,7 +110,7 @@ The owner decision is one distinct SEM identity key pair per enrolled Runner rel
 Do not equate encryption of a public key with authentication of that key. Public keys are not secrets. Trust comes from the authenticated bootstrap or from the old-key authorization plus new-key proof-of-possession, all bound to the intended Runner relationship.
 
 
-## 9. R2 baseline findings against current main
+## 9. R2 baseline findings against current main (HISTORICAL SNAPSHOT — NOT CURRENT SEQUENCING)
 
 | Finding | Evidence in current main | Security/design consequence | Required disposition |
 |---|---|---|---|
@@ -160,3 +160,39 @@ The proposal's target is at most five seconds from durable revocation commit to 
 ### 10.4 Historical R2 sequencing correction
 
 Threat Model §9's R2-04 records the branch state observed during the R2 audit and remains historical. It must not be read as current state. After the V1.0 foundation PRs were completed, PR #20 was synchronized onto current main at commit `28b645b3f1f47459eae667c55cb0d18189230f10`; current comparison at R3 review was ahead 1 / behind 0. The R2 observation is preserved for audit history, not current sequencing guidance.
+
+## 11. SC-01-R4 threat-model addendum (2026-12-04)
+
+### 11.1 Enrollment redemption threats
+
+The R3 administrator-delivered bundle establishes the trust anchor before TCP contact. The R4 proposal additionally prevents the one-time enrollment authorization from being sent as a reusable bearer credential.
+
+| Threat | Required control | Required test |
+|---|---|---|
+| Passive capture of enrollment authorization | Authorization secret never transmitted; challenge-bound HMAC proof only | Capture exchange and prove no raw secret or reusable bearer value appears |
+| SEM substitution during redemption | SEM signs fresh challenge with the exact per-Runner key pinned from trusted bundle | Substitute SEM key, key version, endpoint, or audience; Runner aborts before proof |
+| Runner-key substitution | Runner Ed25519 PoP signs the complete challenge binding tuple | Change Runner key/fingerprint/ComputerId/RunnerId; reject |
+| HMAC proof replay | Fresh client/server nonces, unique challenge ID, durable one-time atomic consumption | Replay captured proof or race duplicate redemption; reject |
+| Offline guessing from captured proof | Authorization secret has at least 256 bits CSPRNG entropy; HMAC key derived with domain-separated HKDF | Verify no low-entropy code path; security review of derivation |
+| Active MITM/relay | Signed SEM challenge and Runner PoP bind endpoint, audience and relationship; relay cannot alter transcript | MITM modification/substitution fails; transparent relay cannot enroll a different key |
+| Enrollment endpoint abuse | Strict frame/size/time limits, rate limits, pending-intent checks, bounded concurrency | Fuzz and load tests remain bounded |
+| Secret leakage through logs/storage | Raw secret never stored/logged; derived verifier protected; allowlist logging | Automated log scan and storage review |
+
+The challenge-response exchange does not provide confidentiality for application traffic. It is restricted to bootstrap messages and must not carry task data, reusable credentials, or secrets other than the one-time proof's cryptographic output. Denial of service and traffic analysis remain possible.
+
+### 11.2 Revocation lease threats
+
+| Threat | Required control | Required test |
+|---|---|---|
+| Revocation event dropped | Authority lease maximum ≤5 seconds; event is an optimization, not sole enforcement | Drop all event delivery and measure admission denial |
+| Network partition | Monotonic lease expiry; fail-closed on expiry | Partition Runner and SEM at worst point in lease interval |
+| Wall-clock rollback or process pause | Monotonic deadline and expiry re-check before every command admission | Clock rollback, suspend/resume and process pause tests |
+| Stale reconnect/lease renewal | Current key version and session generation checked by authority | Reconnect and renewal with revoked generation rejected |
+| In-flight execution duplicated | Existing execution ownership/fencing remains authoritative; no reconnect duplicate | Revoke during admission/dispatch and race reconnect |
+| Overclaim of revocation | SLO explicitly covers session closure/fencing and new-command denial, not forced process termination | Verify docs, telemetry and tests use the same measured boundary |
+
+The five-second target is proposed and requires owner approval. It does not imply that arbitrary already-running processes or external side effects can be rolled back. If execution ownership cannot safely fence in-flight work, that is a protocol-freeze blocker.
+
+### 11.3 Supersession and historical observations
+
+The R4 bootstrap proposal in the design and protocol draft supersedes pre-R3/R4 statements that redemption transport is undecided. Threat Model §9 and Design §15.4 record historical R2 observations only; their sequencing statements are not current branch instructions. The D-04 issuer/subordinate amendment remains a separate protocol-freeze blocker.
