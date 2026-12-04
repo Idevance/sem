@@ -70,6 +70,7 @@ pub mod error_codes {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct RunnerRequestEnvelope<T> {
     pub message_type: String,
     pub schema_version: u16,
@@ -125,6 +126,7 @@ pub fn parse_enrollment_code(code: &str) -> Result<(Uuid, [u8; CODE_RANDOM_BYTES
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct EnrollmentRedeemPayload {
     pub computer_id: Uuid,
     pub enrollment_code: String,
@@ -152,6 +154,7 @@ pub struct EnrollmentRedeemResult {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct AuthChallengePayload {
     pub computer_id: Uuid,
     pub purpose: ChallengePurpose,
@@ -192,6 +195,7 @@ pub struct AuthChallengeResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct AuthVerifyPayload {
     pub challenge_id: Uuid,
     /// 挑战 nonce 回显（base64url）；服务端校验 SHA-256 后参与 transcript 重建。
@@ -226,6 +230,7 @@ pub struct AuthVerifyResult {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct KeyRotationPayload {
     pub computer_id: Uuid,
     pub challenge_id: Uuid,
@@ -616,6 +621,67 @@ mod tests {
             "sem_identity_assertion",
             &assertion_bytes,
             &sem_public,
+        );
+    }
+
+    /// Shape fixtures 与 Rust wire DTO / canonical transcript 的一致性：
+    /// 正样本必须严格反序列化（未知字段拒绝，对应 schema 的
+    /// additionalProperties:false），且 challenge canonical_transcript
+    /// 必须与 Rust RFC 8785 规范化输出逐字节一致。
+    #[test]
+    fn runner_identity_shape_fixtures_are_conformant() {
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/protocol/fixtures/runner-identity-v1-fixtures.json"
+        ))
+        .unwrap();
+        let positive = &fixtures["positive"];
+
+        let redeem: RunnerRequestEnvelope<EnrollmentRedeemPayload> =
+            serde_json::from_value(positive["redeem_request"].clone())
+                .expect("redeem_request 必须匹配 wire DTO");
+        assert_eq!(redeem.message_type, "runner.enrollment.redeem");
+        assert_eq!(redeem.schema_version, 1);
+
+        let redeem_result: EnrollmentRedeemResult =
+            serde_json::from_value(positive["redeem_result_201"].clone())
+                .expect("redeem_result_201 必须匹配 wire DTO");
+        assert!(!redeem_result.replay);
+
+        let rotation: RunnerRequestEnvelope<KeyRotationPayload> =
+            serde_json::from_value(positive["rotation_request"].clone())
+                .expect("rotation_request 必须匹配 wire DTO");
+        assert_eq!(rotation.message_type, "runner.key.rotation");
+
+        let challenge: AuthChallengeResult =
+            serde_json::from_value(positive["challenge_result"].clone())
+                .expect("challenge_result 必须匹配 wire DTO");
+        assert_eq!(challenge.envelope.purpose, ChallengePurpose::Authenticate);
+
+        // fixture 的 canonical_transcript 是该 envelope 的 Runner 侧
+        // proof transcript 的 JCS 字节；authority 为 fixture 样本值。
+        let transcript = auth_transcript(&challenge.envelope, "sem.internal:8080", None);
+        let canonical = crate::canonical::canonical_json(&transcript).expect("canonical");
+        assert_eq!(
+            String::from_utf8(canonical).unwrap(),
+            challenge.canonical_transcript,
+            "fixture canonical transcript 必须与 Rust 规范化逐字节一致"
+        );
+
+        // schema 声明 state-changing payload 拒绝未声明字段：Rust 解析必须
+        // 同样严格（信封层与 payload 层）。
+        let mut payload_extra = positive["redeem_request"].clone();
+        payload_extra["payload"]["unexpected"] = serde_json::json!(true);
+        assert!(
+            serde_json::from_value::<RunnerRequestEnvelope<EnrollmentRedeemPayload>>(payload_extra)
+                .is_err(),
+            "未声明的 payload 字段必须被拒绝"
+        );
+        let mut envelope_extra = positive["rotation_request"].clone();
+        envelope_extra["unexpected_top_level"] = serde_json::json!(1);
+        assert!(
+            serde_json::from_value::<RunnerRequestEnvelope<KeyRotationPayload>>(envelope_extra)
+                .is_err(),
+            "未声明的信封字段必须被拒绝"
         );
     }
 }

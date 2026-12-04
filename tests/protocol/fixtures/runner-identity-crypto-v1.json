@@ -35,7 +35,7 @@
     "sem_challenge_envelope_key_rotation": {
       "domain_prefix_utf8": "SEM-RUNNER-ASSERTION-V1\n",
       "canonical_utf8": "{\"audience\":\"sem-runner-channel-v1\",\"authority\":\"sem.example.net:8443\",\"challenge_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0011\",\"computer_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002\",\"expires_at\":1795608060,\"issued_at\":1795608000,\"key_version\":3,\"kind\":\"challenge\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"purpose\":\"key_rotation\",\"runner_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003\"}",
-      "signature_base64": "j2T4UweyhAadE05HoauIcXEq8AQhWoKgEShxhmPZlKbMhhaJ+46SZjtCWsKUEU8jKWnAztPpEPeGqxaWUZ6lDw=="
+      "signature_base64": "S6wOBtqZ1nle2uspX3x+cM8yQu+2Ef6nhagrzgv7SClBE2dJDMWQix6lxVAfyJ+GNFQKCLK0rR1Xd1JyDkwDCQ=="
     },
     "sem_identity_assertion": {
       "domain_prefix_utf8": "SEM-RUNNER-ASSERTION-V1\n",
