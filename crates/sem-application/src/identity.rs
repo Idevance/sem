@@ -210,7 +210,7 @@ pub async fn issue_enrollment(
     ports: &IdentityPorts,
     cmd: IssueEnrollmentCommand,
 ) -> Result<IssuedEnrollment, IdentityError> {
-    let now = ports.clock.now();
+    let now = ports.db_now();
     let ttl = clamp_enrollment_ttl(cmd.ttl_seconds)?;
     let computer_id = ports.ids.new_id();
     let random = ports.random.random_32();
@@ -276,7 +276,7 @@ pub async fn revoke_enrollment(
     ports: &IdentityPorts,
     cmd: RevokeEnrollmentCommand,
 ) -> Result<(), IdentityError> {
-    let now = ports.clock.now();
+    let now = ports.db_now();
     let row = tx
         .enrollment_get(cmd.enrollment_code_id)
         .await?
@@ -334,7 +334,7 @@ pub async fn redeem(
     ports: &IdentityPorts,
     cmd: RedeemCommand,
 ) -> Result<RedeemOutcome, IdentityError> {
-    let now = ports.clock.now();
+    let now = ports.db_now();
 
     // 1. 注册码格式与归属。
     let (code_computer_id, random) = parse_enrollment_code(&cmd.enrollment_code)?;
@@ -505,7 +505,7 @@ pub async fn issue_challenge(
     ports: &IdentityPorts,
     cmd: ChallengeCommand,
 ) -> Result<AuthChallengeResult, IdentityError> {
-    let now = ports.clock.now();
+    let now = ports.db_now();
     let computer = tx
         .computer_get(cmd.computer_id)
         .await?
@@ -580,7 +580,7 @@ pub async fn verify_authentication(
     ports: &IdentityPorts,
     cmd: VerifyCommand,
 ) -> Result<AuthVerifyResult, IdentityError> {
-    let now = ports.clock.now();
+    let now = ports.db_now();
     let row = tx
         .challenge_lock(cmd.challenge_id)
         .await?
@@ -708,7 +708,7 @@ pub async fn rotate_key(
     ports: &IdentityPorts,
     cmd: RotateCommand,
 ) -> Result<RotateOutcome, IdentityError> {
-    let now = ports.clock.now();
+    let now = ports.db_now();
     let new_public_key = validate_public_key(ALGORITHM_ED25519, &cmd.new_public_key)?;
     let fingerprint = payload_fingerprint(&rotation_fingerprint(&cmd));
 
@@ -892,7 +892,7 @@ pub async fn recover_key(
     ports: &IdentityPorts,
     cmd: RecoverKeyCommand,
 ) -> Result<RecoverOutcome, IdentityError> {
-    let now = ports.clock.now();
+    let now = ports.db_now();
     let new_public_key = validate_public_key(ALGORITHM_ED25519, &cmd.new_public_key)?;
     if cmd.reason.trim().is_empty() {
         return Err(IdentityError::StoreConflict("reason required".into()));
