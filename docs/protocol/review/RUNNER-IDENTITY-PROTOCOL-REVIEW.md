@@ -214,7 +214,7 @@ Document and test body redaction/no-body logging for the enrollment endpoint acr
 | Gate | Required evidence | Status |
 |---|---|---|
 | Wire contract consistency | One canonical endpoint/DTO/error contract; route and schema tests | **Addressed in-repo** (2026-12-04): schema/fixture shape validation + OpenAPI 4-path check + 25 error codes cross-checked in `scripts/validate_sem_contracts.py`; C# harness still external |
-| Transcript correctness | Correct DTO comments; all signed bytes and signatures verified from shared fixture in Rust and C# | **Addressed (Rust)**: stale `sem_challenge_envelope_key_rotation` signature corrected; Rust test verifies exact bytes + deterministic signatures + fixture canonical transcript; C# side external |
+| Transcript correctness | Correct DTO comments; all signed bytes and signatures verified from shared fixture in Rust and C# | **Addressed (Rust + Node)**: stale `sem_challenge_envelope_key_rotation` signature corrected; PR #12 now ships `crates/sem-protocol/tests/runner_identity_crypto_vectors.rs` (production transcript functions reproduce `domain_prefix || canonical_utf8` byte-exactly, every fixture signature verified, deterministic re-sign from TEST-ONLY seeds, rotation binds `rotation_new_runner` key) and the Node verifier `validate_sem_jcs_vectors.mjs` independently re-checks JCS round trip + Ed25519 for all 5 vectors (commits `9b178f7`, `a43b260`); C# side still external |
 | Idempotency | Original timestamps persisted; altered payload/authority/signature tests | **Addressed**: microsecond-normalized timestamps; fingerprint binds authority+signature; concurrent identical retries converge to replay; conflict tests added |
 | Transport boundary | Documented and tested non-bypassable TLS ingress/backend topology | **Implemented + documented, deployment verification PENDING** (`docs/integration/runner-identity-trusted-ingress-deployment-verification.md`) |
 | Key custody | Unix mode-at-create + existing mode validation; Windows ACL validation | **Unix enforced** (0600 at create, symlink/regular-file/permissions/parent-dir checks, no chmod); **Windows ACL NOT enforced** — documented deployment prerequisite |
@@ -226,6 +226,19 @@ Document and test body redaction/no-body logging for the enrollment endpoint acr
 
 ## 6. Remediation tracking (2026-12-04)
 
+Verification-session note (2026-12-04, remediation audit pass): a full-repo scan confirmed
+the following constraints are enforced and test-covered — enrollment code atomic
+single-consume (`UPDATE ... WHERE consumed_at IS NULL AND revoked_at IS NULL` + `FOR UPDATE`),
+challenge one-time atomic consume with TTL expiry (`CHALLENGE_EXPIRED` /
+`CHALLENGE_ALREADY_USED` tested), rotation fingerprint conflict under
+same request_id with altered authority/signature, database transaction wrapping via
+`PgIdentityTx`, no key material in `Debug`/logs (only error-context tracing with
+error strings, no auth content), migration 0004 grants exactly the 0002 business tables
+plus `inbox`/`execution`/`release_log` and restricts `identity_audit_event` to
+SELECT/INSERT. Local `cargo fmt --check` / `cargo test --workspace` / `cargo clippy
+--workspace --all-targets -- -D warnings` all pass on `fix/identity-audit-append-only`
+(real-PostgreSQL backend via `sqlx::test`).
+
 The following stacked Draft PRs were opened after this review:
 
 | Finding | Remediation PR | Current disposition |
@@ -234,7 +247,7 @@ The following stacked Draft PRs were opened after this review:
 | RIV1-P1-02 TLS ingress bypass | [PR #16](https://github.com/luqizheng/smark-sem/pull/16) | **Gate implemented and tested** (disabled / 未配置 / 弱令牌 / 缺失 / 错误 / 正确令牌 matrix; constant-time compare; ≥32B enforced at startup and in-gate); deployment network isolation + header stripping remain deployment verification items, explicitly not claimed as verified |
 | RIV1-P1-03 lost-key recovery isolation | [PR #15](https://github.com/luqizheng/smark-sem/pull/15) | **Hardened**: SEM-verifiable quiescence gate (900s, fail-closed, no bypass), accepted-execution ledger snapshot, audit separates `sem_observed` (trusted) from `operator_evidence` (`operator_evidence_independently_verified=false`). External process/host isolation evidence is still operator-asserted by design; SEM does not claim to verify it |
 | RIV1-P1-04 challenge DTO comment | PR #10 (1ea052f, propagated) | **Fixed**: DTO comment and protocol guide state that `sem_service.signature` covers the challenge-envelope transcript (`kind=challenge`), not the returned `canonical_transcript` |
-| RIV1-P1-06 invalid Ed25519 vector | [PR #12](https://github.com/luqizheng/smark-sem/pull/12) | **Fixed**: stale `sem_challenge_envelope_key_rotation` signature recomputed from the TEST-ONLY seed and verified independently; schema base64 pattern corrected (`{86}==`), fixture placeholders repaired |
+| RIV1-P1-06 invalid Ed25519 vector | [PR #12](https://github.com/luqizheng/smark-sem/pull/12) | **Fixed and now mechanically verified**: stale `sem_challenge_envelope_key_rotation` signature recomputed from the TEST-ONLY seed; schema base64 pattern corrected (`{86}==`), fixture placeholders repaired. Remediation gap closed 2026-12-04: the fixture previously had NO consumer — the PROVENANCE claim of a Rust conformance test was documentation-only. Added `crates/sem-protocol/tests/runner_identity_crypto_vectors.rs` (commits `9b178f7`) and independent Node verification in `validate_sem_jcs_vectors.mjs` (commit `a43b260`): all 5 vectors now byte-verified against production transcript functions and Ed25519-verified in CI by two independent implementations |
 | RIV1-P1-05 service-key provisioning/rollover | — | Open: operational runbook (deployment scope) |
 | RIV1-P2-01 challenge rate limiting | — | **Deferred to SEM 2.0 by owner decision**; not a V1 release blocker |
 | RIV1-P2-02 authority canonicalization / ingress | [PR #16](https://github.com/luqizheng/smark-sem/pull/16) | Ingress gate implemented; canonical-authority allowlist remains a deployment/ingress configuration contract |
