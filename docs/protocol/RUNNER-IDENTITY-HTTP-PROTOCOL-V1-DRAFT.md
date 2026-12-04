@@ -602,7 +602,7 @@ The protocol has undergone an initial repository-level consistency and security 
 - [Security review and remediation plan](review/RUNNER-IDENTITY-SECURITY-REVIEW.md)
 - [Cross-platform conformance test plan](review/RUNNER-IDENTITY-CONFORMANCE-TEST-PLAN.md)
 
-**Review decision: not approved for protocol freeze.** P1 findings include exact replay timestamps, TLS ingress bypass controls, recovery isolation evidence, a misleading Rust DTO comment about the challenge signature transcript, and authenticated SEM Service Identity key provisioning. P2 findings include challenge abuse/retention controls, canonical authority policy, service-key file permissions/ACLs, complete rotation idempotency fingerprinting, audit immutability, and enrollment-body secret redaction.
+**Review decision: not approved for protocol freeze.** P1 findings include exact replay timestamps, TLS ingress bypass controls, recovery isolation evidence, and authenticated SEM Service Identity key provisioning. The misleading Rust DTO comment was corrected in PR #10 commit `1ea052f9c2f742eeb53263876680ee8b745d7088`; CI for that updated branch is pending. P2 findings include challenge abuse/retention controls, canonical authority policy, service-key file permissions/ACLs, complete rotation idempotency fingerprinting, audit immutability, and enrollment-body secret redaction.
 
 The initial review also found one invalid proposed signature in the PR #12 key-rotation challenge vector. The fixture signature was corrected in PR #12 commit `774413d3561dd14a93514c7f5dabc5bb75da1563` and independently verified against its fixed TEST-ONLY key and canonical transcript. SEM CI and Rust conformance test confirmation are still required.
 
