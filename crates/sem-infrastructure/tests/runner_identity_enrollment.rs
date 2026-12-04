@@ -62,7 +62,10 @@ async fn post_json(app: &axum::Router, path: &str, body: Value) -> (StatusCode, 
         .uri(path)
         .header("content-type", "application/json")
         .header("host", "sem.internal:8080")
-        .header("x-sem-trusted-ingress-token", "test-ingress-token-0123456789abcdef")
+        .header(
+            "x-sem-trusted-ingress-token",
+            "test-ingress-token-0123456789abcdef",
+        )
         .body(Body::from(body.to_string()))
         .unwrap();
     let response = app.clone().oneshot(request).await.expect("router responds");
@@ -178,7 +181,10 @@ async fn redeem_happy_path_and_replay(pool: PgPool) {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(replay["replay"], true);
     assert_eq!(replay["runner_id"], runner_id);
-    assert_eq!(replay["enrolled_at"], enrolled_at, "replay must preserve the original enrollment timestamp");
+    assert_eq!(
+        replay["enrolled_at"], enrolled_at,
+        "replay must preserve the original enrollment timestamp"
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]

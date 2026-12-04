@@ -145,9 +145,13 @@ async fn gate(
                 "HTTPS mode is not ready: trusted ingress token is not configured",
             );
         };
-        let supplied = request.headers().get(HEADER_TRUSTED_INGRESS)
+        let supplied = request
+            .headers()
+            .get(HEADER_TRUSTED_INGRESS)
             .and_then(|value| value.to_str().ok());
-        if !supplied.is_some_and(|value| constant_time_token_eq(value.as_bytes(), expected.as_bytes())) {
+        if !supplied
+            .is_some_and(|value| constant_time_token_eq(value.as_bytes(), expected.as_bytes()))
+        {
             return error_response(
                 StatusCode::FORBIDDEN,
                 error_codes::TRUSTED_INGRESS_REQUIRED,
