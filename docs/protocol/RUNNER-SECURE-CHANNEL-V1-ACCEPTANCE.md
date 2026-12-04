@@ -68,7 +68,7 @@
 - [ ] Specify first-enrollment provisioning and pinning of the correct per-Runner SEM public key using a trusted bootstrap anchor, separate from post-enrollment rotation.
 - [ ] Version the Runner rotation contract and require both old-key authorization and new-key proof-of-possession; verify the same for SEM-key rotation.
 - [ ] Add cross-Runner substitution, missing-new-PoP, invalid-new-PoP, replay, concurrency, and recovery negative tests.
-- [ ] Complete the documented V1.0 foundation PR merge prerequisite before rebasing PR #20; then re-audit the complete diff and CI at the new HEAD.
+- [x] PR #20 was synchronized to the then-current main baseline before R3; the old R2 rebase prerequisite is a historical checklist item, not a current outstanding gate.
 
 
 ## F. SC-01-R3 trust bootstrap and identity hierarchy gates
@@ -106,3 +106,22 @@
 - [ ] R3 design changes remain documentation-only and independently reviewed against an exact commit SHA.
 - [ ] Current `AGENTS.md` transport-security deferral and `plan.md` SEM 2.0 evaluation-only status remain in force unless the owner explicitly approves a roadmap amendment.
 - [ ] No SC-02 implementation, SEM 1.x/V1.0 merge, or production-security claim is inferred from this proposal or passing CI.
+
+## I. SC-01-R4 enrollment redemption and revocation gates
+
+- [ ] Redeem never transmits the raw one-time authorization secret or any reusable bearer credential.
+- [ ] Runner authenticates the SEM challenge using the exact per-Runner SEM public key pinned from the administrator-delivered signed bundle before sending proof.
+- [ ] Challenge binds bundle/request IDs, profile, ComputerId/RunnerId, Runner public-key fingerprint, audience, endpoint, SEM key ID/version, fresh client/server nonces, challenge ID and expiry.
+- [ ] Runner Ed25519 PoP and HMAC authorization proof cover the same canonical, domain-separated challenge transcript.
+- [ ] Authorization secret has at least 256 bits of CSPRNG entropy; derived proof key uses reviewed HKDF-SHA-256 salt/info; raw secret and proof key never cross the wire.
+- [ ] SEM protects verifier material, atomically consumes authorization and challenge ID, and rejects replay/concurrent duplicate redemption.
+- [ ] Bootstrap exchange carries no task payloads or application secrets; no plaintext fallback exists for sensitive business traffic.
+- [ ] MITM substitution, passive capture, transparent relay, replay, race, expiry, malformed frame and rate-limit tests are specified.
+- [ ] Canonical encoding, domain separation, HKDF/HMAC/signature inputs and Rust/C# vectors receive independent cryptographic review before implementation.
+- [ ] Every active session holds an SEM-issued authority lease bound to the exact relationship, key versions and session generation.
+- [ ] Lease maximum is no greater than five seconds, uses monotonic expiry, and fails closed on expiry, uncertainty or partition.
+- [ ] Every command admission checks lease expiry and authoritative generation; revocation prevents renewal and stale reconnect.
+- [ ] Five-second SLO is explicitly approved by the owner and measured from durable revocation commit to session closure/fencing and new-command denial.
+- [ ] In-flight work semantics are separately specified against existing execution ownership/fencing; reconnect cannot duplicate admitted work; no forced-process-termination claim is made.
+- [ ] Pre-R3/R4 open-bootstrap text and R2 sequencing notes are marked as superseded/historical; D-04 amendment remains a separate freeze gate.
+
