@@ -6,5 +6,8 @@ pub mod runner_api;
 pub mod service_key;
 pub mod store;
 
-pub use runner_api::{router, ChannelMode, RunnerChannelState, RUNNER_API_PREFIX};
+pub use runner_api::{
+    router, ChannelMode, RunnerChannelState, VerifiedAuthority, RUNNER_API_PREFIX,
+};
+pub use sem_protocol::{AuthorityError, CanonicalAuthority};
 pub use service_key::{ServiceIdentityKey, ServiceKeyError};

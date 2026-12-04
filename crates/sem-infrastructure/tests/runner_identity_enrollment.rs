@@ -17,7 +17,7 @@ use sem_infrastructure::identity::crypto::{
 };
 use sem_infrastructure::identity::service_key::ServiceIdentityKey;
 use sem_infrastructure::identity::store::PgIdentityTx;
-use sem_infrastructure::identity::{ChannelMode, RunnerChannelState};
+use sem_infrastructure::identity::{CanonicalAuthority, ChannelMode, RunnerChannelState};
 
 fn test_ports(service_key: Arc<ServiceIdentityKey>) -> IdentityPorts {
     IdentityPorts {
@@ -28,6 +28,10 @@ fn test_ports(service_key: Arc<ServiceIdentityKey>) -> IdentityPorts {
         verifier: Arc::new(Ed25519RunnerKeyVerifier),
         signer: Arc::new(ServiceKeySignerAdapter::new(service_key)),
     }
+}
+
+fn test_authority() -> CanonicalAuthority {
+    CanonicalAuthority::parse("sem.internal:8080").expect("canonical authority")
 }
 
 fn service_key() -> Arc<ServiceIdentityKey> {
@@ -49,6 +53,8 @@ fn service_key() -> Arc<ServiceIdentityKey> {
 fn runner_router(pool: PgPool, mode: ChannelMode) -> axum::Router {
     let state = RunnerChannelState {
         mode,
+        trusted_ingress_token: Some("test-ingress-token-0123456789abcdef".into()),
+        authority: Some(test_authority()),
         ports: Arc::new(test_ports(service_key())),
         pool,
     };
@@ -61,6 +67,10 @@ async fn post_json(app: &axum::Router, path: &str, body: Value) -> (StatusCode, 
         .uri(path)
         .header("content-type", "application/json")
         .header("host", "sem.internal:8080")
+        .header(
+            "x-sem-trusted-ingress-token",
+            "test-ingress-token-0123456789abcdef",
+        )
         .body(Body::from(body.to_string()))
         .unwrap();
     let response = app.clone().oneshot(request).await.expect("router responds");
@@ -120,6 +130,27 @@ async fn issue_code(pool: &PgPool) -> (uuid::Uuid, String, uuid::Uuid) {
     .expect("issue enrollment");
     tx.commit().await.expect("commit");
     (issued.computer_id, issued.code, issued.enrollment_code_id)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn https_mode_rejects_requests_that_bypass_trusted_ingress(pool: PgPool) {
+    let state = RunnerChannelState {
+        mode: ChannelMode::Https,
+        trusted_ingress_token: Some("test-ingress-token-0123456789abcdef".into()),
+        authority: Some(test_authority()),
+        ports: Arc::new(test_ports(service_key())),
+        pool,
+    };
+    let app = sem_infrastructure::identity::router(Arc::new(state));
+    let request = Request::builder()
+        .method("POST")
+        .uri("/internal/runner/v1/enrollments/redeem")
+        .header("content-type", "application/json")
+        .header("host", "sem.internal:8080")
+        .body(Body::from("{}"))
+        .unwrap();
+    let response = app.oneshot(request).await.expect("router responds");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -350,6 +381,12 @@ async fn concurrent_redeem_single_winner(pool: PgPool) {
                 .uri("/internal/runner/v1/enrollments/redeem")
                 .header("content-type", "application/json")
                 .header("host", "sem.internal:8080")
+                // 与 post_json 一致：HTTPS 模式必须经可信 ingress 注入令牌，
+                // 否则 fail-closed 门禁会以 403 拒绝。
+                .header(
+                    "x-sem-trusted-ingress-token",
+                    "test-ingress-token-0123456789abcdef",
+                )
                 .body(Body::from(body.to_string()))
                 .unwrap();
             let response = axum::Router::clone(&app)

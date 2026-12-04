@@ -80,6 +80,19 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    let trusted_ingress_token =
+        resolve_trusted_ingress_token(mode, env::var("SEM_RUNNER_TRUSTED_INGRESS_TOKEN").ok())?;
+
+    // Runner 通道 canonical authority：transcript 的 authority 只来自这里，
+    // 请求 Host 必须逐字节相同（见 sem_protocol::authority）。
+    let authority = resolve_public_authority(mode, env::var("SEM_RUNNER_PUBLIC_AUTHORITY").ok())?;
+    if let Some(authority) = &authority {
+        tracing::info!(
+            authority = %authority,
+            "runner channel canonical authority configured (Host must be byte-identical)"
+        );
+    }
+
     let ports = Arc::new(sem_application::identity_ports::IdentityPorts {
         clock: Arc::new(sem_infrastructure::identity::crypto::SystemClock),
         ids: Arc::new(sem_infrastructure::identity::crypto::OsIdGenerator),
@@ -90,8 +103,157 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             sem_infrastructure::identity::crypto::ServiceKeySignerAdapter::new(service_key),
         ),
     });
-    let runner_state = sem_infrastructure::identity::RunnerChannelState { mode, ports, pool };
+    let runner_state = sem_infrastructure::identity::RunnerChannelState {
+        mode,
+        trusted_ingress_token,
+        authority,
+        ports,
+        pool,
+    };
 
     sem_infrastructure::http::serve(bind_addr, Arc::new(state), Arc::new(runner_state)).await?;
     Ok(())
+}
+
+/// Runner 通道启用时必须配置 canonical authority，且配置值必须已经是
+/// canonical form（服务端不做归一化）。`disabled` 模式下可省略，但只要
+/// 提供了就必须合法——避免启用时才暴露配置错误。
+fn resolve_public_authority(
+    mode: sem_infrastructure::identity::ChannelMode,
+    value: Option<String>,
+) -> Result<Option<sem_infrastructure::identity::CanonicalAuthority>, String> {
+    use sem_infrastructure::identity::{CanonicalAuthority, ChannelMode};
+    let Some(raw) = value else {
+        return if mode == ChannelMode::Disabled {
+            Ok(None)
+        } else {
+            Err(
+                "SEM_RUNNER_PUBLIC_AUTHORITY is required when SEM_RUNNER_CHANNEL_MODE is not \
+                 disabled (the canonical public host[:port] bound into signed transcripts)"
+                    .to_owned(),
+            )
+        };
+    };
+    let parsed = CanonicalAuthority::parse(&raw)
+        .map_err(|err| format!("SEM_RUNNER_PUBLIC_AUTHORITY rejected (fail-closed): {err}"))?;
+    Ok(Some(parsed))
+}
+
+/// HTTPS 模式下解析并校验可信 ingress 令牌：必须存在且 ≥32 字节；
+/// 其他模式（disabled/internal-http）不读取该令牌。
+fn resolve_trusted_ingress_token(
+    mode: sem_infrastructure::identity::ChannelMode,
+    value: Option<String>,
+) -> Result<Option<String>, String> {
+    use sem_infrastructure::identity::ChannelMode;
+    if mode != ChannelMode::Https {
+        return Ok(None);
+    }
+    let Some(token) = value else {
+        return Err(
+            "SEM_RUNNER_TRUSTED_INGRESS_TOKEN is required when SEM_RUNNER_CHANNEL_MODE=https"
+                .to_owned(),
+        );
+    };
+    if token.len() < 32 {
+        return Err("SEM_RUNNER_TRUSTED_INGRESS_TOKEN must contain at least 32 bytes".to_owned());
+    }
+    Ok(Some(token))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_public_authority, resolve_trusted_ingress_token};
+    use sem_infrastructure::identity::{CanonicalAuthority, ChannelMode};
+
+    #[test]
+    fn https_requires_token() {
+        let err = resolve_trusted_ingress_token(ChannelMode::Https, None).unwrap_err();
+        assert!(err.contains("required"), "{err}");
+    }
+
+    #[test]
+    fn https_rejects_short_token() {
+        let short = "x".repeat(31);
+        let err = resolve_trusted_ingress_token(ChannelMode::Https, Some(short)).unwrap_err();
+        assert!(err.contains("at least 32 bytes"), "{err}");
+    }
+
+    #[test]
+    fn https_accepts_32_byte_token() {
+        let token = "x".repeat(32);
+        let resolved = resolve_trusted_ingress_token(ChannelMode::Https, Some(token.clone()))
+            .expect("32 字节令牌必须通过");
+        assert_eq!(resolved.as_deref(), Some(token.as_str()));
+    }
+
+    #[test]
+    fn non_https_modes_do_not_require_token() {
+        for mode in [ChannelMode::Disabled, ChannelMode::InternalHttp] {
+            let resolved = resolve_trusted_ingress_token(mode, None).expect("非 https 不读取令牌");
+            assert_eq!(resolved, None);
+        }
+    }
+
+    #[test]
+    fn enabled_channel_requires_canonical_authority() {
+        for mode in [ChannelMode::InternalHttp, ChannelMode::Https] {
+            let err = resolve_public_authority(mode, None).unwrap_err();
+            assert!(err.contains("SEM_RUNNER_PUBLIC_AUTHORITY"), "{err}");
+            assert!(err.contains("required"), "{err}");
+        }
+    }
+
+    #[test]
+    fn disabled_channel_tolerates_missing_authority() {
+        assert_eq!(
+            resolve_public_authority(ChannelMode::Disabled, None).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn non_canonical_authority_is_rejected_at_startup_even_when_disabled() {
+        fn expect_rejected(mode: ChannelMode, value: &str) -> String {
+            match resolve_public_authority(mode, Some(value.to_string())) {
+                Ok(unexpected) => panic!(
+                    "{value:?} must be rejected, got {:?}",
+                    unexpected.map(|authority| authority.as_str().to_string())
+                ),
+                Err(err) => err,
+            }
+        }
+        for mode in [
+            ChannelMode::Disabled,
+            ChannelMode::InternalHttp,
+            ChannelMode::Https,
+        ] {
+            for bad in [
+                "SEM.Example.NET",
+                "sem.example.net:443",
+                "https://sem.example.net",
+                "sem.example.net.",
+                "",
+            ] {
+                let err = expect_rejected(mode, bad);
+                assert!(err.contains("fail-closed"), "{bad:?}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_authority_is_accepted_without_rewriting() {
+        for mode in [
+            ChannelMode::Disabled,
+            ChannelMode::InternalHttp,
+            ChannelMode::Https,
+        ] {
+            let resolved =
+                resolve_public_authority(mode, Some("sem.example.net:8443".to_string())).unwrap();
+            assert_eq!(
+                resolved.as_ref().map(CanonicalAuthority::as_str),
+                Some("sem.example.net:8443")
+            );
+        }
+    }
 }

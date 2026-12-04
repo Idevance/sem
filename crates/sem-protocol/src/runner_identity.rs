@@ -40,6 +40,11 @@ pub const RUNNER_METADATA_MAX_BYTES: usize = 4096;
 /// Runner 通道错误码（`ProtocolErrorEnvelope.error.code`）。
 pub mod error_codes {
     pub const RUNNER_CHANNEL_DISABLED: &str = "RUNNER_CHANNEL_DISABLED";
+    pub const TRUSTED_INGRESS_REQUIRED: &str = "TRUSTED_INGRESS_REQUIRED";
+    /// 请求 Host 缺失、重复，或与配置的 canonical authority 不逐字节相同。
+    pub const AUTHORITY_MISMATCH: &str = "AUTHORITY_MISMATCH";
+    /// Runner 通道已启用但未配置 canonical authority（fail-closed）。
+    pub const AUTHORITY_NOT_CONFIGURED: &str = "AUTHORITY_NOT_CONFIGURED";
     pub const PAYLOAD_INVALID: &str = "PAYLOAD_INVALID";
     pub const VERSION_UNSUPPORTED: &str = "VERSION_UNSUPPORTED";
     pub const CODE_MALFORMED: &str = "CODE_MALFORMED";
