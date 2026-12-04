@@ -255,7 +255,7 @@ async fn redeem_endpoint(State(state): State<Arc<RunnerChannelState>>, body: Byt
             computer_id: outcome.computer_id,
             runner_id: outcome.runner_id,
             key_version: outcome.key_version,
-            enrolled_at: state.ports.clock.now(),
+            enrolled_at: outcome.enrolled_at,
             replay: outcome.replay,
         }),
     )
@@ -425,7 +425,7 @@ async fn rotation_endpoint(
             computer_id: outcome.computer_id,
             runner_id: outcome.runner_id,
             key_version: outcome.new_key_version,
-            rotated_at: state.ports.clock.now(),
+            rotated_at: outcome.rotated_at,
             replay: outcome.replay,
         }),
     )

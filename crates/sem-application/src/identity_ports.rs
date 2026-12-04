@@ -6,7 +6,7 @@
 //! [`crate::identity`] 的 use case 函数，提交或回滚。
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use sem_domain::{ComputerStatus, RunnerStatus};
 use serde_json::Value;
 use std::sync::Arc;
@@ -83,6 +83,7 @@ pub struct IdempotentRedeemRow {
     pub computer_id: Uuid,
     pub runner_id: Uuid,
     pub key_version: u64,
+    pub enrolled_at: DateTime<Utc>,
     pub payload_hash: [u8; 32],
 }
 
@@ -93,6 +94,7 @@ pub struct IdempotentRotationRow {
     pub runner_id: Uuid,
     pub from_key_version: u64,
     pub to_key_version: u64,
+    pub rotated_at: DateTime<Utc>,
     pub new_public_key_hash: [u8; 32],
     pub payload_hash: [u8; 32],
 }
@@ -171,6 +173,16 @@ pub struct IdentityPorts {
     pub hasher: Arc<dyn CodeHasher>,
     pub verifier: Arc<dyn RunnerKeyVerifier>,
     pub signer: Arc<dyn ServiceKeySigner>,
+}
+
+impl IdentityPorts {
+    /// Postgres `timestamptz` 的分辨率为微秒：写入时截断、回读时也只能到
+    /// 微秒。用例内的时钟值必须先截断到同一精度，否则首次响应（内存值）
+    /// 与幂等重放（数据库回读值）会出现纳秒级差异，破坏"重试返回原始
+    /// 结果和时间戳"的约定。
+    pub fn db_now(&self) -> DateTime<Utc> {
+        self.clock.now().trunc_subsecs(6)
+    }
 }
 
 // ---------------------------------------------------------------------------
