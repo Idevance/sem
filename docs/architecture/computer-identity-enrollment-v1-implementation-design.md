@@ -134,10 +134,12 @@ transcript = {
 - 无远程管理员认证体系（现状事实）→ 恢复只提供 SEM 主机本地 CLI，不新增匿名 HTTP 恢复端点。
 - `sem-server admin runner recover-key --computer-id <uuid> --public-key-file <path> --operator <id> --reason <text> --process-isolation-evidence-ref <ref> --ledger-reconciliation-ref <ref>`：
   - 两个证据引用均为必填：旧主机/进程隔离证据，以及执行台账核对记录。缺失或空白时 fail-closed。
+  - **SEM 自身可验证的静默前置条件（fail-closed，无绕过开关）**：runner 最近一次认证必须早于 `RECOVERY_QUIESCE_SECONDS`（900 秒）静默窗口，否则拒绝恢复（`RecoveryRunnerRecentlyActive`）。窗口内有认证 = 旧进程可能仍持旧密钥提交请求；丢钥场景下旧 runner 无法再认证，窗口自然过期。该条件来自 SEM 自身观测，不依赖操作员字符串。
+  - **证据归因分离**：审计事件的 `sem_observed`（SEM 自身事实：`last_authenticated_at`、静默窗口、`accepted_executions_pending_release` 快照、`operator_evidence_independently_verified=false` 恒定标注）与 `operator_evidence`（两个未验证的外部引用字符串）分开记录，杜绝把操作员声明伪装成 SEM 验证结果。
   - 引用和 operator/reason 一并写入身份审计，便于追溯；不能将普通文字引用等同于 SEM 已验证的进程退出证明。
   - 单事务：锁 computer + active runner；`new_version = current+1`；旧 active key → revoked；新公钥 → active；审计含 operator、reason、证据引用、时间戳、新旧 key_version。
   - ComputerId 不变；key_version 单调继续。
-- **不触碰 execution/inbox/release_log**：身份恢复不释放 active/uncertain reservation，不伪造 process-exit evidence。证据引用只是强制运维审批记录；独立验证 host/process isolation 和 ledger reconciliation 的执行控制层仍是生产启用前置条件。
+- **不触碰 execution/inbox/release_log**：身份恢复不释放 active/uncertain reservation，不伪造 process-exit evidence。恢复通过 `IdentityTx::accepted_executions_pending_release` 只读快照 pending 槽位数写入审计，供事后比对操作员的对账证据；release 只能走 release 通道。证据引用只是强制运维审批记录；独立验证 host/process isolation 和 ledger reconciliation 的执行控制层仍是生产启用前置条件。
 - 普通在线轮换无法绕过旧钥证明（signature verify 用当前 active 公钥）；未持钥者只能走本 CLI（有审计）。
 
 ## 8. 管理员 CLI（受保护签发面）
