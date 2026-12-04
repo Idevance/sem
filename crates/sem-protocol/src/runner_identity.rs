@@ -183,8 +183,10 @@ pub struct ServiceSignature {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AuthChallengeResult {
     pub envelope: ChallengeEnvelope,
-    /// envelope 对应的 canonical transcript（已由 `sem_service.signature`
-    /// 覆盖）；客户端校验签名后可直接以此构造待签字节。
+    /// Runner PoP 使用的 JCS(auth_transcript)，不含 `kind` / `rotation`。
+    /// 注意：`sem_service.signature` 不直接签这个字段；它签的是同一基础
+    /// transcript 追加 `kind = "challenge"` 后的 challenge-envelope transcript。
+    /// 客户端必须分别重建并验证这两份 canonical bytes。
     pub canonical_transcript: String,
     pub sem_service: ServiceSignature,
 }
