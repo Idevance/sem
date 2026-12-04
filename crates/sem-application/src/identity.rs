@@ -1942,6 +1942,17 @@ mod tests {
             },
         ))
         .is_err());
+
+        // 缺少独立隔离证据或执行台账核对引用时必须 fail-closed。
+        let missing_evidence = RecoverKeyCommand {
+            computer_id,
+            new_public_key: vec![0x66; 32],
+            operator: "admin-1".into(),
+            reason: "lost key".into(),
+            process_isolation_evidence_ref: "  ".into(),
+            execution_ledger_reconciliation_ref: "incident/INC-104/ledger-reconciliation".into(),
+        };
+        assert!(futures_block(recover_key(&mut tx, &p, missing_evidence)).is_err());
     }
 
     #[test]
