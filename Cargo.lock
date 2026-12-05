@@ -1526,6 +1526,7 @@ dependencies = [
  "cognivance-sem-sdk",
  "ed25519-dalek",
  "rand",
+ "reqwest",
  "sem-application",
  "sem-domain",
  "sem-protocol",
