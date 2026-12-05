@@ -8,7 +8,7 @@ This is a read-only source review of the following already-pushed branches. It d
 |---|---|---|---|
 | smark-sem | `feat/runner-data-channel-v1` | `22a363a923d971adcde70854ae37a0d2041ed050` | `docs/runner-data-channel-v1` @ `d7301648cf0ff621d102daae4af7c7acd8e23063` |
 | smark-linux-runner | `feat/linux-sem-identity-v1` | `b451c2917594c4ca392b00a31b418f0892215d9c` | `refactor/agent-launcher-v1` @ `b991613a6b384794777bb3907483caf045b80313` |
-| smark-window-runner | `feat/windows-sem-identity-v1` | `cc25a81` (short SHA supplied in the handoff) | `feat/windows-runner-rewrite-01` @ `a7f6697a6e7b136464d25b0bd78801b240511771` |
+| smark-window-runner | `feat/windows-sem-identity-v1` | `cc25a81b5456bb8c78ffdacc184e3769484364b9` | `feat/windows-runner-rewrite-01` @ `a7f6697a6e7b136464d25b0bd78801b240511771` |
 
 ## CI evidence
 
