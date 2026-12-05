@@ -73,7 +73,8 @@ CREATE TABLE execution_delivery (
     release_requested_at TIMESTAMPTZ,
     release_delivered_at TIMESTAMPTZ,
     CONSTRAINT ck_delivery_handout CHECK (
-        (state = 'delivered') = (delivered_at IS NOT NULL)
+        (state != 'delivered' OR delivered_at IS NOT NULL)
+        AND (state != 'receipt_accepted' OR receipt_accepted_at IS NOT NULL)
         AND (release_delivered_at IS NULL OR release_requested_at IS NOT NULL)
     )
 );
@@ -138,3 +139,10 @@ ALTER TABLE runner_auth_challenge
 ALTER TABLE runner_auth_challenge
     ADD CONSTRAINT runner_auth_challenge_purpose_check
     CHECK (purpose IN ('authenticate', 'key_rotation', 'data_session'));
+
+-- 运行时角色边界（0005 要求全部业务表恰 S/I/U/D）：新表授予 sem_app。
+GRANT SELECT, INSERT, UPDATE, DELETE ON runner_data_session TO sem_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON runner_heartbeat_state TO sem_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON runner_resource_report TO sem_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON execution_delivery TO sem_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON execution_observation TO sem_app;
