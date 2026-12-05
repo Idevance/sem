@@ -3,6 +3,7 @@
 - **审查分支基线：** `feat/windows-sem-identity-v1` @ `cc25a81b5456bb8c78ffdacc184e3769484364b9`
   （已核对 origin 一致，工作区干净；Windows CI run 47531386373 SUCCESS。）
 - **审查日期：** 2026-12-05
+- **修复状态（Phase C/D）：** WIN-R2-02/03/04/05/06/07/09 修复已落地（origin 尾斜杠拒绝、Validate 层 https 门、detail 净化、双崩溃窗口自愈、authority parity、DPAPI 包装）；WIN-R2-01 保持裁定不变。修复 HEAD：`da5e49b`（分支 `feat/windows-sem-identity-r2`）；逐条 FIXED 标记见联合复审 `SMARK-MCP-PHASE2-CROSS-REPO-R2.md`。
 - **审查方式：** 固定 SHA 只读源码审查（独立审查代理执行 + 主审复核），对照 SEM
   协议、Rust 侧实现与共享 fixtures；复核 G1（smark-sem PR #26）的 G1-P1-02 / G1-P2-01。
 - **范围：** `git diff a7f6697..HEAD`（+5504/−79，28 文件；全部 `WindowRunner.Sem` /

@@ -3,6 +3,7 @@
 - **审查分支基线：** `feat/linux-sem-identity-v1` @ `b451c2917594c4ca392b00a31b418f0892215d9c`
   （已核对 origin 一致，工作区干净；Linux CI run 47463234212 SUCCESS。）
 - **审查日期：** 2026-12-05
+- **修复状态（Phase C/D）：** LNX-R2-01/02/05/06/08/09 修复已落地（https 双层 fail-closed + 去 TLS feature、origin 精确语法、崩溃窗口自愈、dir fsync、runner_id 预检）。修复 HEAD：`7d90146`（分支 `feat/linux-sem-identity-r2`）；逐条 FIXED 标记见联合复审 `SMARK-MCP-PHASE2-CROSS-REPO-R2.md`。
 - **审查方式：** 固定 SHA 只读源码审查（独立审查代理执行 + 主审复核），
   对照 SEM 侧协议草案与共享 fixtures；复核并吸收 G1 跨仓库审查
   （smark-sem PR #26）的 G1-P1-02 / G1-P2-01。
