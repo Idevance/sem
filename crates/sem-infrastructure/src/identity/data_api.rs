@@ -57,11 +57,8 @@ pub struct VerifiedDataSession {
 /// 数据通道路由：只挂会话中间件；外层传输 gate（mode/authority）由
 /// `runner_api::router` 统一施加，保证与身份通道同一套门禁。
 pub(crate) fn data_routes(state: Arc<RunnerChannelState>) -> axum::Router<Arc<RunnerChannelState>> {
-    Router::new()
-        .route(
-            &format!("{DATA_API_PREFIX}/sessions"),
-            post(session_endpoint),
-        )
+    // sessions 走 PoP 签发，不能套会话层；其余五个端点全部要求会话头。
+    let protected = Router::new()
         .route(
             &format!("{DATA_API_PREFIX}/heartbeats"),
             post(heartbeat_endpoint),
@@ -82,16 +79,17 @@ pub(crate) fn data_routes(state: Arc<RunnerChannelState>) -> axum::Router<Arc<Ru
             &format!("{DATA_API_PREFIX}/executions/observations"),
             post(observation_endpoint),
         )
-        // sessions 走 PoP（无需已有会话）；其余端点全部要求会话。
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_data_session,
-        ))
+        ));
+    Router::new()
+        .route(
+            &format!("{DATA_API_PREFIX}/sessions"),
+            post(session_endpoint),
+        )
+        .merge(protected)
 }
-
-// ---------------------------------------------------------------------------
-// 会话鉴权中间件
-// ---------------------------------------------------------------------------
 
 async fn require_data_session(
     State(state): State<Arc<RunnerChannelState>>,
@@ -468,16 +466,17 @@ async fn heartbeat_endpoint(
     )
     .bind(session.runner_id)
     .bind(now)
-    .bind(super::runner_api::transport_mode(state.mode))
     .bind(supervisor_state_str(payload.supervisor_state))
     .bind(payload.accepting_work)
     .bind(payload.draining)
     .bind(i32::try_from(payload.active_execution_count).unwrap_or(i32::MAX))
     .bind(payload.boot_id)
     .bind(payload.runner_monotonic_uptime_ms.map(|v| v as i64))
+    .bind(super::runner_api::transport_mode(state.mode))
     .execute(&state.pool)
     .await;
-    if upsert.is_err() {
+    if let Err(error) = upsert {
+        tracing::error!(error = %error, "heartbeat upsert failed");
         return storage_failed();
     }
     let expires = unix_seconds(session.expires_at);
@@ -533,7 +532,8 @@ async fn resource_report_endpoint(
     .bind(payload_value)
     .execute(&state.pool)
     .await;
-    if insert.is_err() {
+    if let Err(error) = insert {
+        tracing::error!(error = %error, "resource report insert failed");
         return storage_failed();
     }
     (
@@ -572,7 +572,10 @@ async fn poll_endpoint(
         match claim_once(&state.pool, &session).await {
             Ok(Some(result)) => return (StatusCode::OK, Json(result)).into_response(),
             Ok(None) => {}
-            Err(_) => return storage_failed(),
+            Err(error) => {
+                tracing::error!(error = %error, "poll claim failed");
+                return storage_failed();
+            }
         }
         if std::time::Instant::now() >= deadline {
             return (
@@ -618,19 +621,19 @@ async fn claim_once(
     .bind(session.runner_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let mut releases = sqlx::query_as::<_, (Uuid, i64, Uuid)>(
+    let releases = sqlx::query_as::<_, (Uuid, i64)>(
         "UPDATE execution_delivery SET release_delivered_at = now() \
          WHERE delivery_id = (SELECT delivery_id FROM execution_delivery \
          WHERE runner_id = $1 AND state IN ('delivered', 'receipt_accepted') \
          AND release_requested_at IS NOT NULL AND release_delivered_at IS NULL \
          ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED) \
-         RETURNING execution_id, binding_epoch, release_id",
+         RETURNING execution_id, binding_epoch",
     )
     .bind(session.runner_id)
     .fetch_optional(&mut *tx)
     .await?;
     // release_id 在 release_log 中；delivery 行未存——join 取回。
-    let offers = if let Some((execution_id, binding_epoch, _)) = releases.take() {
+    let offers = if let Some((execution_id, binding_epoch)) = releases {
         let release_id: Uuid = sqlx::query_scalar(
             "SELECT release_id FROM release_log WHERE execution_id = $1 ORDER BY accepted_at DESC LIMIT 1",
         )
@@ -719,6 +722,18 @@ async fn receipt_endpoint(
             rd_code::DELIVERY_UNKNOWN,
             "delivery unknown to this runner",
         );
+    }
+    // 幂等回执：已受理的重复回执按协议回 duplicate（draft section 10）。
+    if state_str == "receipt_accepted" {
+        tx.commit().await.ok();
+        return (
+            StatusCode::OK,
+            Json(DeliveryReceiptResult {
+                delivery_id: envelope.payload.delivery_id,
+                receipt: ReceiptDisposition::Duplicate,
+            }),
+        )
+            .into_response();
     }
     if state_str != "delivered" {
         tx.rollback().await.ok();
