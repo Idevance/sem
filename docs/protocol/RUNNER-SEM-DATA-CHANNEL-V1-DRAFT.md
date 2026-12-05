@@ -1,6 +1,6 @@
 # SEM Runner Data Channel V1 (HTTP)
 
-- Status: **DRAFT — direction approved by owner (2026-12-05); not wire-frozen; not implementation-authorizing until §14 items close.**
+- Status: **DRAFT — direction approved by owner (2026-12-05); NOT wire-frozen.** Implementation exists on `feat/runner-data-channel-v1` and is gated by independent review (R1 CHANGES_REQUIRED → R2 fixes → re-review); §14 owner items 2/3 remain open. Do not merge on CI alone.
 - Version: `1.0-draft`
 - Date: 2026-12-05
 - Companion to: [Runner Identity & Enrollment HTTP Protocol V1](RUNNER-IDENTITY-HTTP-PROTOCOL-V1-DRAFT.md) (identity channel; unchanged by this draft).
@@ -283,7 +283,7 @@ Rules (DB CHECK-enforced):
 ```
 
 - Every metric is `{"value": X}` or `{"unavailable": "<reason>"}` — the shared `Field` semantics both Runners already implement; absent metrics are absent keys, not zeros.
-- SEM stores the latest report per runner plus a bounded recent history (retention: deployment policy; V1 default keep-last).
+- SEM stores the latest report per runner plus a bounded recent history (retention: deployment policy; V1 default keep-last). **R2: enforced — keep-last-N (default N=1) prunes older rows at insert time, and the endpoint validates Field shapes (`{"value": number}` or `{"unavailable": "<non-empty>"}`, exactly one key) with `400 PAYLOAD_INVALID`; the raw runner JSON is stored verbatim (absent metrics stay absent keys, never null).**
 - Freshness affects **dispatch eligibility only** (§4.1). `resource_report_stale` blocks new claims; it never mutates executions.
 
 ## 10. Idempotency matrix
@@ -321,6 +321,14 @@ Reused codes: `RUNNER_CHANNEL_DISABLED`, `TRUSTED_INGRESS_REQUIRED`, `AUTHORITY_
 
 All must hold at claim time: runner `active`; current key not revoked; session valid; liveness `healthy` (or `suspect` with fresh-enough resources); admission `accepting` and not draining; heartbeat + resource reports fresh within configured TTLs; single-computer slot free; no unresolved uncertain observation on the runner's active binding; prompt size within limit (4 MiB, matching the Platform ingress bound).
 
+**Implementation notes (R2, 2026-12-05 — recorded semantics, not wire changes):**
+
+- The whole predicate is re-evaluated **inside the claim transaction**; long-poll iterations revalidate session/runner/key (row-share locking serializes against revocation and rotation), so an expired/revoked/rotated session terminates the long poll with the same error codes as the entry middleware instead of claiming.
+- Supervisor gating is fail-closed: `supervisor_state ∈ {failed, unknown}` with `accepting_work = true` does **not** gain dispatch eligibility (degraded does). This is a conservative V1 policy adjacent to the §14.2 owner items, not an owner-confirmed rule.
+- TTLs are deployment-tunable env knobs with §14.2-pending defaults: liveness healthy band 45 s, resource freshness 120 s; dispatch requires the healthy band only (suspect-with-capacity and stale bands remain unimplemented, fail-closed).
+- The unresolved-uncertain clause is vacuous under the V1 single-slot constraint (a queued delivery for a runner implies no other active binding for that runner); it is implemented as written and becomes operative with any future multi-slot/multi-runner policy. Post-retraction uncertainty is an explicit platform abandonment and does not freeze dispatch (observations are rejected on terminal deliveries, so freezing would leave no resolution path); the final call belongs to the §14.4 reconciliation contract.
+- The claim transaction populates `execution.runner_id` / `execution.binding_epoch` (§8.1, first bind wins); a release accepted against a queued (never-claimed) delivery retracts it, so an accepted release can never be overturned by dispatch..
+
 ## 13. SEM-local persistence (migration 0006 sketch)
 
 - `runner_data_session(session_id PK, runner_id FK, computer_id, key_version, issued_at, expires_at, last_seen_at, revoked_at, transport)` — revocation on rotation is an UPDATE in the rotation transaction.
@@ -339,4 +347,13 @@ All must hold at claim time: runner `active`; current key not revoked; session v
 5. Contract validator extension (27+ identity codes ↔ OpenAPI ↔ fixtures mechanical cross-check pattern) extended to this channel.
 6. Windows/Linux runner client conformance checklist against the shared fixtures (same pattern as identity §12).
 
-Until these close, this document is design material only: no implementation, no migration, no runner code against it.
+Until these close, this document is **not wire-frozen**. Implementation status as of 2026-12-05 (review R2; see `docs/reviews/SEM_SECURITY_REVIEW.md`):
+
+1. OpenAPI + JSON Schema + shared session-crypto vectors — **implemented** on `feat/runner-data-channel-v1` (migration 0006/0007, six endpoints, vectors, validators passing); independently reviewed as R1 = CHANGES_REQUIRED, R2 fixes pending re-review.
+2. Heartbeat/resource freshness defaults (45 s/120 s/120 s) — **implemented as env-tunable knobs with these defaults; still pending owner confirmation** (§14.2 remains open).
+3. Session revocation CLI — **implemented** as `sem-server admin runner revoke-session --session-id --operator --reason` (idempotent, audited as `data_session.revoked`); flag shape awaits owner confirmation.
+4. Reconciliation contract — **out of V1** as decided; nothing automatic is implemented.
+5. Contract validator extension to this channel's error codes — **not done** (recorded debt; existing validators cover identity + protocol guide).
+6. Runner conformance checklist (§14.6) — **not applicable yet** (no runner-side data-channel client exists; runner integration work is deliberately sequenced after this review's gate).
+
+Item 1's review gate is the authority for what may merge; CI passing does not close it.

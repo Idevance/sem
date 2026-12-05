@@ -13,8 +13,8 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use sem_application::identity::{
-    issue_enrollment, recover_key, revoke_enrollment, IssueEnrollmentCommand, RecoverKeyCommand,
-    RevokeEnrollmentCommand,
+    issue_enrollment, recover_key, revoke_data_session, revoke_enrollment, IssueEnrollmentCommand,
+    RecoverKeyCommand, RevokeDataSessionCommand, RevokeEnrollmentCommand,
 };
 use sem_application::identity_ports::{IdentityPorts, RunnerKeyVerifier, ServiceKeySigner};
 use sem_domain::IdentityError;
@@ -380,11 +380,39 @@ pub async fn run_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })
         }
+        ("runner", Some("revoke-session")) => {
+            let flags =
+                Flags::parse(&args[2..]).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            let session_id: Uuid = flags.required("session-id")?.parse().map_err(
+                |e| -> Box<dyn std::error::Error> { format!("--session-id: {e}").into() },
+            )?;
+            let cmd = RevokeDataSessionCommand {
+                session_id,
+                operator: flags.required("operator")?,
+                reason: flags.required("reason")?,
+            };
+            let outcome = in_tx!(&pool, tx, revoke_data_session(&mut tx, &ports, cmd))
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            if outcome.already_revoked {
+                println!(
+                    "session {} was already revoked (idempotent replay; no new audit event)",
+                    outcome.session_id
+                );
+            } else {
+                println!(
+                    "data session {} revoked (runner {}); audited as data_session.revoked",
+                    outcome.session_id, outcome.runner_id
+                );
+            }
+            println!("the session is rejected fail-closed at every subsequent data-channel use;");
+            println!("revocation does NOT release, reassign or mutate any execution state.");
+            Ok(())
+        }
         ("identity", Some("runtime-role")) => run_runtime_role_command(&args[2..], &pool).await,
         (other, _) => Err(format!(
             "unknown admin subcommand {other:?}; expected: computer create-enrollment | \
-             computer list | enrollment revoke | runner recover-key | identity audit | \
-             identity service-key show | identity service-key generate | \
+             computer list | enrollment revoke | runner recover-key | runner revoke-session | \
+             identity audit | identity service-key show | identity service-key generate | \
              identity runtime-role verify"
         )
         .into()),

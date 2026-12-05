@@ -103,6 +103,85 @@ pub struct RunnerChannelState {
     pub authority: Option<CanonicalAuthority>,
     pub ports: Arc<IdentityPorts>,
     pub pool: PgPool,
+    /// 数据通道派发资格谓词参数（协议草案 §12；默认值见结构文档）。
+    pub dispatch: DataDispatchPolicy,
+}
+
+/// 派发资格谓词的可调参数（`RUNNER-SEM-DATA-CHANNEL-V1-DRAFT` §12）。
+///
+/// **§14.2 未决项如实声明**：`liveness_seconds` 的 45s 与 `resource_ttl_seconds`
+/// 的 120s 沿用草案建议默认值，wire-freeze 前仍待 owner 确认；env 覆盖仅是
+/// 部署旋钮，不构成协议冻结。suspect 带（45–120s）的 capacity 规则与 stale
+/// 带（>120s）行为在 V1 **未实现**——资格只认 healthy 带，一律 fail-closed。
+#[derive(Debug, Clone, Copy)]
+pub struct DataDispatchPolicy {
+    /// 心跳新鲜带（healthy 窗口）：`last_beat_at` 落后超过该值即失去派发资格。
+    /// 默认 45（`SEM_DISPATCH_LIVENESS_SECONDS`）。
+    pub liveness_seconds: i64,
+    /// 资源报告新鲜度 TTL：最近一次 `runner_resource_report.received_at` 落后
+    /// 超过该值即失去派发资格。默认 120（`SEM_DISPATCH_RESOURCE_TTL_SECONDS`）。
+    pub resource_ttl_seconds: i64,
+    /// 单条投递 prompt 尺寸上限（octet_length(prompt_body)，与平台入口
+    /// 4 MiB 一致，草案 §12）。默认 4 MiB（`SEM_DISPATCH_PROMPT_MAX_BYTES`）。
+    pub prompt_max_bytes: i64,
+    /// 资源报告保留条数：keep-last-N，插入后裁剪更早历史（草案 §9 V1 默认
+    /// keep-last）。默认 1（`SEM_RESOURCE_REPORT_RETAIN`）。
+    pub resource_retain: i64,
+}
+
+impl Default for DataDispatchPolicy {
+    fn default() -> Self {
+        Self {
+            liveness_seconds: 45,
+            resource_ttl_seconds: 120,
+            prompt_max_bytes: 4 * 1024 * 1024,
+            resource_retain: 1,
+        }
+    }
+}
+
+impl DataDispatchPolicy {
+    /// 从环境解析；非法值一律报错拒绝启动（fail-closed，不静默回退默认）。
+    pub fn from_env() -> Result<Self, String> {
+        let mut policy = Self::default();
+        for (name, field) in [
+            (
+                "SEM_DISPATCH_LIVENESS_SECONDS",
+                &mut policy.liveness_seconds as &mut i64,
+            ),
+            (
+                "SEM_DISPATCH_RESOURCE_TTL_SECONDS",
+                &mut policy.resource_ttl_seconds,
+            ),
+            (
+                "SEM_DISPATCH_PROMPT_MAX_BYTES",
+                &mut policy.prompt_max_bytes,
+            ),
+        ] {
+            if let Some(raw) = std::env::var_os(name) {
+                let text = raw.to_string_lossy();
+                *field = text
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| format!("env {name}={text:?} is not a valid integer"))?;
+                if *field <= 0 {
+                    return Err(format!("env {name}={text:?} must be positive"));
+                }
+            }
+        }
+        if let Some(raw) = std::env::var_os("SEM_RESOURCE_REPORT_RETAIN") {
+            let text = raw.to_string_lossy();
+            policy.resource_retain = text.trim().parse::<i64>().map_err(|_| {
+                format!("env SEM_RESOURCE_REPORT_RETAIN={text:?} is not a valid integer")
+            })?;
+            if !(1..=10_000).contains(&policy.resource_retain) {
+                return Err(format!(
+                    "env SEM_RESOURCE_REPORT_RETAIN={text:?} must be within 1..=10000"
+                ));
+            }
+        }
+        Ok(policy)
+    }
 }
 
 /// gate 校验 Host 后放入 request extensions 的凭证；handler **只**从这里取
@@ -693,6 +772,17 @@ fn map_identity_error(err: IdentityError) -> Response {
                 error_codes::INTERNAL_STORAGE_FAILED,
                 ProtocolErrorClass::Transient,
                 "internal storage failure".to_string(),
+            )
+        }
+        // 数据通道会话管理错误只在 admin CLI 路径出现；runner HTTP 通道
+        // 不应到达这里。防御性映射为内部错误并记录完整错误。
+        IdentityError::DataSessionUnknown => {
+            tracing::error!(error = %err, "admin-only data session error reached runner HTTP API");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_STORAGE_FAILED,
+                ProtocolErrorClass::Transient,
+                "internal failure".to_string(),
             )
         }
     };

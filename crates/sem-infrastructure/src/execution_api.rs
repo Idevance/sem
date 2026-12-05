@@ -389,16 +389,30 @@ async fn request_release(
     };
 
     let release_id = Uuid::new_v4();
-    // 数据通道接线：若该执行已有活跃投递，给投递打上 release_requested_at，
-    // Runner 的下一次 poll 会恰好一次地取到该 release 指令
-    //（RUNNER-SEM-DATA-CHANNEL-V1-DRAFT section 8.2）。无投递时为空操作
-    //（unbound release 场景，Runner 从未收到执行）。
+    // 数据通道接线（R2-03 release 栅栏；RUNNER-SEM-DATA-CHANNEL-V1-DRAFT
+    // section 8.2）：release 与 claim 以投递行锁串行化，两序都安全——
+    // - release 先赢：queued 投递直接终结为 retracted（平台已释放、永不
+    //   派发，C3 计算机槽位同时释放）；delivered/receipt_accepted 打
+    //   release_requested_at，Runner 下一次 poll 恰一次取到 release 指令。
+    // - claim 先赢：queued 已不在，delivered 打标路径不变。
+    // 无投递时为空操作（unbound release 场景，Runner 从未收到执行）。
     let _ = sqlx::query(
-        "UPDATE execution_delivery SET release_requested_at = now()          WHERE execution_id = $1 AND release_requested_at IS NULL          AND state IN ('delivered', 'receipt_accepted')",
+        "UPDATE execution_delivery SET state = 'retracted' \
+         WHERE execution_id = $1 AND release_requested_at IS NULL AND state = 'queued'",
     )
     .bind(execution_id)
     .execute(&mut *tx)
-    .await;
+    .await
+    .map_err(SemApiError::storage)?;
+    let _ = sqlx::query(
+        "UPDATE execution_delivery SET release_requested_at = now() \
+         WHERE execution_id = $1 AND release_requested_at IS NULL \
+         AND state IN ('delivered', 'receipt_accepted')",
+    )
+    .bind(execution_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(SemApiError::storage)?;
     sqlx::query(
         "INSERT INTO release_log (release_id, execution_id, disposition) VALUES ($1, $2, $3)",
     )

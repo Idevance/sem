@@ -99,6 +99,14 @@ pub struct IdempotentRotationRow {
     pub payload_hash: [u8; 32],
 }
 
+/// 数据通道会话的管理视图（admin revoke 用；FOR UPDATE 锁定）。
+#[derive(Debug, Clone)]
+pub struct DataSessionAdminRow {
+    pub session_id: Uuid,
+    pub runner_id: Uuid,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
 /// 追加式身份审计事件。
 #[derive(Debug, Clone)]
 pub struct AuditEventRow {
@@ -125,6 +133,8 @@ pub mod audit_actions {
     pub const RUNNER_KEY_RECOVERED: &str = "runner.key_recovered";
     /// 数据通道会话签发（0007 扩展 action CHECK；协议草案 §6）。
     pub const DATA_SESSION_ISSUED: &str = "data_session.issued";
+    /// 数据通道会话管理撤销（0008 扩展 action CHECK；草案 §6.2 admin revoke）。
+    pub const DATA_SESSION_REVOKED: &str = "data_session.revoked";
 }
 
 // ---------------------------------------------------------------------------
@@ -292,6 +302,18 @@ pub trait IdentityTx: Send {
         row: IdempotentRotationRow,
     ) -> Result<(), IdentityError>;
 
+    /// 数据通道会话管理（admin revoke-session）：FOR UPDATE 锁定 + 条件撤销。
+    /// 撤销幂等：重复执行不改变结果，已撤销的行保持原 revoked_at。
+    async fn data_session_lock(
+        &mut self,
+        session_id: Uuid,
+    ) -> Result<Option<DataSessionAdminRow>, IdentityError>;
+    async fn data_session_set_revoked(
+        &mut self,
+        session_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<(), IdentityError>;
+
     async fn audit_insert(&mut self, row: AuditEventRow) -> Result<(), IdentityError>;
 
     /// 丢钥恢复的 SEM 自身账本观测：处于 `accepted`（尚未 release_requested）
@@ -300,10 +322,10 @@ pub trait IdentityTx: Send {
     /// 跨域读取（platform 通道表）仅此一个只读快照，避免身份域对执行域
     /// 产生写入耦合。
     ///
-    /// **作用域如实声明**：V1 的 `execution.runner_id` / `binding_epoch`
-    /// 尚未写入（派发通道延期 SEM 2.0），因此这个计数是**全库范围、无法
-    /// 归属到被恢复的 runner** 的。它不是"该 runner 的未决执行数"，也不能
-    /// 用来判定该 runner 是否仍持有执行槽位——那需要执行↔runner 绑定，
-    /// 在 V1 中不存在。
+    /// **作用域如实声明**：数据通道 claim 已按协议草案 §8.1 在同一事务内
+    /// 填充 `execution.runner_id` / `binding_epoch`，但本计数统计的是全部
+    /// 尚未 release_requested 的 accepted 执行，仍无法按 runner 归属（含
+    /// 其他 runner 的槽位）。它不是"该 runner 的未决执行数"，也不能用来
+    /// 判定该 runner 是否仍持有执行槽位；逐执行归属见 `execution` 行本身。
     async fn accepted_executions_pending_release(&mut self) -> Result<u64, IdentityError>;
 }

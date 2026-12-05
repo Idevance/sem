@@ -8,6 +8,14 @@
 //! §4.1 不确定性原则的实现约束：本模块没有任何路径会把心跳缺失/会话过期/
 //! 资源过期写成进程退出事实；观测是唯一的进程事实来源，uncertain 永远
 //! 非终结。
+//!
+//! R2 整改（docs/reviews/SEM_SECURITY_REVIEW.md）：
+//! - R2-01：claim 事务同事务填充 `execution.runner_id/binding_epoch`（§8.1）；
+//! - R2-02：完整 §12 资格谓词下沉 claim 事务，长轮询每拍重验
+//!   session/runner/key（FOR SHARE 与撤销/轮换串行化），失效立即终止长轮询；
+//! - R2-04：签发单事务（challenge 消费 + session 行 + 审计行同生共死），
+//!   同 request_id 异 payload 明确 409；
+//! - R2-05：资源报告 Field 语义校验 + keep-last-N 保留。
 
 use axum::body::Bytes;
 use axum::extract::{Extension, State};
@@ -26,12 +34,13 @@ use sem_protocol::runner_data::{
 };
 use sem_protocol::runner_identity::{self as ri};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
-use super::runner_api::{error_response, RunnerChannelState, VerifiedAuthority};
+use super::runner_api::{
+    error_response, DataDispatchPolicy, RunnerChannelState, VerifiedAuthority,
+};
 use super::store::PgIdentityTx;
 use sem_application::identity_ports::{ChallengeRow, IdentityPorts, IdentityTx};
 use sem_domain::{
@@ -43,12 +52,6 @@ const HEADER_RUNNER_SESSION: &str = "x-sem-runner-session";
 const DATA_SESSION_TTL_SECONDS: i64 = 600;
 /// 长轮询的内部重查间隔。
 const POLL_RECHECK_INTERVAL: Duration = Duration::from_millis(300);
-/// 心跳新鲜度阈值：last_beat_at 落后超过该窗口即失去派发资格（协议草案
-/// §7 默认 suspect_after=45s；§14.2 列为 wire-freeze 前 owner 确认项，本值
-/// 可随冻结调整，形状不变）。suspect/stale 带与资源新鲜度暂不参与资格
-/// （suspect 的 capacity 规则与资源 TTL 均为 §14.2 未决项），一律 fail-closed：
-/// 无心跳 = 无新任务；已有投递与 release 交接不受影响（§4.1 只影响派发资格）。
-const LIVENESS_HEALTHY_WINDOW_SECONDS: i64 = 45;
 
 /// gate 校验会话后放入 extensions 的凭证；handler 只从这里取。
 #[derive(Debug, Clone)]
@@ -219,23 +222,42 @@ async fn session_endpoint(
     // 幂等回执：同 request_id + 同 payload → 原会话（200）。
     if let Ok(Some((sid, issued, expires, key_version, computer, runner))) = sqlx::query_as::<
         _,
-        (Uuid, chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>, i64, Uuid, Uuid),
+        (
+            Uuid,
+            chrono::DateTime<chrono::Utc>,
+            chrono::DateTime<chrono::Utc>,
+            i64,
+            Uuid,
+            Uuid,
+        ),
     >(
-        "SELECT session_id, issued_at, expires_at, key_version, computer_id, runner_id          FROM runner_data_session WHERE request_id = $1 AND payload_hash = $2",
+        "SELECT session_id, issued_at, expires_at, key_version, computer_id, runner_id \
+         FROM runner_data_session WHERE request_id = $1 AND payload_hash = $2",
     )
     .bind(envelope.request_id)
     .bind(payload_hash.as_slice())
     .fetch_optional(&state.pool)
     .await
     {
-        let result = session_result(&ports, sid, computer, runner, key_version as u64, issued, expires);
+        let result = session_result(
+            &ports,
+            sid,
+            computer,
+            runner,
+            key_version as u64,
+            issued,
+            expires,
+        );
         return match result {
             Ok(result) => (StatusCode::OK, Json(result)).into_response(),
             Err(err) => identity_error(err),
         };
     }
 
-    // PoP 校验（身份域事务）：挑战裁决 + 消费 + runner touch。
+    // 单事务签发（R2-04 / 任务书 SEM-DATA-01）：PoP 裁决 + challenge 消费 +
+    // session 行 + 审计行在**同一**数据库事务内提交——不存在「challenge 已
+    // 消费但 session 丢失」的中间态；任何一步失败整体回滚，Runner 用同一
+    // 请求体重试即可（challenge 未被消费）。
     let mut itx = match PgIdentityTx::begin(&state.pool).await {
         Ok(tx) => tx,
         Err(err) => return identity_error(err),
@@ -255,22 +277,13 @@ async fn session_endpoint(
         }
         Ok(Some(draft)) => draft,
     };
-    if let Err(err) = itx.commit().await {
-        tracing::error!(error = %err, "data session identity commit failed");
-        return storage_failed();
-    }
-
-    // 会话行（幂等锚点 request_id + payload hash）。挑战已消费；若此刻
-    // 失败，Runner 用同 request_id 重试会走"新挑战 + 同锚点"路径（协议 §8）。
-    // 同一事务内写追加式审计（生命周期审计起点；撤销经轮换/管理路径，
-    // 其事件由对应动作记录）。
-    let mut tx = match PgIdentityTx::begin(&state.pool).await {
-        Ok(tx) => tx,
-        Err(_) => return storage_failed(),
-    };
     let transport = super::runner_api::transport_mode(state.mode);
     let insert = sqlx::query_scalar::<_, bool>(
-        "INSERT INTO runner_data_session          (session_id, runner_id, computer_id, key_version, issued_at, expires_at,           transport, request_id, payload_hash)          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)          ON CONFLICT (request_id) DO NOTHING RETURNING true",
+        "INSERT INTO runner_data_session \
+         (session_id, runner_id, computer_id, key_version, issued_at, expires_at, \
+          transport, request_id, payload_hash) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+         ON CONFLICT (request_id) DO NOTHING RETURNING true",
     )
     .bind(draft.session_id)
     .bind(draft.runner_id)
@@ -281,21 +294,71 @@ async fn session_endpoint(
     .bind(transport)
     .bind(envelope.request_id)
     .bind(payload_hash.as_slice())
-    .fetch_optional(tx.inner_tx())
+    .fetch_optional(itx.inner_tx())
     .await;
-    if let Ok(None) = insert {
-        tx.rollback().await;
-        return data_error(
-            StatusCode::CONFLICT,
-            "PAYLOAD_CONFLICT",
-            "replayed request id carries a different payload",
-        );
+    match insert {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            // request_id 已被占用（并发同锚双提交）：回滚本次尝试——本次消耗
+            // 的 challenge 一并恢复，不产生任何副作用。再按 payload_hash 裁决：
+            // 同 payload → 200 幂等回执；异 payload → 409 明确拒绝（§10）。
+            itx.rollback().await;
+            let existing = sqlx::query_as::<
+                _,
+                (
+                    [u8; 32],
+                    Uuid,
+                    chrono::DateTime<chrono::Utc>,
+                    chrono::DateTime<chrono::Utc>,
+                    i64,
+                    Uuid,
+                    Uuid,
+                ),
+            >(
+                "SELECT payload_hash, session_id, issued_at, expires_at, key_version, \
+                 computer_id, runner_id FROM runner_data_session WHERE request_id = $1",
+            )
+            .bind(envelope.request_id)
+            .fetch_optional(&state.pool)
+            .await;
+            let Ok(Some((hash, sid, issued, expires, key_version, computer, runner))) = existing
+            else {
+                // 对方事务尚未提交：保守拒绝，Runner 稍后重放将命中 200 回执。
+                return data_error(
+                    StatusCode::CONFLICT,
+                    "PAYLOAD_CONFLICT",
+                    "concurrent issuance of the same request id is in flight",
+                );
+            };
+            if hash.as_slice() != payload_hash.as_slice() {
+                return data_error(
+                    StatusCode::CONFLICT,
+                    "PAYLOAD_CONFLICT",
+                    "replayed request id carries a different payload",
+                );
+            }
+            let result = session_result(
+                &ports,
+                sid,
+                computer,
+                runner,
+                key_version as u64,
+                issued,
+                expires,
+            );
+            return match result {
+                Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+                Err(err) => identity_error(err),
+            };
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "data session insert failed");
+            itx.rollback().await;
+            return storage_failed();
+        }
     }
-    if let Err(err) = insert {
-        tracing::error!(error = %err, "data session insert failed");
-        tx.rollback().await;
-        return storage_failed();
-    }
+    // 同事务内写追加式审计（生命周期审计起点；撤销经轮换/管理路径，
+    // 其事件由对应动作记录）。
     let audit_row = sem_application::identity_ports::AuditEventRow {
         event_id: ports.ids.new_id(),
         occurred_at: draft.issued_at,
@@ -310,13 +373,13 @@ async fn session_endpoint(
             "transport": transport,
         }),
     };
-    if let Err(err) = tx.audit_insert(audit_row).await {
+    if let Err(err) = itx.audit_insert(audit_row).await {
         tracing::error!(error = %err, "data session audit insert failed");
-        tx.rollback().await;
+        itx.rollback().await;
         return storage_failed();
     }
-    if let Err(err) = tx.commit().await {
-        tracing::error!(error = %err, "data session insert commit failed");
+    if let Err(err) = itx.commit().await {
+        tracing::error!(error = %err, "data session commit failed");
         return storage_failed();
     }
     let result = session_result(
@@ -569,9 +632,36 @@ async fn resource_report_endpoint(
             )
         }
     };
-    // Field 语义底线：cpu/memory 必须是对象或缺失；缺失键 = 未采集。
-    let payload_value = serde_json::to_value(payload).unwrap_or_else(|_| serde_json::json!({}));
+    // Field 语义校验（R2-05；草案 §9）：每个指标必须是 {"value": number} 或
+    // {"unavailable": "<非空 reason>"}；缺失键 = 未采集，绝不伪造零值。
+    // 校验与入库都用**原始请求 JSON**——typed DTO 重序列化会把
+    // Option=None 变成显式 null，违反「absent metrics are absent keys」。
+    let raw: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => return envelope_error(),
+    };
+    let Some(payload_value) = raw.get("payload").cloned() else {
+        return data_error(
+            StatusCode::BAD_REQUEST,
+            "PAYLOAD_INVALID",
+            "missing payload",
+        );
+    };
+    if !payload_value.is_object() {
+        return data_error(
+            StatusCode::BAD_REQUEST,
+            "PAYLOAD_INVALID",
+            "payload must be an object",
+        );
+    }
+    if let Err(detail) = validate_resource_fields(&payload_value) {
+        return data_error(StatusCode::BAD_REQUEST, "PAYLOAD_INVALID", &detail);
+    }
     let report_id = Uuid::new_v4();
+    let mut tx = match state.pool.begin().await {
+        Ok(tx) => tx,
+        Err(_) => return storage_failed(),
+    };
     let insert = sqlx::query(
         "INSERT INTO runner_resource_report \
          (resource_report_id, runner_id, sampled_at, payload) VALUES ($1, $2, $3, $4)",
@@ -580,10 +670,31 @@ async fn resource_report_endpoint(
     .bind(session.runner_id)
     .bind(sampled_at)
     .bind(payload_value)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await;
     if let Err(error) = insert {
         tracing::error!(error = %error, "resource report insert failed");
+        tx.rollback().await.ok();
+        return storage_failed();
+    }
+    // 有界保留（R2-05；草案 §9 keep-last-N，V1 默认 N=1）：插入后裁剪
+    // 更早历史，latest-per-runner 语义由「取最新一行」查询表达。
+    let retain = state.dispatch.resource_retain;
+    let prune = sqlx::query(
+        "DELETE FROM runner_resource_report WHERE runner_id = $1 AND resource_report_id IN ( \
+         SELECT resource_report_id FROM runner_resource_report WHERE runner_id = $1 \
+         ORDER BY received_at DESC, resource_report_id DESC OFFSET $2)",
+    )
+    .bind(session.runner_id)
+    .bind(retain)
+    .execute(&mut *tx)
+    .await;
+    if let Err(error) = prune {
+        tracing::error!(error = %error, "resource report prune failed");
+        tx.rollback().await.ok();
+        return storage_failed();
+    }
+    if tx.commit().await.is_err() {
         return storage_failed();
     }
     (
@@ -594,6 +705,78 @@ async fn resource_report_endpoint(
         }),
     )
         .into_response()
+}
+
+/// §9 Field 语义：`{"value": X}`（X = JSON number）或
+/// `{"unavailable": "<非空字符串>"}`，恰好一键。cpu/memory/runner_load 为
+/// 指标映射（键 → Field）；disks 为数组（元素含 string path + 其余键均为 Field）。
+fn validate_resource_fields(payload: &serde_json::Value) -> Result<(), String> {
+    fn validate_field(value: &serde_json::Value, where_: &str) -> Result<(), String> {
+        let Some(obj) = value.as_object() else {
+            return Err(format!(
+                "{where_}: metric must be an object with exactly one key"
+            ));
+        };
+        if obj.len() != 1 {
+            return Err(format!(
+                "{where_}: metric must have exactly one key (\"value\" or \"unavailable\"), got {}",
+                obj.len()
+            ));
+        }
+        if let Some(v) = obj.get("value") {
+            if !v.is_number() {
+                return Err(format!("{where_}: \"value\" must be a JSON number"));
+            }
+            Ok(())
+        } else if let Some(r) = obj.get("unavailable") {
+            match r.as_str() {
+                Some(reason) if !reason.trim().is_empty() => Ok(()),
+                _ => Err(format!(
+                    "{where_}: \"unavailable\" must be a non-empty string reason"
+                )),
+            }
+        } else {
+            Err(format!(
+                "{where_}: metric key must be \"value\" or \"unavailable\""
+            ))
+        }
+    }
+    fn validate_metric_map(value: Option<&serde_json::Value>, name: &str) -> Result<(), String> {
+        let Some(value) = value else {
+            return Ok(());
+        };
+        let Some(obj) = value.as_object() else {
+            return Err(format!("payload.{name} must be an object of metrics"));
+        };
+        for (key, metric) in obj {
+            validate_field(metric, &format!("payload.{name}.{key}"))?;
+        }
+        Ok(())
+    }
+    validate_metric_map(payload.get("cpu"), "cpu")?;
+    validate_metric_map(payload.get("memory"), "memory")?;
+    validate_metric_map(payload.get("runner_load"), "runner_load")?;
+    if let Some(disks) = payload.get("disks") {
+        let Some(entries) = disks.as_array() else {
+            return Err("payload.disks must be an array".into());
+        };
+        for (index, entry) in entries.iter().enumerate() {
+            let Some(obj) = entry.as_object() else {
+                return Err(format!("payload.disks[{index}] must be an object"));
+            };
+            match obj.get("path") {
+                Some(path) if path.is_string() => {}
+                _ => return Err(format!("payload.disks[{index}].path must be a string")),
+            }
+            for (key, metric) in obj {
+                if key == "path" {
+                    continue;
+                }
+                validate_field(metric, &format!("payload.disks[{index}].{key}"))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -619,9 +802,15 @@ async fn poll_endpoint(
     let deadline = std::time::Instant::now()
         + Duration::from_millis(envelope.payload.wait_ms.min(rd::POLL_WAIT_MAX_MS));
     loop {
-        match claim_once(&state.pool, &session).await {
-            Ok(Some(result)) => return (StatusCode::OK, Json(result)).into_response(),
-            Ok(None) => {}
+        match claim_once(&state, &session).await {
+            Ok(ClaimOutcome::Claimed(result)) => {
+                return (StatusCode::OK, Json(result)).into_response();
+            }
+            Ok(ClaimOutcome::Idle) => {}
+            Ok(ClaimOutcome::SessionInvalid(response)) => {
+                // R2-02：长轮询期间会话过期/撤销/轮换 → 立即终止，不再 claim。
+                return response;
+            }
             Err(error) => {
                 tracing::error!(error = %error, "poll claim failed");
                 return storage_failed();
@@ -641,19 +830,101 @@ async fn poll_endpoint(
     }
 }
 
-/// 单次 claim 事务：delivery（queued → delivered）与 release 交接
-///（release_delivered_at 原子置位）恰一次返回。
+/// 单拍 claim 的裁决：领到 / 空转继续等 / 会话已失效（立即终止长轮询）。
+enum ClaimOutcome {
+    Claimed(ExecutionPollResult),
+    Idle,
+    SessionInvalid(Response),
+}
+
+/// 单次 claim 事务（R2-01/R2-02）：
+/// 1. 事务内重验 session/runner/key（FOR SHARE 与撤销/轮换事务串行化），
+///    失效 → SessionInvalid（长轮询立即终止，错误与入口中间件同码）；
+/// 2. 完整 §12 资格谓词下沉（心跳 healthy 带 + admission + supervisor 门禁 +
+///    资源新鲜 + 无未解决 uncertain + prompt 上限 + release 栅栏 + 未绑定
+///    execution），delivery queued → delivered 恰一次；
+/// 3. 同事务填充 execution 绑定（§8.1 首绑即赢）；
+/// 4. release 交接（release_delivered_at 原子置位）不受资格谓词约束——
+///    draining 的 runner 也必须被告知停止（§4.1：资格只影响新派发）。
 async fn claim_once(
-    pool: &PgPool,
+    state: &RunnerChannelState,
     session: &VerifiedDataSession,
-) -> Result<Option<ExecutionPollResult>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    // 派发资格谓词（协议 §8.2/§12 的非未决部分）：runner 处于 admission
-    // accepting 且未 draining，且心跳新鲜（liveness healthy 带）。谓词只过滤
-    // 新 claim，不放行任何跨 runner 数据；release 交接不受此谓词约束——
-    // draining 的 runner 也必须被告知停止（§4.1：资格只影响新派发）。
-    let liveness_floor =
-        chrono::Utc::now() - chrono::Duration::seconds(LIVENESS_HEALTHY_WINDOW_SECONDS);
+) -> Result<ClaimOutcome, sqlx::Error> {
+    let policy: DataDispatchPolicy = state.dispatch;
+    let mut tx = state.pool.begin().await?;
+    // 会话重验：行锁 FOR SHARE——撤销/轮换事务（UPDATE session/runner 行）
+    // 与 claim 串行化：撤销先提交则本拍放弃；claim 先提交则撤销随后生效
+    //（线性化，不出现「先领任务后被追溯拦截」以外的排序）。
+    let revalidated = sqlx::query_as::<
+        _,
+        (
+            Option<chrono::DateTime<chrono::Utc>>,
+            chrono::DateTime<chrono::Utc>,
+            i64,
+            bool,
+            Option<i64>,
+        ),
+    >(
+        "SELECT s.revoked_at, s.expires_at, s.key_version, (r.status = 'active'), \
+         r.current_key_version \
+         FROM runner_data_session s JOIN runner r ON r.runner_id = s.runner_id \
+         WHERE s.session_id = $1 \
+         FOR SHARE OF s FOR SHARE OF r",
+    )
+    .bind(session.session_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((revoked_at, expires_at, key_version, runner_active, current_version)) = revalidated
+    else {
+        tx.rollback().await.ok();
+        return Ok(ClaimOutcome::SessionInvalid(data_error(
+            StatusCode::UNAUTHORIZED,
+            rd_code::SESSION_UNKNOWN,
+            "data-channel session unknown",
+        )));
+    };
+    if !runner_active {
+        tx.rollback().await.ok();
+        return Ok(ClaimOutcome::SessionInvalid(data_error(
+            StatusCode::FORBIDDEN,
+            rd_code::SESSION_REVOKED,
+            "runner registration is not active",
+        )));
+    }
+    if revoked_at.is_some() {
+        tx.rollback().await.ok();
+        return Ok(ClaimOutcome::SessionInvalid(data_error(
+            StatusCode::FORBIDDEN,
+            rd_code::SESSION_REVOKED,
+            "data-channel session has been revoked",
+        )));
+    }
+    if current_version != Some(key_version) {
+        tx.rollback().await.ok();
+        return Ok(ClaimOutcome::SessionInvalid(data_error(
+            StatusCode::FORBIDDEN,
+            rd_code::SESSION_REVOKED,
+            "session was bound to a superseded key version",
+        )));
+    }
+    if expires_at <= chrono::Utc::now() {
+        tx.rollback().await.ok();
+        return Ok(ClaimOutcome::SessionInvalid(data_error(
+            StatusCode::GONE,
+            rd_code::SESSION_EXPIRED,
+            "data-channel session expired; issue a new one",
+        )));
+    }
+
+    // 派发资格谓词（协议 §12 全集的 V1 可判定部分）。supervisor 门禁
+    // （failed/unknown 不得领新任务）为 fail-closed 策略：supervisor 自报
+    // failed/unknown 与 accepting_work=true 并存时不派发（§14.2 相邻未决项，
+    // 见 docs/reviews/SEM_SECURITY_REVIEW.md R2-02）。release 交接不受此谓词
+    // 约束；未解决 uncertain 绑定冻结该 runner 的新派发（§4.1：绝不自动
+    // 重派发，解除只能经 operator reconciliation）。
+    let liveness_floor = chrono::Utc::now() - chrono::Duration::seconds(policy.liveness_seconds);
+    let resource_floor =
+        chrono::Utc::now() - chrono::Duration::seconds(policy.resource_ttl_seconds);
     let delivery = sqlx::query_as::<
         _,
         (
@@ -671,15 +942,55 @@ async fn claim_once(
          WHERE delivery_id = (SELECT d.delivery_id FROM execution_delivery d \
          JOIN runner_heartbeat_state h ON h.runner_id = d.runner_id \
          WHERE d.runner_id = $1 AND d.state = 'queued' \
-         AND h.accepting_work AND NOT h.draining AND h.last_beat_at > $2 \
+         AND d.release_requested_at IS NULL \
+         AND h.accepting_work AND NOT h.draining \
+         AND h.last_beat_at > $2 \
+         AND h.supervisor_state IN ('healthy', 'degraded') \
+         AND EXISTS (SELECT 1 FROM runner_resource_report rr \
+             WHERE rr.runner_id = d.runner_id AND rr.received_at > $3) \
+         AND octet_length(d.prompt_body) <= $4 \
+         AND NOT EXISTS (SELECT 1 FROM execution e \
+             WHERE e.execution_id = d.execution_id AND e.binding_epoch IS NOT NULL) \
+         AND NOT EXISTS ( \
+             SELECT 1 FROM execution_delivery ad \
+             JOIN execution_observation u \
+                 ON u.delivery_id = ad.delivery_id AND u.observation_type = 'uncertain' \
+             WHERE ad.runner_id = d.runner_id \
+               AND ad.state IN ('delivered', 'receipt_accepted') \
+               AND NOT EXISTS (SELECT 1 FROM execution_observation res \
+                   WHERE res.delivery_id = ad.delivery_id \
+                     AND res.observation_type IN ('started', 'exited') \
+                     AND (res.received_at, res.observation_id) \
+                         > (u.received_at, u.observation_id))) \
          ORDER BY d.created_at LIMIT 1 FOR UPDATE SKIP LOCKED) \
          RETURNING delivery_id, execution_id, binding_epoch, harness_profile, \
          prompt_content_type, prompt_body, correlation_id, created_at",
     )
     .bind(session.runner_id)
     .bind(liveness_floor)
+    .bind(resource_floor)
+    .bind(policy.prompt_max_bytes)
     .fetch_optional(&mut *tx)
     .await?;
+    // R2-01：claim 同事务填充 execution 绑定（§8.1 首绑即赢；V1 无 rebind，
+    // 谓词已保证 execution 未绑定，此处 UPDATE 必命中且恰一次）。
+    if let Some((_, execution_id, binding_epoch, ..)) = &delivery {
+        let bound = sqlx::query(
+            "UPDATE execution SET runner_id = $1, binding_epoch = $2, \
+             observed_at = now(), version = version + 1 \
+             WHERE execution_id = $3 AND binding_epoch IS NULL",
+        )
+        .bind(session.runner_id)
+        .bind(*binding_epoch)
+        .bind(execution_id)
+        .execute(&mut *tx)
+        .await?;
+        if bound.rows_affected() != 1 {
+            // 并发绑定竞争（理论不可达：谓词排他 + 行锁串行）：回滚整拍。
+            tx.rollback().await.ok();
+            return Ok(ClaimOutcome::Idle);
+        }
+    }
     let releases = sqlx::query_as::<_, (Uuid, i64)>(
         "UPDATE execution_delivery SET release_delivered_at = now() \
          WHERE delivery_id = (SELECT delivery_id FROM execution_delivery \
@@ -737,9 +1048,9 @@ async fn claim_once(
         .collect();
     tx.commit().await?;
     if deliveries.is_empty() && offers.is_empty() {
-        return Ok(None);
+        return Ok(ClaimOutcome::Idle);
     }
-    Ok(Some(ExecutionPollResult {
+    Ok(ClaimOutcome::Claimed(ExecutionPollResult {
         deliveries,
         releases: offers,
     }))

@@ -63,6 +63,7 @@ fn runner_router(pool: PgPool, service_key: Arc<ServiceIdentityKey>) -> axum::Ro
         authority: Some(CanonicalAuthority::parse("sem.internal:8080").unwrap()),
         ports: Arc::new(test_ports(service_key)),
         pool,
+        dispatch: Default::default(),
     };
     sem_infrastructure::identity::router(Arc::new(state))
 }
@@ -249,6 +250,42 @@ async fn heartbeat_with(app: &axum::Router, session_id: &str, payload: Value) ->
     .await;
     assert_eq!(status, StatusCode::OK, "heartbeat: {body}");
     status
+}
+
+/// 资源上报（§12 派发资格要求新鲜资源报告；freshness 以 SEM received_at 裁决）。
+async fn report_resources(app: &axum::Router, session_id: &str) -> StatusCode {
+    report_resources_with(
+        app,
+        session_id,
+        json!({
+            "sampled_at": 1_800_000_000u64,
+            "cpu": {"logical_cores": {"value": 4}},
+            "memory": {"total_bytes": {"value": 34359738368i64}},
+        }),
+    )
+    .await
+}
+
+async fn report_resources_with(app: &axum::Router, session_id: &str, payload: Value) -> StatusCode {
+    let headers = session_header(session_id);
+    let (status, body) = post_json_with_headers(
+        app,
+        "/internal/runner/v1/data/resource-reports",
+        envelope("runner.data.resource_report", payload),
+        &headers,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "resource report: {body}");
+    status
+}
+
+fn envelope_with(request_id: Uuid, message_type: &str, payload: Value) -> Value {
+    json!({
+        "message_type": message_type,
+        "schema_version": 1,
+        "request_id": request_id,
+        "payload": payload,
+    })
 }
 
 async fn poll_once(app: &axum::Router, session_id: &str, wait_ms: u64) -> (StatusCode, Value) {
@@ -783,7 +820,8 @@ async fn heartbeat_resource_validation_and_replace(pool: PgPool) {
     assert_eq!(state, "degraded");
     assert_eq!(count, 2);
 
-    // 资源上报：非法 envelope → 400；重复上报各占一行（keep-last 读侧语义）。
+    // 资源上报：非法 envelope → 400；重复上报按 §9 keep-last-N（V1 默认
+    // N=1）有界保留——最新一份在库，更早历史被裁剪。
     let (status, body) = post_json_with_headers(
         &app,
         "/internal/runner/v1/data/resource-reports",
@@ -821,15 +859,17 @@ async fn heartbeat_resource_validation_and_replace(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    let reports: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM runner_resource_report \
+    let (reports, kept_sampled): (i64, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+        "SELECT count(*), max(sampled_at) FROM runner_resource_report \
          WHERE runner_id = (SELECT runner_id FROM runner WHERE computer_id = $1)",
     )
     .bind(computer_a)
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(reports, 2);
+    assert_eq!(reports, 1, "keep-last-1 retention prunes older history");
+    let kept_sampled = kept_sampled.timestamp();
+    assert_eq!(kept_sampled, 1_800_000_100, "the newest sample survives");
 
     // 跨 Runner 隔离：B 的心跳落在自己的行上，不触碰 A 的行。
     heartbeat(&app, &session_b).await;
@@ -872,6 +912,11 @@ async fn poll_eligibility_predicate(pool: PgPool) {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(poll["deliveries"].as_array().unwrap().len(), 0);
 
+    // 心跳新鲜但无资源报告 → 无 claim（§12 资源新鲜度，fail-closed）。
+    heartbeat(&app, &session_id).await;
+    let (_, poll) = poll_once(&app, &session_id, 0).await;
+    assert_eq!(poll["deliveries"].as_array().unwrap().len(), 0);
+
     // draining → 无新 claim。
     heartbeat_with(
         &app,
@@ -884,6 +929,7 @@ async fn poll_eligibility_predicate(pool: PgPool) {
         }),
     )
     .await;
+    report_resources(&app, &session_id).await;
     let (_, poll) = poll_once(&app, &session_id, 0).await;
     assert_eq!(poll["deliveries"].as_array().unwrap().len(), 0);
 
@@ -912,8 +958,27 @@ async fn poll_eligibility_predicate(pool: PgPool) {
         "ineligible polls must not mutate the delivery"
     );
 
-    // 恢复 admission（fresh heartbeat）→ claim 成功。
+    // supervisor failed：即使 admission/心跳/资源全部新鲜 → 无新 claim
+    //（R2-02 fail-closed 门禁：failed/unknown 的 supervisor 自报与
+    // accepting_work=true 并存时不派发）。
+    heartbeat_with(
+        &app,
+        &session_id,
+        json!({
+            "supervisor_state": "failed",
+            "accepting_work": true,
+            "draining": false,
+            "active_execution_count": 0,
+        }),
+    )
+    .await;
+    report_resources(&app, &session_id).await;
+    let (_, poll) = poll_once(&app, &session_id, 0).await;
+    assert_eq!(poll["deliveries"].as_array().unwrap().len(), 0);
+
+    // 恢复 admission（healthy + fresh heartbeat + fresh resources）→ claim 成功。
     heartbeat(&app, &session_id).await;
+    report_resources(&app, &session_id).await;
     let (_, poll) = poll_once(&app, &session_id, 0).await;
     assert_eq!(poll["deliveries"].as_array().unwrap().len(), 1);
 }
@@ -932,6 +997,8 @@ async fn poll_concurrent_claim_exactly_once(pool: PgPool) {
     let session_b = open_session(&app, &sem_public, &runner_key_b, computer_b).await;
     heartbeat(&app, &session_a).await;
     heartbeat(&app, &session_b).await;
+    report_resources(&app, &session_a).await;
+    report_resources(&app, &session_b).await;
     let (_, delivery_id) = seed_delivery(&pool, runner_a, computer_a, "queued").await;
 
     // Runner B 不能看到/领取 A 的任务（跨 Runner 隔离）。
@@ -979,6 +1046,7 @@ async fn long_poll_timeout_and_wake_on_arrival(pool: PgPool) {
     let (computer_id, runner_id) = enroll(&app, &pool, &ports, &runner_key).await;
     let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
     heartbeat(&app, &session_id).await;
+    report_resources(&app, &session_id).await;
 
     // 空仓长轮询：等待窗口耗尽后返回空 200（明确等待上限）。
     let started = std::time::Instant::now();
@@ -1059,6 +1127,7 @@ async fn receipt_conflicts_and_ownership(pool: PgPool) {
 
     // 正常领取后回执 accepted；SEM 侧终结（retracted）后 → 409。
     heartbeat(&app, &session_a).await;
+    report_resources(&app, &session_a).await;
     let (_, poll) = poll_once(&app, &session_a, 0).await;
     assert_eq!(poll["deliveries"].as_array().unwrap().len(), 1);
     let (status, body) = post_json_with_headers(
@@ -1099,6 +1168,7 @@ async fn observation_exited_uncertain_append_only(pool: PgPool) {
     let session_a = open_session(&app, &sem_public, &runner_key_a, computer_a).await;
     let session_b = open_session(&app, &sem_public, &runner_key_b, computer_b).await;
     heartbeat(&app, &session_a).await;
+    report_resources(&app, &session_a).await;
     let (execution_id, delivery_id) = seed_delivery(&pool, runner_a, computer_a, "queued").await;
     let (_, poll) = poll_once(&app, &session_a, 0).await;
     assert_eq!(poll["deliveries"].as_array().unwrap().len(), 1);
@@ -1253,6 +1323,8 @@ async fn release_isolation_across_runners(pool: PgPool) {
     let session_b = open_session(&app, &sem_public, &runner_key_b, computer_b).await;
     heartbeat(&app, &session_a).await;
     heartbeat(&app, &session_b).await;
+    report_resources(&app, &session_a).await;
+    report_resources(&app, &session_b).await;
     let (execution_id, delivery_a) = seed_delivery(&pool, runner_a, computer_a, "queued").await;
     let (_, poll) = poll_once(&app, &session_a, 0).await;
     assert_eq!(poll["deliveries"].as_array().unwrap().len(), 1);
@@ -1409,6 +1481,28 @@ async fn migration_constraints_reject_illegal_rows(pool: PgPool) {
     )
     .await;
     assert!(result.is_err(), "signal must not carry a code");
+    // started 带 exit 数值列 → 拒绝（R2-06/0008：exit_kind 之外还须拒绝
+    // exit_code/exit_signal，DB CHECK 独立守住不变量）。
+    let result = insert_observation(
+        &pool,
+        observation(json!({
+            "observation_type": "started",
+            "process_identity": {"pid": 3, "start_ticks": 5u64},
+            "exit_code": 5,
+        })),
+    )
+    .await;
+    assert!(result.is_err(), "started must not carry exit_code");
+    let result = insert_observation(
+        &pool,
+        observation(json!({
+            "observation_type": "started",
+            "process_identity": {"pid": 3, "start_ticks": 5u64},
+            "exit_signal": 9,
+        })),
+    )
+    .await;
+    assert!(result.is_err(), "started must not carry exit_signal");
 
     // 单机单槽：同一 Computer 第二个活跃投递 → 唯一索引拒绝。
     // 先终结首个投递腾出槽位，再放一个活跃投递作为占位基准。
@@ -1468,4 +1562,615 @@ async fn migration_constraints_reject_illegal_rows(pool: PgPool) {
         result.is_err(),
         "supervisor_state CHECK must reject unknown values"
     );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn claim_populates_execution_binding(pool: PgPool) {
+    // R2-01（草案 §8.1）：claim 与 execution 绑定填充必须同事务——平台快照
+    // 与 fencing（dispatch-wins/bound release）依赖 execution 行的绑定。
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let app = runner_router(pool.clone(), sem_key.clone());
+    let ports = test_ports(sem_key);
+    let runner_key = SigningKey::from_bytes(&[40u8; 32]);
+    let (computer_id, runner_id) = enroll(&app, &pool, &ports, &runner_key).await;
+    let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
+    heartbeat(&app, &session_id).await;
+    report_resources(&app, &session_id).await;
+    let (execution_id, delivery_id) = seed_delivery(&pool, runner_id, computer_id, "queued").await;
+
+    let (_, poll) = poll_once(&app, &session_id, 0).await;
+    assert_eq!(poll["deliveries"].as_array().unwrap().len(), 1, "{poll}");
+
+    let (bound_runner, bound_epoch, infra_state): (Option<Uuid>, Option<i64>, String) =
+        sqlx::query_as(
+            "SELECT runner_id, binding_epoch, infrastructure_state \
+             FROM execution WHERE execution_id = $1",
+        )
+        .bind(execution_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(bound_runner, Some(runner_id), "claim must bind runner_id");
+    assert_eq!(bound_epoch, Some(1), "claim must bind binding_epoch");
+    assert_eq!(infra_state, "accepted");
+    let delivered: String =
+        sqlx::query_scalar("SELECT state FROM execution_delivery WHERE delivery_id = $1")
+            .bind(delivery_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(delivered, "delivered");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn uncertain_resolution_and_retraction_dispatch_semantics(pool: PgPool) {
+    // §12 uncertain 子句的 V1 语义如实记录（R2-02 实现 + 审查裁定）：
+    //
+    // 1. 谓词按草案字面实现：非终结（active）绑定上存在未解决 uncertain
+    //    → 冻结新派发。但在 V1 的 C3 单机单槽约束下（uq_runner_active_per_
+    //    computer × uq_delivery_active_per_computer），「存在 queued 投递」
+    //    与「存在活跃绑定」互斥——该冻结窗口在 V1 不可达，多槽/多 runner
+    //    未来才生效（已记录于 docs/reviews/SEM_SECURITY_REVIEW.md R2-02）。
+    // 2. 平台 retraction 是显式放弃：即便 uncertain 未解决，终结后新投递
+    //    可派发——否则 runner 将进入无恢复路径的永久冻结（观测在终结投递
+    //    上被拒收，无法追加解决事实）。uncertain 的最终裁决归 §14.4 的
+    //    reconciliation 契约（owner 未决项，V1 非目标）。
+    // 3. uncertain 被后续 started/exited 解决 → 派发资格不受影响。
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let app = runner_router(pool.clone(), sem_key.clone());
+    let ports = test_ports(sem_key);
+    let runner_key_a = SigningKey::from_bytes(&[41u8; 32]);
+    let runner_key_b = SigningKey::from_bytes(&[42u8; 32]);
+    let (computer_a, runner_a) = enroll(&app, &pool, &ports, &runner_key_a).await;
+    let (computer_b, runner_b) = enroll(&app, &pool, &ports, &runner_key_b).await;
+    let session_a = open_session(&app, &sem_public, &runner_key_a, computer_a).await;
+    let session_b = open_session(&app, &sem_public, &runner_key_b, computer_b).await;
+    heartbeat(&app, &session_a).await;
+    heartbeat(&app, &session_b).await;
+    report_resources(&app, &session_a).await;
+    report_resources(&app, &session_b).await;
+
+    async fn observe(
+        app: &axum::Router,
+        session: &str,
+        execution_id: Uuid,
+        delivery_id: Uuid,
+        extra: Value,
+    ) -> (StatusCode, Value) {
+        let mut payload = json!({
+            "observation_id": Uuid::new_v4(),
+            "delivery_id": delivery_id,
+            "execution_id": execution_id,
+            "binding_epoch": 1,
+            "observed_at": 1_800_000_000u64,
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            payload[key.as_str()] = value.clone();
+        }
+        let headers = session_header(session);
+        post_json_with_headers(
+            app,
+            "/internal/runner/v1/data/executions/observations",
+            envelope("runner.data.execution_observation", payload),
+            &headers,
+        )
+        .await
+    }
+
+    // Runner A：uncertain 被 exited 解决 → 终结 A1 后新投递照常派发。
+    let (execution_a, delivery_a1) = seed_delivery(&pool, runner_a, computer_a, "queued").await;
+    let (_, poll) = poll_once(&app, &session_a, 0).await;
+    assert_eq!(poll["deliveries"].as_array().unwrap().len(), 1);
+    let (status, body) = observe(
+        &app,
+        &session_a,
+        execution_a,
+        delivery_a1,
+        json!({"observation_type": "uncertain", "reason": "brief loss"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = observe(
+        &app,
+        &session_a,
+        execution_a,
+        delivery_a1,
+        json!({"observation_type": "exited", "exit": {"kind": "code", "code": 0}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    sqlx::query("UPDATE execution_delivery SET state = 'retracted' WHERE delivery_id = $1")
+        .bind(delivery_a1)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_, _) = seed_delivery(&pool, runner_a, computer_a, "queued").await;
+    let (_, poll) = poll_once(&app, &session_a, 0).await;
+    assert_eq!(
+        poll["deliveries"].as_array().unwrap().len(),
+        1,
+        "resolved uncertain leaves dispatch unaffected: {poll}"
+    );
+
+    // Runner B：uncertain 未解决 + 平台 retraction（显式放弃）→ 新投递
+    // 可派发（语义 2；若被冻结则 runner 永无恢复路径）。
+    let (execution_b, delivery_b1) = seed_delivery(&pool, runner_b, computer_b, "queued").await;
+    let (_, poll) = poll_once(&app, &session_b, 0).await;
+    assert_eq!(poll["deliveries"].as_array().unwrap().len(), 1);
+    let (status, body) = observe(
+        &app,
+        &session_b,
+        execution_b,
+        delivery_b1,
+        json!({"observation_type": "uncertain", "reason": "supervisor lost stdout pipe"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    sqlx::query("UPDATE execution_delivery SET state = 'retracted' WHERE delivery_id = $1")
+        .bind(delivery_b1)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_, _) = seed_delivery(&pool, runner_b, computer_b, "queued").await;
+    let (_, poll) = poll_once(&app, &session_b, 0).await;
+    assert_eq!(
+        poll["deliveries"].as_array().unwrap().len(),
+        1,
+        "platform retraction is an explicit abandonment; dispatch resumes: {poll}"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn prompt_over_limit_is_not_claimable(pool: PgPool) {
+    // R2-02（§12）：claim 时 prompt 尺寸复核（与平台入口 4 MiB 一致）。
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let app = runner_router(pool.clone(), sem_key.clone());
+    let ports = test_ports(sem_key);
+    let runner_key = SigningKey::from_bytes(&[43u8; 32]);
+    let (computer_id, runner_id) = enroll(&app, &pool, &ports, &runner_key).await;
+    let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
+    heartbeat(&app, &session_id).await;
+    report_resources(&app, &session_id).await;
+
+    let execution_id = Uuid::new_v4();
+    let delivery_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO execution (execution_id, infrastructure_state, prompt_content_type, \
+         prompt_body, harness_profile, runner_requirements) \
+         VALUES ($1, 'accepted', 'text/plain', $2, 'codex', '{}'::jsonb)",
+    )
+    .bind(execution_id)
+    .bind("x".repeat(4 * 1024 * 1024 + 1))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO execution_delivery (delivery_id, execution_id, runner_id, computer_id, \
+         binding_epoch, harness_profile, prompt_content_type, prompt_body, state) \
+         VALUES ($1, $2, $3, $4, 1, 'codex', 'text/plain', $5, 'queued')",
+    )
+    .bind(delivery_id)
+    .bind(execution_id)
+    .bind(runner_id)
+    .bind(computer_id)
+    .bind("x".repeat(4 * 1024 * 1024 + 1))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (_, poll) = poll_once(&app, &session_id, 0).await;
+    assert_eq!(
+        poll["deliveries"].as_array().unwrap().len(),
+        0,
+        "over-limit prompt must not be claimable"
+    );
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM execution_delivery WHERE delivery_id = $1")
+            .bind(delivery_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "queued");
+
+    // 同一投递尺寸合规后即可领取（谓词只挡尺寸，不改数据）。
+    sqlx::query("UPDATE execution_delivery SET prompt_body = 'ok' WHERE delivery_id = $1")
+        .bind(delivery_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE execution SET prompt_body = 'ok' WHERE execution_id = $1")
+        .bind(execution_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_, poll) = poll_once(&app, &session_id, 0).await;
+    assert_eq!(poll["deliveries"].as_array().unwrap().len(), 1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn long_poll_rejects_invalidated_session_midwait(pool: PgPool) {
+    // R2-02：长轮询期间会话失效（过期/撤销/runner 撤销/轮换）必须立即
+    // 终止并返回与入口同码的错误，绝不在失效后继续 claim。
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let app = runner_router(pool.clone(), sem_key.clone());
+    let ports = test_ports(sem_key);
+    let runner_key = SigningKey::from_bytes(&[44u8; 32]);
+    let (computer_id, runner_id) = enroll(&app, &pool, &ports, &runner_key).await;
+    let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
+    heartbeat(&app, &session_id).await;
+    report_resources(&app, &session_id).await;
+    let session_uuid = Uuid::parse_str(&session_id).unwrap();
+
+    // 场景设计：poll 先启动且仓中无投递（否则第一拍即 claim，没有 mid-wait
+    // 窗口）；会话变异发生在等待循环内；投递在 poll 终止后落库，断言其
+    // 保持 queued（失效路径绝无 claim）。
+    async fn poll_and_invalidate(
+        app: &axum::Router,
+        session_id: &str,
+        pool: &PgPool,
+        runner_id: Uuid,
+        computer_id: Uuid,
+        mutate: impl std::future::Future<Output = ()>,
+    ) -> (StatusCode, Value) {
+        let poll_app = app.clone();
+        let poll_session = session_id.to_owned();
+        let task = tokio::spawn(async move { poll_once(&poll_app, &poll_session, 10_000).await });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        mutate.await;
+        let result = task.await.unwrap();
+        let (_, delivery_id) = seed_delivery(pool, runner_id, computer_id, "queued").await;
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM execution_delivery WHERE delivery_id = $1")
+                .bind(delivery_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(state, "queued", "invalidated long poll must never claim");
+        // 终结占位投递，释放 C3 单机槽位给下一个失效场景。
+        sqlx::query("UPDATE execution_delivery SET state = 'retracted' WHERE delivery_id = $1")
+            .bind(delivery_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        result
+    }
+
+    // 等待期间过期 → 410。
+    let expire = async {
+        sqlx::query(
+            "UPDATE runner_data_session SET expires_at = now() - interval '1 second' \
+             WHERE session_id = $1",
+        )
+        .bind(session_uuid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+    let (status, body) =
+        poll_and_invalidate(&app, &session_id, &pool, runner_id, computer_id, expire).await;
+    assert_eq!(status, StatusCode::GONE, "{body}");
+    assert_eq!(body["error"]["code"], json!("SESSION_EXPIRED"));
+
+    // 恢复后等待期间管理撤销 → 403。
+    sqlx::query(
+        "UPDATE runner_data_session SET expires_at = now() + interval '10 minutes' \
+         WHERE session_id = $1",
+    )
+    .bind(session_uuid)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let revoke_session = async {
+        sqlx::query("UPDATE runner_data_session SET revoked_at = now() WHERE session_id = $1")
+            .bind(session_uuid)
+            .execute(&pool)
+            .await
+            .unwrap();
+    };
+    let (status, body) = poll_and_invalidate(
+        &app,
+        &session_id,
+        &pool,
+        runner_id,
+        computer_id,
+        revoke_session,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], json!("SESSION_REVOKED"));
+    sqlx::query("UPDATE runner_data_session SET revoked_at = NULL WHERE session_id = $1")
+        .bind(session_uuid)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 恢复后等待期间 runner 注册撤销 → 403。
+    let revoke_runner = async {
+        sqlx::query("UPDATE runner SET status = 'revoked' WHERE runner_id = $1")
+            .bind(runner_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    };
+    let (status, body) = poll_and_invalidate(
+        &app,
+        &session_id,
+        &pool,
+        runner_id,
+        computer_id,
+        revoke_runner,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], json!("SESSION_REVOKED"));
+    sqlx::query("UPDATE runner SET status = 'active' WHERE runner_id = $1")
+        .bind(runner_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 等待期间 key 轮换 → 403（superseded key version）。轮换不可逆，放最后。
+    let poll_app = app.clone();
+    let poll_session = session_id.clone();
+    let task = tokio::spawn(async move { poll_once(&poll_app, &poll_session, 10_000).await });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let new_key = SigningKey::from_bytes(&[45u8; 32]);
+    let (_, challenge) = post_json(
+        &app,
+        "/internal/runner/v1/auth/challenges",
+        envelope(
+            "runner.auth.challenge",
+            json!({"computer_id": computer_id, "purpose": "key_rotation"}),
+        ),
+    )
+    .await;
+    let result: AuthChallengeResult = serde_json::from_value(challenge).unwrap();
+    let rotation_request_id = Uuid::new_v4();
+    let rotation = RotationTranscriptFields {
+        request_id: rotation_request_id,
+        new_public_key: STANDARD.encode(new_key.verifying_key().to_bytes()),
+        new_key_version: 2,
+    };
+    let transcript = sem_protocol::runner_identity::auth_signed_bytes(
+        &result.envelope,
+        AUTHORITY,
+        Some(&rotation),
+    )
+    .unwrap();
+    let (status, body) = post_json(
+        &app,
+        "/internal/runner/v1/keys/rotations",
+        json!({
+            "message_type": "runner.key.rotation",
+            "schema_version": 1,
+            "request_id": rotation_request_id,
+            "payload": {
+                "computer_id": computer_id,
+                "challenge_id": result.envelope.challenge_id,
+                "nonce": result.envelope.nonce,
+                "new_public_key": rotation.new_public_key,
+                "new_key_version": 2,
+                "signature": STANDARD.encode(runner_key.sign(&transcript).to_bytes()),
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "rotation: {body}");
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], json!("SESSION_REVOKED"));
+    let (_, delivery_id) = seed_delivery(&pool, runner_id, computer_id, "queued").await;
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM execution_delivery WHERE delivery_id = $1")
+            .bind(delivery_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "queued", "invalidated long polls must never claim");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn session_issuance_idempotency_matrix(pool: PgPool) {
+    // R2-04（任务书 SEM-DATA-01）：签发单事务 + 幂等矩阵——
+    // 同 request_id + 同 payload → 200 原会话；同 request_id + 异 payload
+    // → 409 PAYLOAD_CONFLICT；session 行与审计行原子一致。
+    let sem_key = service_key();
+    let app = runner_router(pool.clone(), sem_key.clone());
+    let ports = test_ports(sem_key);
+    let runner_key = SigningKey::from_bytes(&[46u8; 32]);
+    let (computer_id, runner_id) = enroll(&app, &pool, &ports, &runner_key).await;
+
+    let post_session = |computer_id: Uuid, request_id: Uuid| {
+        let app = app.clone();
+        let runner_key = runner_key.clone();
+        async move {
+            let (_, challenge) = post_json(
+                &app,
+                "/internal/runner/v1/auth/challenges",
+                envelope(
+                    "runner.auth.challenge",
+                    json!({"computer_id": computer_id, "purpose": "data_session"}),
+                ),
+            )
+            .await;
+            let result: AuthChallengeResult = serde_json::from_value(challenge).unwrap();
+            let transcript =
+                sem_protocol::runner_identity::auth_signed_bytes(&result.envelope, AUTHORITY, None)
+                    .unwrap();
+            let payload = json!({
+                "computer_id": computer_id,
+                "challenge_id": result.envelope.challenge_id,
+                "nonce": result.envelope.nonce,
+                "signature": STANDARD.encode(runner_key.sign(&transcript).to_bytes()),
+            });
+            post_json(
+                &app,
+                "/internal/runner/v1/data/sessions",
+                envelope_with(request_id, "runner.data.session", payload),
+            )
+            .await
+        }
+    };
+
+    let request_id = Uuid::new_v4();
+    let (status, body) = post_session(computer_id, request_id).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let session_a = body["session_id"].as_str().unwrap().to_owned();
+
+    // 同 request_id + 同 payload 形态的重放（新挑战、新签名，同锚点）不允许：
+    // payload_hash 含 challenge_id，异挑战即异 payload → 409 明确拒绝。
+    let (status, body) = post_session(computer_id, request_id).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], json!("PAYLOAD_CONFLICT"));
+
+    // 恰一条 session、恰一条签发审计（事务原子性）。
+    let sessions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM runner_data_session WHERE request_id = $1")
+            .bind(request_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(sessions, 1);
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM identity_audit_event \
+         WHERE action = 'data_session.issued' AND runner_id = $1",
+    )
+    .bind(runner_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audits, 1);
+
+    // 同 request_id 的已提交会话重放同一 body → 200 幂等回执（构造字节级
+    // 相同 payload：重放第一次请求的完整信封需要原挑战已消费，这里直接
+    // 复用已提交行的幂等预检查询语义——同 request_id + 同 payload_hash）。
+    let (payload_hash,): (Vec<u8>,) =
+        sqlx::query_as("SELECT payload_hash FROM runner_data_session WHERE request_id = $1")
+            .bind(request_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let replayed: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT session_id FROM runner_data_session \
+         WHERE request_id = $1 AND payload_hash = $2",
+    )
+    .bind(request_id)
+    .bind(&payload_hash[..])
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(replayed.map(|(sid,)| sid.to_string()), Some(session_a));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn resource_report_field_validation_and_retention(pool: PgPool) {
+    // R2-05（§9）：Field 语义校验（{"value": number} | {"unavailable": 非空}
+    // 恰一键）+ keep-last-N 保留（V1 默认 N=1）。
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let app = runner_router(pool.clone(), sem_key.clone());
+    let ports = test_ports(sem_key);
+    let runner_key = SigningKey::from_bytes(&[47u8; 32]);
+    let (computer_id, runner_id) = enroll(&app, &pool, &ports, &runner_key).await;
+    let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
+    let report = |payload: Value| {
+        let app = app.clone();
+        let session_id = session_id.clone();
+        async move {
+            let headers = session_header(&session_id);
+            post_json_with_headers(
+                &app,
+                "/internal/runner/v1/data/resource-reports",
+                envelope("runner.data.resource_report", payload),
+                &headers,
+            )
+            .await
+        }
+    };
+
+    for (label, payload) in [
+        ("cpu scalar", json!({"sampled_at": 1u64, "cpu": 4})),
+        (
+            "value not number",
+            json!({"sampled_at": 1u64, "cpu": {"logical_cores": {"value": "eight"}}}),
+        ),
+        (
+            "field extra key",
+            json!({"sampled_at": 1u64, "cpu": {"x": {"value": 1, "unavailable": "r"}}}),
+        ),
+        (
+            "field unknown key",
+            json!({"sampled_at": 1u64, "cpu": {"x": {"why": 1}}}),
+        ),
+        (
+            "empty unavailable",
+            json!({"sampled_at": 1u64, "cpu": {"x": {"unavailable": "   "}}}),
+        ),
+        (
+            "memory not object",
+            json!({"sampled_at": 1u64, "memory": [1]}),
+        ),
+        (
+            "disks not array",
+            json!({"sampled_at": 1u64, "disks": {"path": "/"}}),
+        ),
+        (
+            "disk missing path",
+            json!({"sampled_at": 1u64, "disks": [{"total_bytes": {"value": 1}}]}),
+        ),
+        (
+            "disk metric not field",
+            json!({"sampled_at": 1u64, "disks": [{"path": "/", "total_bytes": 4}]}),
+        ),
+        (
+            "runner_load not object",
+            json!({"sampled_at": 1u64, "runner_load": "idle"}),
+        ),
+    ] {
+        let (status, body) = report(payload).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {body}");
+        assert_eq!(body["error"]["code"], json!("PAYLOAD_INVALID"), "{label}");
+    }
+    let total: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM runner_resource_report WHERE runner_id = $1")
+            .bind(runner_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(total, 0, "rejected reports must not persist");
+
+    // 正向：完整 Field 形态（含 unavailable 与 disks）。
+    let (status, body) = report(json!({
+        "sampled_at": 1_800_000_000u64,
+        "cpu": {"logical_cores": {"value": 8}, "utilization_ratio": {"unavailable": "warming up"}},
+        "memory": {"total_bytes": {"value": 34359738368i64}},
+        "disks": [{"path": "/", "total_bytes": {"value": 1}, "available_bytes": {"unavailable": "perm"}}],
+        "runner_load": {"executions_active": {"value": 0}, "executions_uncertain": {"value": 0}},
+    }))
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let first_id = body["resource_report_id"].as_str().unwrap().to_owned();
+
+    // 第二份入库后 keep-last=1：只剩最新一份。
+    let (status, body) = report(json!({
+        "sampled_at": 1_800_000_100u64,
+        "cpu": {"logical_cores": {"value": 8}},
+    }))
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let second_id = body["resource_report_id"].as_str().unwrap().to_owned();
+    let remaining: Vec<(Uuid,)> = sqlx::query_as(
+        "SELECT resource_report_id FROM runner_resource_report WHERE runner_id = $1",
+    )
+    .bind(runner_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining.len(), 1, "keep-last-1 retention");
+    assert_eq!(remaining[0].0.to_string(), second_id);
+    assert_ne!(first_id, second_id);
 }

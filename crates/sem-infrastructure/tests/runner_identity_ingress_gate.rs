@@ -62,6 +62,7 @@ fn app(pool: PgPool, mode: ChannelMode, trusted_ingress_token: Option<&str>) -> 
         authority: Some(test_authority()),
         ports: ports(),
         pool,
+        dispatch: Default::default(),
     }))
 }
 

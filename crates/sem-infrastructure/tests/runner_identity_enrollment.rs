@@ -57,6 +57,7 @@ fn runner_router(pool: PgPool, mode: ChannelMode) -> axum::Router {
         authority: Some(test_authority()),
         ports: Arc::new(test_ports(service_key())),
         pool,
+        dispatch: Default::default(),
     };
     sem_infrastructure::identity::router(Arc::new(state))
 }
@@ -140,6 +141,7 @@ async fn https_mode_rejects_requests_that_bypass_trusted_ingress(pool: PgPool) {
         authority: Some(test_authority()),
         ports: Arc::new(test_ports(service_key())),
         pool,
+        dispatch: Default::default(),
     };
     let app = sem_infrastructure::identity::router(Arc::new(state));
     let request = Request::builder()

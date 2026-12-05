@@ -52,6 +52,23 @@ pub struct RevokeEnrollmentCommand {
     pub reason: Option<String>,
 }
 
+/// 数据通道会话管理撤销（草案 §6.2：admin `revoke-session`；R2-OD-02）。
+#[derive(Debug, Clone)]
+pub struct RevokeDataSessionCommand {
+    pub session_id: Uuid,
+    pub operator: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RevokeDataSessionOutcome {
+    pub session_id: Uuid,
+    pub runner_id: Uuid,
+    /// true = 之前已撤销（幂等重放），本次无状态变化。
+    pub already_revoked: bool,
+    pub revoked_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RedeemCommand {
     pub request_id: Uuid,
@@ -316,6 +333,48 @@ pub async fn revoke_enrollment(
     ))
     .await?;
     Ok(())
+}
+
+/// admin 撤销一条数据通道会话（R2-OD-02）。幂等：对已撤销会话返回
+/// `already_revoked = true` 且不重复写审计。撤销即失效由数据通道会话
+/// 中间件执行（`revoked_at` 检查，fail-closed）。
+pub async fn revoke_data_session(
+    tx: &mut dyn IdentityTx,
+    ports: &IdentityPorts,
+    cmd: RevokeDataSessionCommand,
+) -> Result<RevokeDataSessionOutcome, IdentityError> {
+    let now = ports.db_now();
+    let row = tx
+        .data_session_lock(cmd.session_id)
+        .await?
+        .ok_or(IdentityError::DataSessionUnknown)?;
+    let (already_revoked, revoked_at) = match row.revoked_at {
+        Some(at) => (true, at),
+        None => {
+            tx.data_session_set_revoked(cmd.session_id, now).await?;
+            (false, now)
+        }
+    };
+    if !already_revoked {
+        tx.audit_insert(audit(
+            ports.ids.as_ref(),
+            now,
+            audit_actions::DATA_SESSION_REVOKED,
+            None,
+            Some(row.runner_id),
+            None,
+            None,
+            Some(&cmd.operator),
+            serde_json::json!({ "session_id": cmd.session_id, "reason": cmd.reason }),
+        ))
+        .await?;
+    }
+    Ok(RevokeDataSessionOutcome {
+        session_id: cmd.session_id,
+        runner_id: row.runner_id,
+        already_revoked,
+        revoked_at,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1075,8 +1134,8 @@ pub async fn recover_key(
 mod tests {
     use super::*;
     use crate::identity_ports::{
-        Clock, CodeHasher, IdGenerator, IdentityTx, RandomSource, RunnerKeyVerifier,
-        ServiceKeySigner,
+        Clock, CodeHasher, DataSessionAdminRow, IdGenerator, IdentityTx, RandomSource,
+        RunnerKeyVerifier, ServiceKeySigner,
     };
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -1186,6 +1245,7 @@ mod tests {
         keys: HashMap<(Uuid, u64), KeyRow>,
         challenges: HashMap<Uuid, ChallengeRow>,
         rotations: HashMap<Uuid, IdempotentRotationRow>,
+        data_sessions: HashMap<Uuid, DataSessionAdminRow>,
         audit: Vec<AuditEventRow>,
         /// 模拟 platform 通道的 accepted 执行槽位数（恢复快照用）。
         accepted_executions: u64,
@@ -1408,6 +1468,24 @@ mod tests {
                 return Err(key_conflict());
             }
             self.rotations.insert(row.request_id, row);
+            Ok(())
+        }
+        async fn data_session_lock(
+            &mut self,
+            session_id: Uuid,
+        ) -> Result<Option<DataSessionAdminRow>, IdentityError> {
+            Ok(self.data_sessions.get(&session_id).cloned())
+        }
+        async fn data_session_set_revoked(
+            &mut self,
+            session_id: Uuid,
+            now: DateTime<Utc>,
+        ) -> Result<(), IdentityError> {
+            if let Some(s) = self.data_sessions.get_mut(&session_id) {
+                if s.revoked_at.is_none() {
+                    s.revoked_at = Some(now);
+                }
+            }
             Ok(())
         }
         async fn audit_insert(&mut self, row: AuditEventRow) -> Result<(), IdentityError> {
