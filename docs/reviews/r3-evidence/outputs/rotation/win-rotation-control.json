@@ -1,0 +1,15 @@
+{
+  "steps": [
+    {
+      "step": "control_enroll_auth_rotate_reauth",
+      "enrolled_key_version": 1,
+      "key_version_before_rotation": 1,
+      "rotated_to": 2,
+      "local_key_version_after": 2,
+      "reauth_assertion": "465cb78f-3127-451b-a74f-33a5d67c2382",
+      "rotation_pending_after": "absent"
+    }
+  ],
+  "utc": "2026-12-05T17:48:49.0830403Z",
+  "probe": "win-rotation-control"
+}

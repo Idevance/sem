@@ -1,0 +1,7 @@
+{
+ "probe": "r3_error_detail_forgery_in_process (in-container run, stdout)",
+ "error_display_json": "\"server rejected (400 X\r\n[FAKE] enrolled: computer_id=deadbeef runner_id=cafe key_version=99\u001b[31m): line1\r\n[FAKE] enrolled: computer_id=deadbeef runner_id=cafe key_version=99\u001b[31m\"",
+ "has_crlf": true,
+ "has_escape": true,
+ "note": "both error.code and error.detail reach IdentityClientError::Protocol Display verbatim; smark-identity-ctl prints it with eprintln!"
+}

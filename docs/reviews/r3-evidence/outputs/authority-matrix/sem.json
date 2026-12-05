@@ -1,0 +1,388 @@
+[
+  {
+    "id": "dns_no_port",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "dns_port",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "ipv4_port",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "ipv6_port",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "ipv6_no_port",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "ipv6_loopback",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "ipv6_upper_hex",
+    "sem_parse": "invalid canonical authority \"[FD00::1]:8443\": IPv6 literal must be in RFC 5952 canonical form (lowercase hex, "
+  },
+  {
+    "id": "ipv6_expanded",
+    "sem_parse": "invalid canonical authority \"[fd00:0:0:0:0:0:0:1]:8443\": IPv6 literal must be in RFC 5952 canonical form (lowe"
+  },
+  {
+    "id": "ipv6_v4mapped_dotted",
+    "sem_parse": "invalid canonical authority \"[::ffff:192.168.2.145]:8443\": IPv4-embedded IPv6 literals are not allowed; use th"
+  },
+  {
+    "id": "ipv6_v4mapped_hex",
+    "sem_parse": "invalid canonical authority \"[::ffff:c0a8:291]:8443\": IPv6 literal must be in RFC 5952 canonical form (lowerca"
+  },
+  {
+    "id": "ipv6_compat_v4",
+    "sem_parse": "invalid canonical authority \"[::192.168.2.145]:8443\": IPv6 literal must be in RFC 5952 canonical form (lowerca"
+  },
+  {
+    "id": "ipv6_zone",
+    "sem_parse": "invalid canonical authority \"[fd00::1%25eth0]:8443\": IPv6 literal must be a valid address without a zone id"
+  },
+  {
+    "id": "ipv6_junk_tail",
+    "sem_parse": "invalid canonical authority \"[fd00::1]x:8443\": only an optional :port may follow a bracketed IPv6 literal"
+  },
+  {
+    "id": "ipv6_unclosed",
+    "sem_parse": "invalid canonical authority \"[fd00::1:8443\": IPv6 literal must be bracketed: [address] or [address]:port"
+  },
+  {
+    "id": "upper_host",
+    "sem_parse": "invalid canonical authority \"Sem.Example.NET:8443\": DNS labels must be lowercase A-labels of [a-z0-9-] and mus"
+  },
+  {
+    "id": "trailing_dot",
+    "sem_parse": "invalid canonical authority \"sem.example.net.:8443\": DNS name must not contain empty labels or a trailing dot"
+  },
+  {
+    "id": "port_443",
+    "sem_parse": "invalid canonical authority \"sem.example.net:443\": scheme default ports 80/443 must be omitted (standard clien"
+  },
+  {
+    "id": "port_80",
+    "sem_parse": "invalid canonical authority \"sem.example.net:80\": scheme default ports 80/443 must be omitted (standard client"
+  },
+  {
+    "id": "port_0",
+    "sem_parse": "invalid canonical authority \"sem.example.net:0\": port must be 1..=65535"
+  },
+  {
+    "id": "port_leading_zero",
+    "sem_parse": "invalid canonical authority \"sem.example.net:08443\": port must not have leading zeros"
+  },
+  {
+    "id": "port_65535",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "port_65536",
+    "sem_parse": "invalid canonical authority \"sem.example.net:65536\": port must be 1..=65535"
+  },
+  {
+    "id": "port_empty",
+    "sem_parse": "invalid canonical authority \"sem.example.net:\": port must be decimal digits"
+  },
+  {
+    "id": "port_alpha",
+    "sem_parse": "invalid canonical authority \"sem.example.net:abc\": port must be decimal digits"
+  },
+  {
+    "id": "port_plus",
+    "sem_parse": "invalid canonical authority \"sem.example.net:+8443\": port must be decimal digits"
+  },
+  {
+    "id": "two_ports",
+    "sem_parse": "invalid canonical authority \"sem.example.net:8443:1\": IPv6 literal must be bracketed: [address] or [address]:p"
+  },
+  {
+    "id": "label_leading_hyphen",
+    "sem_parse": "invalid canonical authority \"-bad.example.net:8443\": DNS labels must be lowercase A-labels of [a-z0-9-] and mu"
+  },
+  {
+    "id": "label_trailing_hyphen",
+    "sem_parse": "invalid canonical authority \"bad-.example.net:8443\": DNS labels must be lowercase A-labels of [a-z0-9-] and mu"
+  },
+  {
+    "id": "label_empty",
+    "sem_parse": "invalid canonical authority \"sem..example.net:8443\": DNS name must not contain empty labels or a trailing dot"
+  },
+  {
+    "id": "label_64",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "label_63",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "underscore",
+    "sem_parse": "invalid canonical authority \"sem_example.net:8443\": DNS labels must be lowercase A-labels of [a-z0-9-] and mus"
+  },
+  {
+    "id": "host_253",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "host_253_port",
+    "sem_parse": "invalid canonical authority \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.yyyyyyyyyyyyyyyyy"
+  },
+  {
+    "id": "host_250_port_auth255",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "host_251_port_auth256",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "host_254",
+    "sem_parse": "invalid canonical authority \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.yyyyyyyyyyyyyyyyy"
+  },
+  {
+    "id": "alabel",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "ulabel",
+    "sem_parse": "invalid canonical authority \"bücher.example:8443\": must be ASCII (use IDNA A-labels / punycode for IDN)"
+  },
+  {
+    "id": "int_ipv4",
+    "sem_parse": "invalid canonical authority \"2130706433:8443\": numeric hosts must be canonical dotted-decimal IPv4 without lea"
+  },
+  {
+    "id": "hex_ipv4",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "ipv4_leading_zero",
+    "sem_parse": "invalid canonical authority \"127.000.000.001:8443\": numeric hosts must be canonical dotted-decimal IPv4 withou"
+  },
+  {
+    "id": "ipv4_256",
+    "sem_parse": "invalid canonical authority \"256.1.1.1:8443\": numeric hosts must be canonical dotted-decimal IPv4 without lead"
+  },
+  {
+    "id": "ipv4_five_octets",
+    "sem_parse": "invalid canonical authority \"1.2.3.4.5:8443\": numeric hosts must be canonical dotted-decimal IPv4 without lead"
+  },
+  {
+    "id": "ipv4_three_octets",
+    "sem_parse": "invalid canonical authority \"127.0.1:8443\": numeric hosts must be canonical dotted-decimal IPv4 without leadin"
+  },
+  {
+    "id": "localhost",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "single_label",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "digit_label_leading_zero",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "trailing_slash",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "double_slash",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "path",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "query",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "fragment",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "query_with_slash",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "userinfo",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "at_only",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "space_only_userinfo",
+    "sem_parse": "invalid canonical authority \" @sem.example.net:8443\": must not contain whitespace or control characters"
+  },
+  {
+    "id": "backslash_before_port",
+    "sem_parse": "invalid canonical authority \"sem.example.net\\\\:8443\": must be a bare host[:port] — no scheme, path, query, fra"
+  },
+  {
+    "id": "backslash_userinfo",
+    "sem_parse": "invalid canonical authority \"sem.example.net:8443\\\\@evil.example.net:9443\": must be a bare host[:port] — no sc"
+  },
+  {
+    "id": "backslash_path",
+    "sem_parse": "invalid canonical authority \"sem.example.net:8443\\\\internal\": must be a bare host[:port] — no scheme, path, qu"
+  },
+  {
+    "id": "https",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "https_upper",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "https_mixed",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "ftp",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "ws",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "no_scheme",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "scheme_only",
+    "sem_parse": "invalid canonical authority \"\": must not be empty"
+  },
+  {
+    "id": "empty",
+    "sem_parse": "invalid canonical authority \"\": must not be empty"
+  },
+  {
+    "id": "one_slash",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "backslash_slash",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "four_slash",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "leading_space",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "trailing_space",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "tab_in_authority",
+    "sem_parse": "invalid canonical authority \"sem.example.net\\t:8443\": must not contain whitespace or control characters"
+  },
+  {
+    "id": "newline_in_authority",
+    "sem_parse": "invalid canonical authority \"sem.example.net\\n:8443\": must not contain whitespace or control characters"
+  },
+  {
+    "id": "cr_in_authority",
+    "sem_parse": "invalid canonical authority \"sem.example.net\\r:8443\": must not contain whitespace or control characters"
+  },
+  {
+    "id": "nul_in_authority",
+    "sem_parse": "invalid canonical authority \"sem.example.net\\0:8443\": must not contain whitespace or control characters"
+  },
+  {
+    "id": "semicolon",
+    "sem_parse": "invalid canonical authority \"sem.example.net:8443;x\": port must be decimal digits"
+  },
+  {
+    "id": "comma",
+    "sem_parse": "invalid canonical authority \"sem.example.net:8443,evil.example.net\": port must be decimal digits"
+  },
+  {
+    "id": "percent",
+    "sem_parse": "invalid canonical authority \"sem.example.net:8443%2f\": port must be decimal digits"
+  },
+  {
+    "id": "percent_host",
+    "sem_parse": "invalid canonical authority \"sem%2eexample.net:8443\": DNS labels must be lowercase A-labels of [a-z0-9-] and m"
+  },
+  {
+    "id": "dquote",
+    "sem_parse": "invalid canonical authority \"sem.example.net:8443\\\"x\": port must be decimal digits"
+  },
+  {
+    "id": "sharp_percent",
+    "sem_parse": "invalid canonical authority \"sem.example.net:8443%23x\": port must be decimal digits"
+  },
+  {
+    "id": "idna_fullwidth",
+    "sem_parse": "invalid canonical authority \"ＳＥＭ.example.net:8443\": must be ASCII (use IDNA A-labels / punycode for IDN)"
+  },
+  {
+    "id": "unicode_space",
+    "sem_parse": "invalid canonical authority \"sem.example.net\\u{3000}:8443\": must be ASCII (use IDNA A-labels / punycode for ID"
+  },
+  {
+    "id": "origin_authority_mismatch",
+    "normalized": false,
+    "sem_parse": "ok"
+  },
+  {
+    "id": "empty_port_both",
+    "normalized": false,
+    "sem_parse": "ok"
+  }
+]

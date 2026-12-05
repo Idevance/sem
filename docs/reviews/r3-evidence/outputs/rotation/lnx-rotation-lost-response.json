@@ -1,0 +1,35 @@
+{
+  "origin": "http://127.0.0.1:18194",
+  "steps": [
+    {
+      "files": [
+        "identity.json"
+      ],
+      "key_version": 1,
+      "step": "enroll"
+    },
+    {
+      "assertion_id": "e8d5efef-0124-448c-a270-22bfcbf0827d",
+      "local_key_version": 1,
+      "step": "authenticate_before_rotation"
+    },
+    {
+      "error": "server rejected (409 PAYLOAD_CONFLICT): replayed request id carries a different payload",
+      "files_after": [
+        "identity.json"
+      ],
+      "local_key_version_after": 1,
+      "status_after": "Enrolled { computer_id: ffee91f8-0b29-49fe-80ff-87d37af6af81, runner_id: 9c8712fe-a040-4df4-b0e4-43f24dc2b44d, key_version: 1 }",
+      "step": "rotate_with_lost_response"
+    },
+    {
+      "error": "server rejected (401 SIGNATURE_INVALID): proof-of-possession signature invalid",
+      "step": "authenticate_after_failed_rotation"
+    },
+    {
+      "error": "key version conflict; controlled operator reconciliation required: another rotation won (STALE_KEY_VERSION); this host's old key is revoked. Use the SEM administrator recovery procedure; do not re-enroll automatically",
+      "local_key_version_final": 1,
+      "step": "rotate_rerun_after_failure"
+    }
+  ]
+}

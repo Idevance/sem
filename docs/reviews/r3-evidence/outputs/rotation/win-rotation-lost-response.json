@@ -1,0 +1,39 @@
+{
+  "origin": "http://127.0.0.1:18191",
+  "authority": "127.0.0.1:18191",
+  "steps": [
+    {
+      "step": "enroll",
+      "key_version": 1,
+      "files": [
+        "identity.dpapi"
+      ]
+    },
+    {
+      "step": "authenticate_before_rotation",
+      "assertion_id": "575961a0-6e68-4e1d-96c4-0c1c8e443eb0",
+      "local_key_version": 1
+    },
+    {
+      "step": "rotate_with_lost_response",
+      "error": "Kind=Protocol Code=PAYLOAD_CONFLICT Status=409 Message=\u0022server rejected (409 PAYLOAD_CONFLICT): replayed request id carries a different payload\u0022",
+      "local_key_version_after": 1,
+      "rotation_pending_after": "ABSENT (pending private key deleted)",
+      "files_after": [
+        "identity.dpapi"
+      ],
+      "status_after": "Enrolled { ComputerId = dd50c2d2-6d41-4bb2-9d5a-c7c6884515bf, RunnerId = c84a74bb-f28d-43bf-9e7c-da7509b29bb3, KeyVersion = 1 }"
+    },
+    {
+      "step": "authenticate_after_failed_rotation",
+      "error": "Kind=Protocol Code=SIGNATURE_INVALID Status=401 Message=\u0022server rejected (401 SIGNATURE_INVALID): proof-of-possession signature invalid\u0022"
+    },
+    {
+      "step": "rotate_rerun_after_failure",
+      "error": "Kind=RotationConflict Code= Status=0 Message=\u0022key version conflict; controlled operator reconciliation required: another rotation won (STALE_KEY_VERSION); this host\\u0027s old key is revoked. Use the SEM administrator recovery procedure; do not re-enroll automatically\u0022",
+      "local_key_version_final": 1
+    }
+  ],
+  "utc": "2026-12-05T17:49:11.6486469Z",
+  "probe": "win-rotation-lost-response"
+}

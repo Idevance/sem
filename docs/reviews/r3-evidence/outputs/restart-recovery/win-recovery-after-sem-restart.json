@@ -1,0 +1,10 @@
+{
+  "step": "new_process_loads_persisted_identity_and_authenticates_after_sem_restart",
+  "stored_key_version": 2,
+  "assertion_id": "f24456d1-74ea-4909-af9f-1fd1d2836ca3",
+  "files": [
+    "identity.dpapi"
+  ],
+  "utc": "2026-12-05T18:11:30.4096085Z",
+  "probe": "win-recovery-after-sem-restart"
+}

@@ -1,0 +1,20 @@
+  runner  | status | current_key_version 
+----------+--------+---------------------
+ 6f5d3a1a | active |                   2
+ 9c8712fe | active |                   2
+(2 rows)
+
+  runner  | key_version | status  
+----------+-------------+---------
+ 6f5d3a1a |           1 | revoked
+ 6f5d3a1a |           2 | active
+ 9c8712fe |           1 | revoked
+ 9c8712fe |           2 | active
+(4 rows)
+
+ request  | frm | tox | outcome 
+----------+-----+-----+---------
+ 539e5893 |   1 |   2 | rotated
+ aa42bf7b |   1 |   2 | rotated
+(2 rows)
+

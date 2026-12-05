@@ -1,0 +1,2 @@
+computer=d3b29964 runner=cb040194 key_version=2 canonical_transcript_matches_rebuild=True sem_signature=VALID against the pinned service public key key_id_matches_anchor=True
+computer=a00fb755 runner=d83ab8fa key_version=2 canonical_transcript_matches_rebuild=True sem_signature=VALID against the pinned service public key key_id_matches_anchor=True

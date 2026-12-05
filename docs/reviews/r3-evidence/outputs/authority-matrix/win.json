@@ -1,0 +1,611 @@
+[
+  {
+    "id": "dns_no_port",
+    "origin": "http://sem.example.net",
+    "authority": "sem.example.net",
+    "validate": "ok",
+    "client_new": "ok"
+  },
+  {
+    "id": "dns_port",
+    "origin": "http://sem.example.net:8443",
+    "authority": "sem.example.net:8443",
+    "validate": "ok",
+    "client_new": "ok"
+  },
+  {
+    "id": "ipv4_port",
+    "origin": "http://192.168.2.145:18080",
+    "authority": "192.168.2.145:18080",
+    "validate": "ok",
+    "client_new": "ok"
+  },
+  {
+    "id": "ipv6_port",
+    "origin": "http://[fd00::1]:8443",
+    "authority": "[fd00::1]:8443",
+    "validate": "ok",
+    "client_new": "ok"
+  },
+  {
+    "id": "ipv6_no_port",
+    "origin": "http://[fd00::1]",
+    "authority": "[fd00::1]",
+    "validate": "ok",
+    "client_new": "ok"
+  },
+  {
+    "id": "ipv6_loopback",
+    "origin": "http://[::1]:9000",
+    "authority": "[::1]:9000",
+    "validate": "ok",
+    "client_new": "ok"
+  },
+  {
+    "id": "ipv6_upper_hex",
+    "origin": "http://[FD00::1]:8443",
+    "authority": "[FD00::1]:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"[FD00::1]:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "ipv6_expanded",
+    "origin": "http://[fd00:0:0:0:0:0:0:1]:8443",
+    "authority": "[fd00:0:0:0:0:0:0:1]:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"[fd00:0:0:0:0:0:0:1]:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "ipv6_v4mapped_dotted",
+    "origin": "http://[::ffff:192.168.2.145]:8443",
+    "authority": "[::ffff:192.168.2.145]:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"[::ffff:192.168.2.145]:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "ipv6_v4mapped_hex",
+    "origin": "http://[::ffff:c0a8:291]:8443",
+    "authority": "[::ffff:c0a8:291]:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"[::ffff:c0a8:291]:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "ipv6_compat_v4",
+    "origin": "http://[::192.168.2.145]:8443",
+    "authority": "[::192.168.2.145]:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"[::192.168.2.145]:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "ipv6_zone",
+    "origin": "http://[fd00::1%25eth0]:8443",
+    "authority": "[fd00::1%25eth0]:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"[fd00::1%25eth0]:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "ipv6_junk_tail",
+    "origin": "http://[fd00::1]x:8443",
+    "authority": "[fd00::1]x:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"[fd00::1]x:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "ipv6_unclosed",
+    "origin": "http://[fd00::1:8443",
+    "authority": "[fd00::1:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"[fd00::1:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "upper_host",
+    "origin": "http://Sem.Example.NET:8443",
+    "authority": "Sem.Example.NET:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"Sem.Example.NET:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "trailing_dot",
+    "origin": "http://sem.example.net.:8443",
+    "authority": "sem.example.net.:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"sem.example.net.:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "port_443",
+    "origin": "http://sem.example.net:443",
+    "authority": "sem.example.net:443",
+    "validate": "Config: configuration invalid: sem_origin must not carry the default port 80/443 (canonical authorities never use default ports)",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "port_80",
+    "origin": "http://sem.example.net:80",
+    "authority": "sem.example.net:80",
+    "validate": "Config: configuration invalid: sem_origin must not carry the default port 80/443 (canonical authorities never use default ports)",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "port_0",
+    "origin": "http://sem.example.net:0",
+    "authority": "sem.example.net:0",
+    "validate": "Config: configuration invalid: authority is not canonical: \"sem.example.net:0\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "port_leading_zero",
+    "origin": "http://sem.example.net:08443",
+    "authority": "sem.example.net:08443",
+    "validate": "Config: configuration invalid: authority port is invalid: \"sem.example.net:08443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "port_65535",
+    "origin": "http://sem.example.net:65535",
+    "authority": "sem.example.net:65535",
+    "validate": "ok",
+    "client_new": "ok"
+  },
+  {
+    "id": "port_65536",
+    "origin": "http://sem.example.net:65536",
+    "authority": "sem.example.net:65536",
+    "validate": "Config: configuration invalid: authority port is invalid: \"sem.example.net:65536\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "port_empty",
+    "origin": "http://sem.example.net:",
+    "authority": "sem.example.net:",
+    "validate": "Config: configuration invalid: authority port is invalid: \"sem.example.net:\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "port_alpha",
+    "origin": "http://sem.example.net:abc",
+    "authority": "sem.example.net:abc",
+    "validate": "Config: configuration invalid: authority port is invalid: \"sem.example.net:abc\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "port_plus",
+    "origin": "http://sem.example.net:+8443",
+    "authority": "sem.example.net:+8443",
+    "validate": "Config: configuration invalid: authority port is invalid: \"sem.example.net:\\u002B8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "two_ports",
+    "origin": "http://sem.example.net:8443:1",
+    "authority": "sem.example.net:8443:1",
+    "validate": "Config: configuration invalid: authority is not canonical: \"sem.example.net:8443:1\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "label_leading_hyphen",
+    "origin": "http://-bad.example.net:8443",
+    "authority": "-bad.example.net:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"-bad.example.net:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "label_trailing_hyphen",
+    "origin": "http://bad-.example.net:8443",
+    "authority": "bad-.example.net:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"bad-.example.net:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "label_empty",
+    "origin": "http://sem..example.net:8443",
+    "authority": "sem..example.net:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"sem..example.net:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "label_64",
+    "origin": "http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.net",
+    "authority": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.net",
+    "validate": "ok",
+    "client_new": "ok"
+  },
+  {
+    "id": "label_63",
+    "origin": "http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.net",
+    "authority": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.net",
+    "validate": "ok",
+    "client_new": "ok"
+  },
+  {
+    "id": "underscore",
+    "origin": "http://sem_example.net:8443",
+    "authority": "sem_example.net:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"sem_example.net:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "host_253",
+    "origin": "http://xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy.zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww",
+    "authority": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy.zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww",
+    "validate": "ok",
+    "client_new": "ok"
+  },
+  {
+    "id": "host_253_port",
+    "origin": "http://xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy.zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww:8443",
+    "authority": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy.zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "host_250_port_auth255",
+    "origin": "http://xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy.zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww:8080",
+    "authority": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy.zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww:8080",
+    "validate": "ok",
+    "client_new": "ok"
+  },
+  {
+    "id": "host_251_port_auth256",
+    "origin": "http://xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy.zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww:8080",
+    "authority": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy.zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww:8080",
+    "validate": "ok",
+    "client_new": "ok"
+  },
+  {
+    "id": "host_254",
+    "origin": "http://xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy.zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww",
+    "authority": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy.zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww",
+    "validate": "Config: configuration invalid: authority is not canonical: \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "alabel",
+    "origin": "http://xn--bcher-kva.example:8443",
+    "authority": "xn--bcher-kva.example:8443",
+    "validate": "ok",
+    "client_new": "ok"
+  },
+  {
+    "id": "ulabel",
+    "origin": "http://bücher.example:8443",
+    "authority": "bücher.example:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"b\\u00FCcher.example:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "int_ipv4",
+    "origin": "http://2130706433:8443",
+    "authority": "2130706433:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"2130706433:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "hex_ipv4",
+    "origin": "http://0x7f.0.0.1:8443",
+    "authority": "0x7f.0.0.1:8443",
+    "validate": "ok",
+    "client_new": "Config: configuration invalid: sem_origin must be an absolute http origin whose authority is byte-identical to the pinned authority; the request Host must never be norm"
+  },
+  {
+    "id": "ipv4_leading_zero",
+    "origin": "http://127.000.000.001:8443",
+    "authority": "127.000.000.001:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"127.000.000.001:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "ipv4_256",
+    "origin": "http://256.1.1.1:8443",
+    "authority": "256.1.1.1:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"256.1.1.1:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "ipv4_five_octets",
+    "origin": "http://1.2.3.4.5:8443",
+    "authority": "1.2.3.4.5:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"1.2.3.4.5:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "ipv4_three_octets",
+    "origin": "http://127.0.1:8443",
+    "authority": "127.0.1:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"127.0.1:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "localhost",
+    "origin": "http://localhost:8443",
+    "authority": "localhost:8443",
+    "validate": "ok",
+    "client_new": "ok"
+  },
+  {
+    "id": "single_label",
+    "origin": "http://sem:8443",
+    "authority": "sem:8443",
+    "validate": "ok",
+    "client_new": "ok"
+  },
+  {
+    "id": "digit_label_leading_zero",
+    "origin": "http://01.sem.example.net",
+    "authority": "01.sem.example.net",
+    "validate": "ok",
+    "client_new": "ok"
+  },
+  {
+    "id": "trailing_slash",
+    "origin": "http://sem.example.net:8443/",
+    "authority": "sem.example.net:8443",
+    "validate": "Config: configuration invalid: sem_origin must be scheme://authority exactly (no path, query or fragment, including a trailing slash)",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "double_slash",
+    "origin": "http://sem.example.net:8443//",
+    "authority": "sem.example.net:8443",
+    "validate": "Config: configuration invalid: sem_origin must be scheme://authority exactly (no path, query or fragment, including a trailing slash)",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "path",
+    "origin": "http://sem.example.net:8443/base",
+    "authority": "sem.example.net:8443",
+    "validate": "Config: configuration invalid: sem_origin must be scheme://authority exactly (no path, query or fragment, including a trailing slash)",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "query",
+    "origin": "http://sem.example.net:8443?q=1",
+    "authority": "sem.example.net:8443",
+    "validate": "Config: configuration invalid: sem_origin must be scheme://authority exactly (no path, query or fragment, including a trailing slash)",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "fragment",
+    "origin": "http://sem.example.net:8443#frag",
+    "authority": "sem.example.net:8443",
+    "validate": "Config: configuration invalid: sem_origin must be scheme://authority exactly (no path, query or fragment, including a trailing slash)",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "query_with_slash",
+    "origin": "http://sem.example.net:8443?x=/y",
+    "authority": "sem.example.net:8443",
+    "validate": "Config: configuration invalid: sem_origin must be scheme://authority exactly (no path, query or fragment, including a trailing slash)",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "userinfo",
+    "origin": "http://user@sem.example.net:8443",
+    "authority": "sem.example.net:8443",
+    "validate": "Config: configuration invalid: sem_origin is not an absolute origin: \"http://user@sem.example.net:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "at_only",
+    "origin": "http://sem.example.net@",
+    "authority": "sem.example.net",
+    "validate": "Config: configuration invalid: sem_origin is not an absolute origin: \"http://sem.example.net@\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "space_only_userinfo",
+    "origin": "http:// @sem.example.net:8443",
+    "authority": " @sem.example.net:8443",
+    "validate": "Config: configuration invalid: sem_origin is not an absolute origin: \"http:// @sem.example.net:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "backslash_before_port",
+    "origin": "http://sem.example.net\\:8443",
+    "authority": "sem.example.net\\:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"sem.example.net\\\\:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "backslash_userinfo",
+    "origin": "http://sem.example.net:8443\\@evil.example.net:9443",
+    "authority": "sem.example.net:8443\\@evil.example.net:9443",
+    "validate": "Config: configuration invalid: sem_origin is not an absolute origin: \"http://sem.example.net:8443\\\\@evil.example.net:9443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "backslash_path",
+    "origin": "http://sem.example.net:8443\\internal",
+    "authority": "sem.example.net:8443\\internal",
+    "validate": "Config: configuration invalid: authority is not canonical: \"sem.example.net:8443\\\\internal\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "https",
+    "origin": "https://sem.example.net:8443",
+    "authority": "sem.example.net:8443",
+    "validate": "Config: configuration invalid: sem_origin uses https://; transport security (TLS) is deferred until after SEM 2.0 (owner decision). Use the controlled internal http:// ",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "https_upper",
+    "origin": "HTTPS://sem.example.net:8443",
+    "authority": "sem.example.net:8443",
+    "validate": "Config: configuration invalid: sem_origin is not an absolute origin: \"HTTPS://sem.example.net:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "https_mixed",
+    "origin": "HtTp://sem.example.net:8443",
+    "authority": "sem.example.net:8443",
+    "validate": "Config: configuration invalid: sem_origin is not an absolute origin: \"HtTp://sem.example.net:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "ftp",
+    "origin": "ftp://sem.example.net:8443",
+    "authority": "sem.example.net:8443",
+    "validate": "Config: configuration invalid: sem_origin is not an absolute origin: \"ftp://sem.example.net:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "ws",
+    "origin": "ws://sem.example.net:8443",
+    "authority": "sem.example.net:8443",
+    "validate": "Config: configuration invalid: sem_origin is not an absolute origin: \"ws://sem.example.net:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "no_scheme",
+    "origin": "sem.example.net:8443",
+    "authority": "sem.example.net:8443",
+    "validate": "Config: configuration invalid: sem_origin is not an absolute origin: \"sem.example.net:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "scheme_only",
+    "origin": "http:",
+    "authority": "",
+    "validate": "Config: configuration invalid: sem_origin is not an absolute origin: \"http:\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "empty",
+    "origin": "",
+    "authority": "",
+    "validate": "Config: configuration invalid: sem_origin is not an absolute origin: \"\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "one_slash",
+    "origin": "http:/sem.example.net:8443",
+    "authority": "sem.example.net:8443",
+    "validate": "Config: configuration invalid: sem_origin is not an absolute origin: \"http:/sem.example.net:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "backslash_slash",
+    "origin": "http:/\\/sem.example.net:8443",
+    "authority": "sem.example.net:8443",
+    "validate": "Config: configuration invalid: sem_origin is not an absolute origin: \"http:/\\\\/sem.example.net:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "four_slash",
+    "origin": "http:////sem.example.net:8443",
+    "authority": "sem.example.net:8443",
+    "validate": "Config: configuration invalid: sem_origin is not an absolute origin: \"http:////sem.example.net:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "leading_space",
+    "origin": " http://sem.example.net:8443",
+    "authority": "sem.example.net:8443",
+    "validate": "Config: configuration invalid: sem_origin is not an absolute origin: \" http://sem.example.net:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "trailing_space",
+    "origin": "http://sem.example.net:8443 ",
+    "authority": "sem.example.net:8443",
+    "validate": "Config: configuration invalid: sem_origin authority \"sem.example.net:8443 \" is not byte-identical to the pinned authority \"sem.example.net:8443\"; the signed authority a",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "tab_in_authority",
+    "origin": "http://sem.example.net\t:8443",
+    "authority": "sem.example.net\t:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"sem.example.net\\t:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "newline_in_authority",
+    "origin": "http://sem.example.net\n:8443",
+    "authority": "sem.example.net\n:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"sem.example.net\\n:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "cr_in_authority",
+    "origin": "http://sem.example.net\r:8443",
+    "authority": "sem.example.net\r:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"sem.example.net\\r:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "nul_in_authority",
+    "origin": "http://sem.example.net\u0000:8443",
+    "authority": "sem.example.net\u0000:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"sem.example.net\\u0000:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "semicolon",
+    "origin": "http://sem.example.net:8443;x",
+    "authority": "sem.example.net:8443;x",
+    "validate": "Config: configuration invalid: authority port is invalid: \"sem.example.net:8443;x\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "comma",
+    "origin": "http://sem.example.net:8443,evil.example.net",
+    "authority": "sem.example.net:8443,evil.example.net",
+    "validate": "Config: configuration invalid: authority port is invalid: \"sem.example.net:8443,evil.example.net\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "percent",
+    "origin": "http://sem.example.net:8443%2f",
+    "authority": "sem.example.net:8443%2f",
+    "validate": "Config: configuration invalid: authority port is invalid: \"sem.example.net:8443%2f\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "percent_host",
+    "origin": "http://sem%2eexample.net:8443",
+    "authority": "sem%2eexample.net:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"sem%2eexample.net:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "dquote",
+    "origin": "http://sem.example.net:8443\"x",
+    "authority": "sem.example.net:8443\"x",
+    "validate": "Config: configuration invalid: authority port is invalid: \"sem.example.net:8443\\u0022x\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "sharp_percent",
+    "origin": "http://sem.example.net:8443%23x",
+    "authority": "sem.example.net:8443%23x",
+    "validate": "Config: configuration invalid: authority port is invalid: \"sem.example.net:8443%23x\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "idna_fullwidth",
+    "origin": "http://ＳＥＭ.example.net:8443",
+    "authority": "ＳＥＭ.example.net:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"\\uFF33\\uFF25\\uFF2D.example.net:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "unicode_space",
+    "origin": "http://sem.example.net\u3000:8443",
+    "authority": "sem.example.net\u3000:8443",
+    "validate": "Config: configuration invalid: authority is not canonical: \"sem.example.net\\u3000:8443\"",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "origin_authority_mismatch",
+    "origin": "http://sem.example.net:8443",
+    "authority": "sem.example.net",
+    "validate": "Config: configuration invalid: sem_origin authority \"sem.example.net:8443\" is not byte-identical to the pinned authority \"sem.example.net\"; the signed authority and the",
+    "client_new": "n/a (Validate rejected)"
+  },
+  {
+    "id": "empty_port_both",
+    "origin": "http://sem.example.net:",
+    "authority": "sem.example.net",
+    "validate": "Config: configuration invalid: sem_origin authority \"sem.example.net:\" is not byte-identical to the pinned authority \"sem.example.net\"; the signed authority and the req",
+    "client_new": "n/a (Validate rejected)"
+  }
+]

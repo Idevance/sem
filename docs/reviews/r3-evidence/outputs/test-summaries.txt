@@ -1,0 +1,59 @@
+R3 test / static-analysis re-run summaries (reviewer-run, baseline SHAs)
+=======================================================================
+Extracted from the captured logs of the R3 independent review. Counts were
+recomputed per suite from the raw logs, not copied from any earlier report.
+
+smark-sem @ a62e728b2a810165597a652b5e84898d04159b14 (Windows host, container PostgreSQL 16)
+--------------------------------------------------------------------------------
+cargo test --workspace          184 passed / 0 failed / 0 ignored   (19 non-empty suites)
+  sem-application unittests                        15
+  sem-protocol unittests                             6
+  sem-infrastructure unittests                      14
+  tests/execution_api.rs                            7
+  tests/identity_audit_append_only.rs               5
+  tests/runner_data_channel.rs                     18
+  tests/runner_data_channel_live_socket.rs          1
+  tests/runner_identity_auth_rotation.rs           12
+  tests/runner_identity_authority.rs               13
+  tests/runner_identity_enrollment.rs               8
+  tests/runner_identity_ingress_gate.rs             6
+  tests/runner_identity_recovery_gate.rs            7
+  tests/runtime_role_boundary.rs                   16
+  sem-server unittests                              24
+  tests/runner_data_crypto_vectors.rs               1
+  tests/runner_identity_crypto_vectors.rs           5
+  sem-server main unittests                         15
+  tests/runtime_role_cli.rs                         4
+  tests/service_key_cli.rs                          7
+cargo fmt --all -- --check                                     OK
+cargo clippy --workspace --all-targets --all-features -- -D warnings   OK
+protocol contract validators (OpenAPI / JSON Schema / vectors / authority / JCS)   6 OK
+
+smark-linux-runner @ 7d90146a6a59dfe15725462db3d51c875b648891 (rust:1-bookworm container, Linux-only crate)
+----------------------------------------------------------------------------------------------------------
+cargo test                      134 passed / 0 failed / 1 ignored (real-cgroup case)
+  (77 lib + 13 + 22 + 10 + 8 + 4)
+cargo fmt --check                                            FMT_EXIT=0
+cargo clippy --all-targets -- -D warnings                   CLIPPY_EXIT=0
+Note: no test in the repository constructs SemIdentityClient (LNX-R2-04, still open).
+
+smark-window-runner @ adc5174b4fe42fb3c7c63629fae1ea6aec9af507 (.NET 10, Release x64)
+-------------------------------------------------------------------------------------
+dotnet test (whole solution)    353 total: 352 passed / 1 failed
+  WindowRunner.Core.Tests        89 total   88 passed   1 failed
+  WindowRunner.Sem.Tests         121 total  121 passed
+  WindowRunner.Windows.Tests     143 total  143 passed
+Failing test (pre-existing, outside the identity branch diff):
+  WindowRunner.Core.Tests.SupervisorTimeoutAndJournalTests.JournalFailure_DoesNotAffectExecutionFacts
+    Assert.Equal() Failure: Expected: 2, Actual: 1
+    at WindowRunner.Core.Tests/SupervisorTimeoutAndJournalTests.cs:line 300
+  The same test passes 8/8 when run in isolation (reviewer re-run); the prior
+  Windows review already records it as a baseline race (not attributable to the
+  identity branch).
+GitHub CI for the same commit: run 47538494156 "C# Windows Desktop Agent Spike CI" = success.
+
+Shared fixtures (byte-identical copies, sha256)
+-----------------------------------------------
+runner-identity-crypto-v1.json      01b54f84ac8d5de499d0612f4ed69d9187a9edd8fd3a0f21bae01a00e39af914  (SEM = Linux = Windows)
+runner-identity-v1-fixtures.json    4585a9625182ed5c3452375f6e780db281f60a22f0f92f7deef56426366a7695  (SEM = Linux = Windows)
+runner-data-session-crypto-v1.json  8b133955...                                                       (SEM only; no runner data-channel client exists)

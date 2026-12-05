@@ -1,0 +1,22 @@
+[package]
+name = "r3-sem-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "R3 independent review probe against a REAL sem-server process (reviewer scaffolding; not part of any repository)"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+ed25519-dalek = "2"
+base64 = "0.22"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json"] }
+chrono = "0.4"
+url = "2"
+sem-protocol = { path = "C:/projects/smark-sem/crates/sem-protocol" }
+cognivance-sem-protocol = { path = "C:/projects/smark-sem/sdks/rust/crates/cognivance-sem-protocol", version = "0.1.0" }
+cognivance-sem-sdk = { path = "C:/projects/smark-sem/sdks/rust/crates/cognivance-sem-sdk", version = "0.1.0" }
+
+[workspace]

@@ -1,0 +1,8 @@
+{
+  "assertion_id": "006c6dd3-46a6-4641-9cfb-52a64ea82f5d",
+  "identity_files": [
+    "identity.json"
+  ],
+  "step": "new_process_loads_persisted_identity_and_authenticates_after_sem_restart",
+  "stored_key_version": 2
+}

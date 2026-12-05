@@ -1,0 +1,19 @@
+# CI / PR snapshot captured by the R3 reviewer on 2026-12-05T18:24:23Z (read-only gh queries)
+
+## smark-sem
+baseline: fix/rdc-r1-hardening @ a62e728b2a810165597a652b5e84898d04159b14
+[{"conclusion":"success","createdAt":"2026-12-05T15:52:40Z","databaseId":47538727340,"event":"pull_request","headSha":"a62e728b2a810165597a652b5e84898d04159b14","name":"SEM Protocol Contract Validation","status":"completed"},{"conclusion":"success","createdAt":"2026-12-05T15:52:40Z","databaseId":47538727335,"event":"pull_request","headSha":"a62e728b2a810165597a652b5e84898d04159b14","name":"CI","status":"completed"},{"conclusion":"success","createdAt":"2026-12-05T15:52:38Z","databaseId":47538723408,"event":"push","headSha":"a62e728b2a810165597a652b5e84898d04159b14","name":"CI","status":"completed"}]
+
+### PR #28 (basic fields)
+{"baseRefName":"feat/runner-data-channel-v1","createdAt":"2026-12-05T15:51:36Z","headRefName":"fix/rdc-r1-hardening","headRefOid":"a62e728b2a810165597a652b5e84898d04159b14","isDraft":true,"mergeStateStatus":"CLEAN","mergeable":"MERGEABLE","number":28,"state":"OPEN","title":"fix: Runner Data Channel R2 hardening (R1 #25 + G1 #26 blockers) + Phase-E evidence","url":"https://github.com/luqizheng/smark-sem/pull/28"}
+
+### open PRs
+[{"baseRefName":"feat/runner-data-channel-v1","headRefName":"fix/rdc-r1-hardening","headRefOid":"a62e728b2a810165597a652b5e84898d04159b14","isDraft":true,"number":28,"title":"fix: Runner Data Channel R2 hardening (R1 #25 + G1 #26 blockers) + Phase-E evidence"},{"baseRefName":"main","headRefName":"review/runner-identity-cross-repo-g1-2026-12-05","headRefOid":"deb50745646b2ea1e432c5d10c761fac5518d44a","isDraft":true,"number":26,"title":"review: cross-repository Runner identity G1 review"},{"baseRefName":"feat/runner-data-channel-v1","headRefName":"review/runner-data-channel-v1-r1","headRefOid":"0ee2cae44175ec8c19a7ac53179d0e93cf264400","isDraft":true,"number":25,"title":"review: Runner Data Channel V1 independent source review R1"},{"baseRefName":"docs/runner-data-channel-v1","headRefName":"feat/runner-data-channel-v1","headRefOid":"22a363a923d971adcde70854ae37a0d2041ed050","isDraft":true,"number":24,"title":"feat: Runner Data Channel V1 implementation (sessions/heartbeat/resource/poll/receipt/observation)"},{"baseRefName":"main","headRefName":"docs/runner-data-channel-v1","headRefOid":"d7301648cf0ff621d102daae4af7c7acd8e23063","isDraft":true,"number":23,"title":"docs(protocol): Runner Data Channel V1 draft (HTTP, owner-approved scheme A)"},{"baseRefName":"main","headRefName":"docs/runner-secure-channel-v1-preview-review","headRefOid":"7e011ed824977822351025a5d0c38f625930fcb1","isDraft":true,"number":22,"title":"docs: Runner Secure Channel V1 Preview security design review"},{"baseRefName":"main","headRefName":"docs/runner-secure-channel-v1-design","headRefOid":"9764b9c4e09ccf9ab8206716c59f5994fc90568d","isDraft":true,"number":20,"title":"docs: Runner Secure Channel V1 architecture proposal (SC-01)"},{"baseRefName":"main","headRefName":"docs/multi-computer-single-task-policy","headRefOid":"e6783a8c541759a24e2676f326e20545205bfae1","isDraft":true,"number":9,"title":"docs: define single execution per computer policy"}]
+
+## smark-linux-runner
+baseline: feat/linux-sem-identity-r2 @ 7d90146a6a59dfe15725462db3d51c875b648891
+[{"conclusion":"success","createdAt":"2026-12-05T15:22:08Z","databaseId":47535796118,"event":"push","headSha":"7d90146a6a59dfe15725462db3d51c875b648891","name":"Linux process core","status":"completed"}]
+
+## smark-window-runner
+baseline: feat/windows-sem-identity-r2 @ adc5174b4fe42fb3c7c63629fae1ea6aec9af507
+[{"conclusion":"success","createdAt":"2026-12-05T15:50:16Z","databaseId":47538494156,"event":"push","headSha":"adc5174b4fe42fb3c7c63629fae1ea6aec9af507","name":"C# Windows Desktop Agent Spike CI","status":"completed"}]

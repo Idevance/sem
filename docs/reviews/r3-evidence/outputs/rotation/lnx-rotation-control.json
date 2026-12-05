@@ -1,0 +1,12 @@
+{
+  "enrolled_key_version": 1,
+  "files": [
+    "identity.json"
+  ],
+  "key_version_before_rotation": 1,
+  "local_key_version_after": 2,
+  "reauth_assertion": "0eb9c148-6805-40c1-bf05-bbee33e1ec5a",
+  "rotated_to": 2,
+  "rotation_pending_after": "Enrolled { computer_id: 156e5e94-41ce-47b1-b8aa-104e3069b114, runner_id: 6f5d3a1a-4a9a-4e31-b228-6b4a500136c9, key_version: 2 }",
+  "step": "control_enroll_auth_rotate_reauth"
+}

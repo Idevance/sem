@@ -1,0 +1,20 @@
+{
+ "probe": "claim_release_lock_order",
+ "execution_id": "9fc73848-a038-4e20-ab71-50785e27c871",
+ "delivery_id": "2b4371cf-295e-4370-a0f5-942d753a7050",
+ "release_session_output": [
+  "release: execution locked",
+  "ERROR:  deadlock detected",
+  "DETAIL:  Process 3212 waits for ShareLock on transaction 59603; blocked by process 3213.",
+  "Process 3213 waits for ShareLock on transaction 59602; blocked by process 3212.",
+  "HINT:  See server log for query details.",
+  "CONTEXT:  while updating tuple (0,18) in relation \"execution_delivery\""
+ ],
+ "claim_session_output": [
+  "claim: session revalidated",
+  "claim: delivery locked",
+  "claim: execution bound"
+ ],
+ "deadlock_detected": true,
+ "victim": "release"
+}
