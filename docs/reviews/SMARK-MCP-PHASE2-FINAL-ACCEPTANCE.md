@@ -120,5 +120,6 @@
 - **P0 = 0；阻断性 P1 = 0**（三仓库 R2 审查的全部阻断发现已修复并验证；Windows CI 对 adc5174 提交时 in_progress，此前 HEAD 均 SUCCESS，以 Checks 最终结果为准）。
 - **三端共享身份协议一致**（fixture 字节级一致 + origin/传输策略同集 + 生命周期语义对齐，见 CROSS-REPO-R2）；本轮**零 wire 变更**。
 - **注册/认证/轮换均有真实环境验证**（含跨设备）；**基本数据通道闭环通过**（服务端 + 真 socket 证据）；**撤销正确阻止访问**；**双侧重启恢复正确**。
-- **允许合并：否（自动）——允许进入 R3**：三个 Draft PR 仅供评审；任何合并前须完成 owner 指定的独立复审（R3），并等 Windows CI 对最终 HEAD 收敛。
+- **允许合并：否（自动）——允许进入 R3**：三个修复分支仅供评审；任何合并前须完成 owner 指定的独立复审（R3），并等 Windows CI 对最终 HEAD 收敛。
+- **PR 状态**：smark-sem 已开 [PR #28](https://github.com/luqizheng/smark-sem/pull/28)（Draft，base=#24 分支，栈式）；smark-linux-runner（`feat/linux-sem-identity-r2` → `feat/linux-sem-identity-v1`）与 smark-window-runner（`feat/windows-sem-identity-r2` → `feat/windows-sem-identity-v1`）两个仓库的 PR 创建被会话 token 拒绝（fine-grained PAT 缺这两仓库的 Pull requests 写权限；推送与 CI 均正常）——分支已推送、PR 描述文本见本报告与 CROSS-REPO-R2，由 owner 手工开 PR 或扩权后补开。
 - **允许进入下一阶段：是**——对接任务（Runner 侧 G1-c-4 + daemon/Agent 接线）可基于本报告 §1 的修复基线启动；其范围内的实时联调（heartbeat/poll 真机链路）在该阶段以真实 Runner 客户端补齐。
