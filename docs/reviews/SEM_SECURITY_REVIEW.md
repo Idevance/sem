@@ -3,6 +3,7 @@
 - **审查分支基线：** `feat/runner-data-channel-v1` @ `22a363a923d971adcde70854ae37a0d2041ed050`
   （已核对远端 origin，与任务书基线一致；GitHub Checks：rust SUCCESS、validate-contracts SUCCESS，head_sha 均为 22a363a。）
 - **审查日期：** 2026-12-05
+- **修复状态（Phase C/D）：** 全部 P1/P2 修复已落地（SEM-R2-01..08；迁移 0008、revoke-session CLI、DataDispatchPolicy）。修复 HEAD：`dc3d94b`（分支 `fix/rdc-r1-hardening`）；逐条 FIXED 标记见联合复审 `SMARK-MCP-PHASE2-CROSS-REPO-R2.md`。
 - **审查方式：** 固定 SHA 只读源码审查 + 与协议草案
   `docs/protocol/RUNNER-SEM-DATA-CHANNEL-V1-DRAFT.md`（@ `d730164`）逐条对照。
   复核并吸收前序审查 [PR #25 R1](https://github.com/luqizheng/smark-sem/pull/25) 与
