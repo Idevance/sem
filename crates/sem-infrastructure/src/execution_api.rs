@@ -389,6 +389,16 @@ async fn request_release(
     };
 
     let release_id = Uuid::new_v4();
+    // 数据通道接线：若该执行已有活跃投递，给投递打上 release_requested_at，
+    // Runner 的下一次 poll 会恰好一次地取到该 release 指令
+    //（RUNNER-SEM-DATA-CHANNEL-V1-DRAFT section 8.2）。无投递时为空操作
+    //（unbound release 场景，Runner 从未收到执行）。
+    let _ = sqlx::query(
+        "UPDATE execution_delivery SET release_requested_at = now()          WHERE execution_id = $1 AND release_requested_at IS NULL          AND state IN ('delivered', 'receipt_accepted')",
+    )
+    .bind(execution_id)
+    .execute(&mut *tx)
+    .await;
     sqlx::query(
         "INSERT INTO release_log (release_id, execution_id, disposition) VALUES ($1, $2, $3)",
     )
