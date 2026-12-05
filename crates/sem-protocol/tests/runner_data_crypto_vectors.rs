@@ -5,7 +5,7 @@
 //! production transcript functions and verifies the fixed Ed25519 signature.
 //! Locally generated expectations are forbidden (protocol draft section 14).
 
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Verifier, VerifyingKey};
 use sem_protocol::canonical::canonical_json;
 use sem_protocol::runner_data::{
     data_session_signed_bytes, verify_data_session_shape, DATA_SESSION_AUDIENCE, DATA_SESSION_KIND,
