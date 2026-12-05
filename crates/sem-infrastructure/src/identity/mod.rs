@@ -2,6 +2,7 @@
 //! Identity Key 文件存储、Runner HTTP 通道。
 
 pub mod crypto;
+pub mod data_api;
 pub mod runner_api;
 pub mod service_key;
 pub mod store;
