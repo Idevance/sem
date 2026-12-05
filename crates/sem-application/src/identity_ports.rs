@@ -123,6 +123,8 @@ pub mod audit_actions {
     pub const RUNNER_AUTHENTICATED: &str = "runner.authenticated";
     pub const RUNNER_KEY_ROTATED: &str = "runner.key_rotated";
     pub const RUNNER_KEY_RECOVERED: &str = "runner.key_recovered";
+    /// 数据通道会话签发（0007 扩展 action CHECK；协议草案 §6）。
+    pub const DATA_SESSION_ISSUED: &str = "data_session.issued";
 }
 
 // ---------------------------------------------------------------------------

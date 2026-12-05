@@ -83,6 +83,11 @@ impl PgIdentityTx {
     pub async fn rollback(self) {
         let _ = self.tx.rollback().await;
     }
+
+    /// 事务内裸 SQL 执行器（数据通道在身份事务内写会话行 + 审计）。
+    pub fn inner_tx(&mut self) -> &mut sqlx::PgConnection {
+        &mut self.tx
+    }
 }
 
 #[async_trait]

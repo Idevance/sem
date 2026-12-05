@@ -43,6 +43,12 @@ const HEADER_RUNNER_SESSION: &str = "x-sem-runner-session";
 const DATA_SESSION_TTL_SECONDS: i64 = 600;
 /// 长轮询的内部重查间隔。
 const POLL_RECHECK_INTERVAL: Duration = Duration::from_millis(300);
+/// 心跳新鲜度阈值：last_beat_at 落后超过该窗口即失去派发资格（协议草案
+/// §7 默认 suspect_after=45s；§14.2 列为 wire-freeze 前 owner 确认项，本值
+/// 可随冻结调整，形状不变）。suspect/stale 带与资源新鲜度暂不参与资格
+/// （suspect 的 capacity 规则与资源 TTL 均为 §14.2 未决项），一律 fail-closed：
+/// 无心跳 = 无新任务；已有投递与 release 交接不受影响（§4.1 只影响派发资格）。
+const LIVENESS_HEALTHY_WINDOW_SECONDS: i64 = 45;
 
 /// gate 校验会话后放入 extensions 的凭证；handler 只从这里取。
 #[derive(Debug, Clone)]
@@ -112,16 +118,28 @@ async fn require_data_session(
         );
     };
     let now = chrono::Utc::now();
-    let row = sqlx::query_as::<_, (Uuid, Uuid, Uuid, i64, chrono::DateTime<chrono::Utc>, bool)>(
+    let row = sqlx::query_as::<
+        _,
+        (
+            Uuid,
+            Uuid,
+            Uuid,
+            i64,
+            chrono::DateTime<chrono::Utc>,
+            bool,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ),
+    >(
         "SELECT s.session_id, s.runner_id, s.computer_id, s.key_version, s.expires_at, \
-         (r.status = 'active') \
+         (r.status = 'active'), s.revoked_at \
          FROM runner_data_session s JOIN runner r ON r.runner_id = s.runner_id \
          WHERE s.session_id = $1",
     )
     .bind(session_id)
     .fetch_optional(&state.pool)
     .await;
-    let Ok(Some((sid, runner_id, computer_id, key_version, expires_at, runner_active))) = row
+    let Ok(Some((sid, runner_id, computer_id, key_version, expires_at, runner_active, revoked_at))) =
+        row
     else {
         return data_error(
             StatusCode::UNAUTHORIZED,
@@ -134,6 +152,15 @@ async fn require_data_session(
             StatusCode::FORBIDDEN,
             rd_code::SESSION_REVOKED,
             "runner registration is not active",
+        );
+    }
+    // 撤销即失效：revoked_at 一经置位（轮换事务/管理撤销），任何后续使用
+    // 都拒绝且不可恢复（协议 §5/§6.2，fail-closed）。
+    if revoked_at.is_some() {
+        return data_error(
+            StatusCode::FORBIDDEN,
+            rd_code::SESSION_REVOKED,
+            "data-channel session has been revoked",
         );
     }
     // key_version 绑定：轮换提交后旧会话立即失效（协议 §2/§6.2）。
@@ -235,10 +262,13 @@ async fn session_endpoint(
 
     // 会话行（幂等锚点 request_id + payload hash）。挑战已消费；若此刻
     // 失败，Runner 用同 request_id 重试会走"新挑战 + 同锚点"路径（协议 §8）。
-    let mut tx = match state.pool.begin().await {
+    // 同一事务内写追加式审计（生命周期审计起点；撤销经轮换/管理路径，
+    // 其事件由对应动作记录）。
+    let mut tx = match PgIdentityTx::begin(&state.pool).await {
         Ok(tx) => tx,
         Err(_) => return storage_failed(),
     };
+    let transport = super::runner_api::transport_mode(state.mode);
     let insert = sqlx::query_scalar::<_, bool>(
         "INSERT INTO runner_data_session          (session_id, runner_id, computer_id, key_version, issued_at, expires_at,           transport, request_id, payload_hash)          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)          ON CONFLICT (request_id) DO NOTHING RETURNING true",
     )
@@ -248,21 +278,41 @@ async fn session_endpoint(
     .bind(draft.key_version as i64)
     .bind(draft.issued_at)
     .bind(draft.expires_at)
-    .bind(super::runner_api::transport_mode(state.mode))
+    .bind(transport)
     .bind(envelope.request_id)
     .bind(payload_hash.as_slice())
-    .fetch_optional(&mut *tx)
+    .fetch_optional(tx.inner_tx())
     .await;
     if let Ok(None) = insert {
-        tx.rollback().await.ok();
+        tx.rollback().await;
         return data_error(
             StatusCode::CONFLICT,
             "PAYLOAD_CONFLICT",
             "replayed request id carries a different payload",
         );
     }
-    if insert.is_err() {
-        tx.rollback().await.ok();
+    if let Err(err) = insert {
+        tracing::error!(error = %err, "data session insert failed");
+        tx.rollback().await;
+        return storage_failed();
+    }
+    let audit_row = sem_application::identity_ports::AuditEventRow {
+        event_id: ports.ids.new_id(),
+        occurred_at: draft.issued_at,
+        action: sem_application::identity_ports::audit_actions::DATA_SESSION_ISSUED,
+        computer_id: Some(draft.computer_id),
+        runner_id: Some(draft.runner_id),
+        enrollment_code_id: None,
+        key_version: Some(draft.key_version),
+        operator: None,
+        detail: serde_json::json!({
+            "session_id": draft.session_id,
+            "transport": transport,
+        }),
+    };
+    if let Err(err) = tx.audit_insert(audit_row).await {
+        tracing::error!(error = %err, "data session audit insert failed");
+        tx.rollback().await;
         return storage_failed();
     }
     if let Err(err) = tx.commit().await {
@@ -598,6 +648,12 @@ async fn claim_once(
     session: &VerifiedDataSession,
 ) -> Result<Option<ExecutionPollResult>, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    // 派发资格谓词（协议 §8.2/§12 的非未决部分）：runner 处于 admission
+    // accepting 且未 draining，且心跳新鲜（liveness healthy 带）。谓词只过滤
+    // 新 claim，不放行任何跨 runner 数据；release 交接不受此谓词约束——
+    // draining 的 runner 也必须被告知停止（§4.1：资格只影响新派发）。
+    let liveness_floor =
+        chrono::Utc::now() - chrono::Duration::seconds(LIVENESS_HEALTHY_WINDOW_SECONDS);
     let delivery = sqlx::query_as::<
         _,
         (
@@ -612,13 +668,16 @@ async fn claim_once(
         ),
     >(
         "UPDATE execution_delivery SET state = 'delivered', delivered_at = now() \
-         WHERE delivery_id = (SELECT delivery_id FROM execution_delivery \
-         WHERE runner_id = $1 AND state = 'queued' \
-         ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED) \
+         WHERE delivery_id = (SELECT d.delivery_id FROM execution_delivery d \
+         JOIN runner_heartbeat_state h ON h.runner_id = d.runner_id \
+         WHERE d.runner_id = $1 AND d.state = 'queued' \
+         AND h.accepting_work AND NOT h.draining AND h.last_beat_at > $2 \
+         ORDER BY d.created_at LIMIT 1 FOR UPDATE SKIP LOCKED) \
          RETURNING delivery_id, execution_id, binding_epoch, harness_profile, \
          prompt_content_type, prompt_body, correlation_id, created_at",
     )
     .bind(session.runner_id)
+    .bind(liveness_floor)
     .fetch_optional(&mut *tx)
     .await?;
     let releases = sqlx::query_as::<_, (Uuid, i64)>(
