@@ -27,3 +27,12 @@
    混入 SEM 1.x / V1.0 的实现或合并队列，其安全设计审查（SC-01）单独进行。
 
 <!-- 后续规则按序号追加到这里 -->
+
+
+3. **SEM 只管理执行基础设施，不实现或替代专业 AI Agent。**
+   SEM 的职责是 Runner/Computer 身份与生命周期、基础设施调度、执行绑定、消息投递、会话/运行时协调、资源预留及基础设施观察。SEM 不实现自己的编码 Agent、架构设计 Agent、技术研究 Agent、Agent Reasoning、Task Planner/Decomposer 或业务工作流；不得复制 Codex、Trae、Claude Code、DSH、OpenCode 等成熟工具的专业执行能力。
+   - 业务 Task、需求分析与拆解、Task 类型/验收契约、审批、业务状态、成果接受及知识归档由 AI-PM 权威管理。
+   - SEM 只传递和管理执行消息及运行时事实，不解释任务正文、不决定专业工作方法、不读取或写入 AI-PM/知识服务数据库，也不把业务 Task 状态镜像为 SEM 权威状态。
+   - Runner 按 SEM 契约执行基础设施命令，并在本机启动/监督外部成熟 Agent 工具；Agent 自行通过 smark-mcp 获取 AI-PM 授权的任务上下文并提交进度与成果。SEM 不代替 Agent 调用业务 MCP，也不提供业务 Task API。
+   - 任务可以是编码、架构设计、技术领域调查/比较/讨论、测试验证、审查或文档研究；这些是 AI-PM 的业务 Task 类型，不是 SEM 内部 Agent 类型。SEM 对任务内容保持不透明。
+   - 外部 Agent 提交的结果由 AI-PM 分类为附件/交付物、KB、Product Cognition、Project Cognition 或其他正式业务对象；SEM 只处理自身契约范围内的投递/运行时观察，不决定知识权威性或发布状态。
