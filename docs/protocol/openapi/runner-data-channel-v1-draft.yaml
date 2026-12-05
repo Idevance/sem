@@ -1,0 +1,391 @@
+openapi: 3.1.0
+info:
+  title: SEM Runner Data Channel V1 (Draft)
+  version: 1.0.0-draft
+  description: >
+    Six endpoints on top of the Runner identity channel. Status: DRAFT, not
+    wire-frozen; transport risk recorded in RUNNER-SEM-DATA-CHANNEL-V1-DRAFT.md
+    section 3 (internal-http is plaintext; not transport security). Session
+    model: PoP (purpose=data_session) issues a key-version-bound server-side
+    session; rotation revokes old-version sessions.
+servers:
+  - url: /internal/runner/v1
+paths:
+  /data/sessions:
+    post:
+      summary: Issue a data-channel session (PoP)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DataSessionRequest'
+      responses:
+        '201':
+          description: session created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DataSessionResult'
+        '200':
+          description: idempotent replay of the same request_id + payload
+        '400':
+          $ref: '#/components/responses/ProtocolError'
+        '401':
+          $ref: '#/components/responses/ProtocolError'
+        '404':
+          $ref: '#/components/responses/ProtocolError'
+        '410':
+          $ref: '#/components/responses/ProtocolError'
+        '412':
+          $ref: '#/components/responses/ProtocolError'
+  /data/heartbeats:
+    post:
+      summary: Application heartbeat (liveness; never process-exit evidence)
+      parameters:
+        - $ref: '#/components/parameters/SessionHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HeartbeatRequest'
+      responses:
+        '200':
+          description: heartbeat recorded (server clock received_at)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HeartbeatResult'
+        '401':
+          $ref: '#/components/responses/ProtocolError'
+        '403':
+          $ref: '#/components/responses/ProtocolError'
+        '410':
+          $ref: '#/components/responses/ProtocolError'
+  /data/resource-reports:
+    post:
+      summary: Resource snapshot (Field semantics; staleness blocks dispatch only)
+      parameters:
+        - $ref: '#/components/parameters/SessionHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResourceReportRequest'
+      responses:
+        '201':
+          description: report stored
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResourceReportResult'
+        '401':
+          $ref: '#/components/responses/ProtocolError'
+  /data/executions/poll:
+    post:
+      summary: Claim deliveries and release instructions (long-poll)
+      parameters:
+        - $ref: '#/components/parameters/SessionHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExecutionPollRequest'
+      responses:
+        '200':
+          description: deliveries claimed atomically (queued->delivered) and releases handed out exactly once; empty arrays when idle
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecutionPollResult'
+        '400':
+          $ref: '#/components/responses/ProtocolError'
+        '401':
+          $ref: '#/components/responses/ProtocolError'
+  /data/executions/receipts:
+    post:
+      summary: Durable delivery receipt (accepted -> duplicate replay)
+      parameters:
+        - $ref: '#/components/parameters/SessionHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeliveryReceiptRequest'
+      responses:
+        '200':
+          description: receipt accepted or duplicate
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeliveryReceiptResult'
+        '404':
+          $ref: '#/components/responses/ProtocolError'
+        '409':
+          $ref: '#/components/responses/ProtocolError'
+  /data/executions/observations:
+    post:
+      summary: Runner process facts (started/exited/uncertain; append-only; idempotent)
+      parameters:
+        - $ref: '#/components/parameters/SessionHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExecutionObservationRequest'
+      responses:
+        '201':
+          description: observation accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecutionObservationResult'
+        '200':
+          description: duplicate observation_id with identical payload
+        '400':
+          $ref: '#/components/responses/ProtocolError'
+        '404':
+          $ref: '#/components/responses/ProtocolError'
+        '409':
+          description: OBSERVATION_CONFLICT (same id, different payload)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProtocolErrorEnvelope'
+        '412':
+          $ref: '#/components/responses/ProtocolError'
+components:
+  parameters:
+    SessionHeader:
+      name: x-sem-runner-session
+      in: header
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: session_id from /data/sessions; exactly one value. Unknown 401, revoked 403, expired 410.
+  responses:
+    ProtocolError:
+      description: protocol error envelope (branch on status + error.code)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ProtocolErrorEnvelope'
+  schemas:
+    ProtocolErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        message_id: { type: [string, 'null'], format: uuid }
+        in_reply_to: { type: [string, 'null'], format: uuid }
+        error:
+          type: object
+          required: [code, class, retryable, detail]
+          properties:
+            code:
+              type: string
+              enum: [SESSION_UNKNOWN, SESSION_EXPIRED, SESSION_REVOKED, DELIVERY_UNKNOWN,
+                     DELIVERY_ALREADY_TERMINAL, OBSERVATION_CONFLICT, COMPUTER_SLOT_OCCUPIED,
+                     POLL_WAIT_INVALID, PAYLOAD_INVALID, VERSION_UNSUPPORTED, SIGNATURE_INVALID,
+                     CHALLENGE_PURPOSE_MISMATCH, CHALLENGE_UNKNOWN, CHALLENGE_EXPIRED,
+                     CHALLENGE_ALREADY_USED, STALE_KEY_VERSION, STALE_BINDING_EPOCH,
+                     RUNNER_UNKNOWN, RUNNER_NOT_ACTIVE, RUNNER_CHANNEL_DISABLED,
+                     TRUSTED_INGRESS_REQUIRED, AUTHORITY_MISMATCH, AUTHORITY_NOT_CONFIGURED,
+                     INTERNAL_STORAGE_FAILED]
+            class: { type: string, enum: [protocol, conflict, transient] }
+            retryable: { type: boolean }
+            retry_after_ms: { type: [integer, 'null'] }
+            detail: { type: string }
+    DataSessionRequest:
+      type: object
+      additionalProperties: false
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type: { const: runner.data.session }
+        schema_version: { const: 1 }
+        request_id: { type: string, format: uuid }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [computer_id, challenge_id, nonce, signature]
+          properties:
+            computer_id: { type: string, format: uuid }
+            challenge_id: { type: string, format: uuid }
+            nonce: { type: string, contentEncoding: base64url }
+            signature: { type: string, description: standard Base64 Ed25519 over the data_session proof transcript }
+    DataSessionResult:
+      type: object
+      required: [session_id, computer_id, runner_id, key_version, issued_at, expires_at, session_canonical, sem_service]
+      properties:
+        session_id: { type: string, format: uuid }
+        computer_id: { type: string, format: uuid }
+        runner_id: { type: string, format: uuid }
+        key_version: { type: integer, minimum: 1 }
+        issued_at: { type: integer, description: unix seconds }
+        expires_at: { type: integer, description: unix seconds; TTL 600s in V1 }
+        session_canonical: { type: string, description: exact JCS of the data_channel_session transcript }
+        sem_service:
+          type: object
+          required: [key_id, signature]
+          properties:
+            key_id: { type: string }
+            signature: { type: string }
+    HeartbeatRequest:
+      type: object
+      additionalProperties: false
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type: { const: runner.data.heartbeat }
+        schema_version: { const: 1 }
+        request_id: { type: string, format: uuid }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [supervisor_state, accepting_work, active_execution_count]
+          properties:
+            supervisor_state: { type: string, enum: [healthy, degraded, failed, unknown] }
+            accepting_work: { type: boolean }
+            draining: { type: boolean }
+            active_execution_count: { type: integer, minimum: 0 }
+            boot_id: { type: [string, 'null'], format: uuid }
+            runner_monotonic_uptime_ms: { type: [integer, 'null'] }
+    HeartbeatResult:
+      type: object
+      required: [received_at, session_expires_at]
+      properties:
+        received_at: { type: integer, description: server clock unix seconds }
+        session_expires_at: { type: integer }
+    ResourceReportRequest:
+      type: object
+      additionalProperties: false
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type: { const: runner.data.resource_report }
+        schema_version: { const: 1 }
+        request_id: { type: string, format: uuid }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [sampled_at]
+          properties:
+            sampled_at: { type: integer, description: runner clock unix seconds (recorded only) }
+            cpu: { type: object }
+            memory: { type: object }
+            disks: { type: array }
+            runner_load: { type: object }
+    ResourceReportResult:
+      type: object
+      required: [resource_report_id, received_at]
+      properties:
+        resource_report_id: { type: string, format: uuid }
+        received_at: { type: integer }
+    ExecutionPollRequest:
+      type: object
+      additionalProperties: false
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type: { const: runner.data.execution_poll }
+        schema_version: { const: 1 }
+        request_id: { type: string, format: uuid }
+        payload:
+          type: object
+          additionalProperties: false
+          properties:
+            wait_ms: { type: integer, minimum: 0, maximum: 30000, default: 0 }
+    ExecutionPollResult:
+      type: object
+      required: [deliveries, releases]
+      properties:
+        deliveries:
+          type: array
+          items:
+            type: object
+            required: [delivery_id, execution_id, binding_epoch, harness_profile, prompt, created_at]
+            properties:
+              delivery_id: { type: string, format: uuid }
+              execution_id: { type: string, format: uuid }
+              binding_epoch: { type: integer, minimum: 1 }
+              harness_profile: { type: string }
+              prompt:
+                type: object
+                required: [content_type, body]
+                properties:
+                  content_type: { type: string }
+                  body: { type: string, description: opaque; SEM does not interpret }
+              correlation_id: { type: [string, 'null'], format: uuid }
+              created_at: { type: string, format: date-time }
+        releases:
+          type: array
+          items:
+            type: object
+            required: [execution_id, binding_epoch, release_id]
+            properties:
+              execution_id: { type: string, format: uuid }
+              binding_epoch: { type: integer, minimum: 1 }
+              release_id: { type: string, format: uuid }
+    DeliveryReceiptRequest:
+      type: object
+      additionalProperties: false
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type: { const: runner.data.execution_receipt }
+        schema_version: { const: 1 }
+        request_id: { type: string, format: uuid }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [delivery_id]
+          properties:
+            delivery_id: { type: string, format: uuid }
+    DeliveryReceiptResult:
+      type: object
+      required: [delivery_id, receipt]
+      properties:
+        delivery_id: { type: string, format: uuid }
+        receipt: { type: string, enum: [accepted, duplicate] }
+    ExecutionObservationRequest:
+      type: object
+      additionalProperties: false
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type: { const: runner.data.execution_observation }
+        schema_version: { const: 1 }
+        request_id: { type: string, format: uuid }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [observation_id, delivery_id, execution_id, binding_epoch, observation_type, observed_at]
+          properties:
+            observation_id: { type: string, format: uuid, description: runner-generated; idempotency anchor }
+            delivery_id: { type: string, format: uuid }
+            execution_id: { type: string, format: uuid }
+            binding_epoch: { type: integer, minimum: 1 }
+            observation_type: { type: string, enum: [started, exited, uncertain] }
+            observed_at: { type: integer, description: runner clock unix seconds (SEM also records received_at) }
+            exit:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [kind, code]
+                  properties: { kind: { const: code }, code: { type: integer } }
+                - type: object
+                  additionalProperties: false
+                  required: [kind, signal]
+                  properties: { kind: { const: signal }, signal: { type: integer } }
+                - type: object
+                  additionalProperties: false
+                  required: [kind]
+                  properties: { kind: { const: unknown } }
+            process_identity: { type: object }
+            reason: { type: string }
+    ExecutionObservationResult:
+      type: object
+      required: [observation_id, disposition]
+      properties:
+        observation_id: { type: string, format: uuid }
+        disposition: { type: string, enum: [accepted, duplicate] }
