@@ -73,6 +73,7 @@ pub enum KeyStatus {
 pub enum ChallengePurpose {
     Authenticate,
     KeyRotation,
+    DataSession,
 }
 
 impl ChallengePurpose {
@@ -80,6 +81,7 @@ impl ChallengePurpose {
         match self {
             ChallengePurpose::Authenticate => "authenticate",
             ChallengePurpose::KeyRotation => "key_rotation",
+            ChallengePurpose::DataSession => "data_session",
         }
     }
 
@@ -87,6 +89,7 @@ impl ChallengePurpose {
         match value {
             "authenticate" => Ok(ChallengePurpose::Authenticate),
             "key_rotation" => Ok(ChallengePurpose::KeyRotation),
+            "data_session" => Ok(ChallengePurpose::DataSession),
             _ => Err(IdentityError::ChallengePurposeMismatch),
         }
     }

@@ -398,6 +398,7 @@ async fn challenge_endpoint(
         purpose: match envelope.payload.purpose {
             ChallengePurpose::Authenticate => sem_domain::ChallengePurpose::Authenticate,
             ChallengePurpose::KeyRotation => sem_domain::ChallengePurpose::KeyRotation,
+            ChallengePurpose::DataSession => sem_domain::ChallengePurpose::DataSession,
         },
         authority,
     };

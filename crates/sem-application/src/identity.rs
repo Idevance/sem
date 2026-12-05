@@ -494,6 +494,7 @@ fn envelope_from_row(row: &ChallengeRow) -> Result<ChallengeEnvelope, IdentityEr
         purpose: match row.purpose {
             ChallengePurpose::Authenticate => sem_protocol::ChallengePurpose::Authenticate,
             ChallengePurpose::KeyRotation => sem_protocol::ChallengePurpose::KeyRotation,
+            ChallengePurpose::DataSession => sem_protocol::ChallengePurpose::DataSession,
         },
         computer_id: row.computer_id,
         runner_id: row.runner_id,
@@ -534,6 +535,7 @@ pub async fn issue_challenge(
         purpose: match cmd.purpose {
             ChallengePurpose::Authenticate => sem_protocol::ChallengePurpose::Authenticate,
             ChallengePurpose::KeyRotation => sem_protocol::ChallengePurpose::KeyRotation,
+            ChallengePurpose::DataSession => sem_protocol::ChallengePurpose::DataSession,
         },
         computer_id: cmd.computer_id,
         runner_id: runner.runner_id,

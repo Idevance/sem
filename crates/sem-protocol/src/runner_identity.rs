@@ -89,6 +89,10 @@ pub struct RunnerRequestEnvelope<T> {
 pub enum ChallengePurpose {
     Authenticate,
     KeyRotation,
+    /// Data Channel V1（RUNNER-SEM-DATA-CHANNEL-V1-DRAFT §6）：签发
+    /// 数据通道会话用的 PoP purpose；transcript 与 authenticate 同构，
+    /// 仅 purpose 值不同（domain separation 由值承载）。
+    DataSession,
 }
 
 impl From<ChallengePurpose> for sem_domain::ChallengePurpose {
@@ -96,6 +100,7 @@ impl From<ChallengePurpose> for sem_domain::ChallengePurpose {
         match value {
             ChallengePurpose::Authenticate => sem_domain::ChallengePurpose::Authenticate,
             ChallengePurpose::KeyRotation => sem_domain::ChallengePurpose::KeyRotation,
+            ChallengePurpose::DataSession => sem_domain::ChallengePurpose::DataSession,
         }
     }
 }

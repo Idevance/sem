@@ -7,6 +7,7 @@
 
 pub mod authority;
 pub mod canonical;
+pub mod runner_data;
 pub mod runner_identity;
 
 pub use authority::{AuthorityError, CanonicalAuthority};
