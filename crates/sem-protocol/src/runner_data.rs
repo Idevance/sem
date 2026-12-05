@@ -95,7 +95,12 @@ pub fn data_session_signed_bytes(
     use crate::canonical::canonical_json;
     use crate::runner_identity::ASSERTION_DOMAIN_PREFIX;
     let canonical = canonical_json(&data_session_transcript(
-        session_id, computer_id, runner_id, key_version, issued_at, expires_at,
+        session_id,
+        computer_id,
+        runner_id,
+        key_version,
+        issued_at,
+        expires_at,
     ))?;
     let mut bytes = ASSERTION_DOMAIN_PREFIX.as_bytes().to_vec();
     bytes.extend_from_slice(&canonical);
@@ -354,7 +359,8 @@ mod tests {
         assert_eq!(code, serde_json::json!({"kind": "code", "code": 7}));
         let unknown = serde_json::to_value(ExitStatus::Unknown).unwrap();
         assert_eq!(unknown, serde_json::json!({"kind": "unknown"}));
-        let parsed: ExitStatus = serde_json::from_value(serde_json::json!({"kind": "signal", "signal": 15})).unwrap();
+        let parsed: ExitStatus =
+            serde_json::from_value(serde_json::json!({"kind": "signal", "signal": 15})).unwrap();
         assert_eq!(parsed, ExitStatus::Signal { signal: 15 });
     }
 
@@ -363,8 +369,8 @@ mod tests {
         let sid = Uuid::new_v4();
         let cid = Uuid::new_v4();
         let rid = Uuid::new_v4();
-        let canonical = serde_json::to_string(&data_session_transcript(sid, cid, rid, 2, 100, 700))
-            .unwrap();
+        let canonical =
+            serde_json::to_string(&data_session_transcript(sid, cid, rid, 2, 100, 700)).unwrap();
         let (parsed_sid, issued, expires) =
             verify_data_session_shape(&canonical, (cid, rid, 2)).unwrap();
         assert_eq!(parsed_sid, sid);
@@ -372,11 +378,7 @@ mod tests {
         // 键集合漂移 fail-closed。
         let mut drifted: serde_json::Value = serde_json::from_str(&canonical).unwrap();
         drifted["extra"] = serde_json::json!(1);
-        assert!(verify_data_session_shape(
-            &drifted.to_string(),
-            (cid, rid, 2)
-        )
-        .is_err());
+        assert!(verify_data_session_shape(&drifted.to_string(), (cid, rid, 2)).is_err());
         assert!(verify_data_session_shape(&canonical, (cid, rid, 3)).is_err());
     }
 
@@ -397,5 +399,4 @@ mod tests {
         let parsed: ExecutionObservationPayload = serde_json::from_value(obs).unwrap();
         assert_eq!(parsed.exit, Some(ExitStatus::Unknown));
     }
-
 }
