@@ -135,6 +135,8 @@ pub fn router(state: Arc<RunnerChannelState>) -> Router {
             &format!("{RUNNER_API_PREFIX}/keys/rotations"),
             post(rotation_endpoint),
         )
+        // Data Channel V1：同一 gate（mode/authority）之下，另有会话层。
+        .merge(super::data_api::data_routes(state.clone()))
         .layer(middleware::from_fn_with_state(state.clone(), gate))
         .with_state(state)
 }
@@ -246,7 +248,7 @@ fn authority_mismatch(detail: &'static str) -> Response {
     )
 }
 
-fn transport_mode(mode: ChannelMode) -> &'static str {
+pub(crate) fn transport_mode(mode: ChannelMode) -> &'static str {
     match mode {
         ChannelMode::Https => TRANSPORT_HTTPS,
         _ => TRANSPORT_INTERNAL_HTTP,
@@ -697,7 +699,7 @@ fn map_identity_error(err: IdentityError) -> Response {
     error_response(status, code, class, &detail)
 }
 
-fn error_response(
+pub(crate) fn error_response(
     status: StatusCode,
     code: &str,
     class: ProtocolErrorClass,
