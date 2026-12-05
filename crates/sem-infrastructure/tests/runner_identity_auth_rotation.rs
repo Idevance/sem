@@ -65,6 +65,7 @@ fn runner_router_with_authority(
         authority: Some(CanonicalAuthority::parse(authority).expect("canonical authority")),
         ports: Arc::new(test_ports(key)),
         pool,
+        dispatch: Default::default(),
     };
     sem_infrastructure::identity::router(Arc::new(state))
 }

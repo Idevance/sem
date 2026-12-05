@@ -8,8 +8,8 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sem_application::identity_ports::{
-    AuditEventRow, ChallengeRow, ComputerRow, EnrollmentRow, IdempotentRedeemRow,
-    IdempotentRotationRow, IdentityTx, KeyRow, RunnerRow,
+    AuditEventRow, ChallengeRow, ComputerRow, DataSessionAdminRow, EnrollmentRow,
+    IdempotentRedeemRow, IdempotentRotationRow, IdentityTx, KeyRow, RunnerRow,
 };
 use sem_domain::{ChallengePurpose, ComputerStatus, IdentityError, KeyStatus, RunnerStatus};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -693,6 +693,44 @@ impl IdentityTx for PgIdentityTx {
                 "request id already used".into(),
             ));
         }
+        Ok(())
+    }
+
+    async fn data_session_lock(
+        &mut self,
+        session_id: Uuid,
+    ) -> Result<Option<DataSessionAdminRow>, IdentityError> {
+        let row = sqlx::query_as::<_, (Uuid, Uuid, Option<DateTime<Utc>>)>(
+            "SELECT session_id, runner_id, revoked_at FROM runner_data_session \
+             WHERE session_id = $1 FOR UPDATE",
+        )
+        .bind(session_id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(|e| map_err("data_session_lock", e))?;
+        Ok(
+            row.map(|(session_id, runner_id, revoked_at)| DataSessionAdminRow {
+                session_id,
+                runner_id,
+                revoked_at,
+            }),
+        )
+    }
+
+    async fn data_session_set_revoked(
+        &mut self,
+        session_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<(), IdentityError> {
+        sqlx::query(
+            "UPDATE runner_data_session SET revoked_at = $2 \
+             WHERE session_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(session_id)
+        .bind(now)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(|e| map_err("data_session_set_revoked", e))?;
         Ok(())
     }
 
