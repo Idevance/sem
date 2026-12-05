@@ -320,18 +320,26 @@ impl ServiceIdentityKey {
 }
 
 fn temp_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // 时钟粒度在部分平台（含 CI 容器）远粗于线程调度：同进程内多个并发
+    // 首次初始化可能取到同一 nanos，产生同名临时文件，使 create_new 的
+    // 输家拿到 AlreadyExists 而非"目标已存在走加载"的预期路径。进程内
+    // 单调序号保证每个调用的临时名互不相同。
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
     let pid = std::process::id();
     let file_name = format!(
-        "{}.tmp-{}-{}",
+        "{}.tmp-{}-{}-{}",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("sem-service-key"),
         pid,
-        nanos
+        nanos,
+        seq
     );
     match path.parent() {
         Some(parent) => parent.join(file_name),
