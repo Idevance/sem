@@ -67,6 +67,8 @@ pub enum IdentityError {
     SemRotationExpired,
     #[error("SEM key rotation notice is closed")]
     SemRotationClosed,
+    #[error("SEM service signer key id does not match the requested old key id")]
+    ServiceKeyMismatch,
     #[error("enrollment ttl out of configured bounds")]
     TtlOutOfBounds,
     #[error("runner metadata too large")]
