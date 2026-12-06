@@ -53,6 +53,20 @@ pub enum IdentityError {
         seconds_ago_secs: i64,
         quiesce_secs: i64,
     },
+    #[error("rotation credential unknown, malformed, or not bound to this rotation request")]
+    RotationCredentialInvalid,
+    #[error("rotation credential expired")]
+    RotationCredentialExpired,
+    #[error("rotation credential already consumed")]
+    RotationCredentialConsumed,
+    #[error("rotation credential superseded by a re-issued credential for the same request")]
+    RotationCredentialSuperseded,
+    #[error("SEM key rotation notice unknown to SEM")]
+    SemRotationUnknown,
+    #[error("SEM key rotation notice expired")]
+    SemRotationExpired,
+    #[error("SEM key rotation notice is closed")]
+    SemRotationClosed,
     #[error("enrollment ttl out of configured bounds")]
     TtlOutOfBounds,
     #[error("runner metadata too large")]

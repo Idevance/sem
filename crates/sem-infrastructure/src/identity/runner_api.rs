@@ -36,7 +36,8 @@ use axum::routing::post;
 use axum::{Json, Router};
 use cognivance_sem_protocol::{ProtocolError, ProtocolErrorClass, ProtocolErrorEnvelope};
 use sem_application::identity::{
-    issue_challenge, redeem, rotate_key, verify_authentication, ChallengeCommand, RedeemCommand,
+    accept_sem_key_rotation, issue_challenge, issue_rotation_credential, redeem, rotate_key,
+    verify_authentication, AcceptSemKeyRotationCommand, ChallengeCommand, RedeemCommand,
     RotateCommand, VerifyCommand,
 };
 use sem_application::identity_ports::IdentityPorts;
@@ -44,8 +45,10 @@ use sem_domain::IdentityError;
 use sem_protocol::{
     error_codes, AuthChallengePayload, AuthVerifyPayload, AuthVerifyResult, CanonicalAuthority,
     ChallengePurpose, EnrollmentRedeemPayload, EnrollmentRedeemResult, KeyRotationPayload,
-    KeyRotationResult, RunnerRequestEnvelope, MT_AUTH_CHALLENGE, MT_AUTH_VERIFY,
-    MT_ENROLLMENT_REDEEM, MT_KEY_ROTATION, RUNNER_SCHEMA_VERSION,
+    KeyRotationRequestPayload, KeyRotationRequestResult, KeyRotationResult, RunnerRequestEnvelope,
+    SemKeyRotationAckPayload, SemKeyRotationAckResult, MT_AUTH_CHALLENGE, MT_AUTH_VERIFY,
+    MT_ENROLLMENT_REDEEM, MT_KEY_ROTATION, MT_KEY_ROTATION_REQUEST, MT_SEM_KEY_ROTATION_ACK,
+    RUNNER_SCHEMA_VERSION,
 };
 use serde::de::DeserializeOwned;
 use sqlx::PgPool;
@@ -134,6 +137,14 @@ pub fn router(state: Arc<RunnerChannelState>) -> Router {
         .route(
             &format!("{RUNNER_API_PREFIX}/keys/rotations"),
             post(rotation_endpoint),
+        )
+        .route(
+            &format!("{RUNNER_API_PREFIX}/keys/rotation-requests"),
+            post(rotation_request_endpoint),
+        )
+        .route(
+            &format!("{RUNNER_API_PREFIX}/keys/sem-rotation-acks"),
+            post(sem_rotation_ack_endpoint),
         )
         .layer(middleware::from_fn_with_state(state.clone(), gate))
         .with_state(state)
@@ -494,6 +505,7 @@ async fn rotation_endpoint(
         new_key_version: envelope.payload.new_key_version,
         signature: signature.to_vec(),
         authority,
+        rotation_credential: envelope.payload.rotation_credential,
     };
 
     let mut tx = match PgIdentityTx::begin(&state.pool).await {
@@ -524,6 +536,138 @@ async fn rotation_endpoint(
             runner_id: outcome.runner_id,
             key_version: outcome.new_key_version,
             rotated_at: outcome.rotated_at,
+            replay: outcome.replay,
+        }),
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// POST /keys/rotation-requests（换钥凭证签发：旧钥签名授权，不切换公钥）
+// ---------------------------------------------------------------------------
+
+async fn rotation_request_endpoint(
+    State(state): State<Arc<RunnerChannelState>>,
+    Extension(verified_authority): Extension<VerifiedAuthority>,
+    body: Bytes,
+) -> Response {
+    let authority = verified_authority.authority().to_string();
+    let envelope = match parse_envelope::<KeyRotationRequestPayload>(&body, MT_KEY_ROTATION_REQUEST)
+    {
+        Ok(envelope) => envelope,
+        Err(err) => return envelope_parse_error_response(err),
+    };
+    let new_public_key = match decode_key_32(&envelope.payload.new_public_key) {
+        Ok(key) => key,
+        Err(err) => return map_identity_error(err),
+    };
+    let signature = match decode_signature_64(&envelope.payload.signature) {
+        Ok(signature) => signature,
+        Err(err) => return map_identity_error(err),
+    };
+    let cmd = sem_application::identity::IssueRotationCredentialCommand {
+        request_id: envelope.request_id,
+        computer_id: envelope.payload.computer_id,
+        challenge_id: envelope.payload.challenge_id,
+        nonce: envelope.payload.nonce,
+        runner_id: envelope.payload.runner_id,
+        current_key_version: envelope.payload.current_key_version,
+        new_public_key: new_public_key.to_vec(),
+        new_key_version: envelope.payload.new_key_version,
+        signature: signature.to_vec(),
+        authority,
+    };
+
+    let mut tx = match PgIdentityTx::begin(&state.pool).await {
+        Ok(tx) => tx,
+        Err(err) => return map_identity_error(err),
+    };
+    let outcome = match issue_rotation_credential(&mut tx, &state.ports, cmd).await {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            tx.rollback().await;
+            return map_identity_error(err);
+        }
+    };
+    if let Err(err) = tx.commit().await {
+        return map_identity_error(err);
+    }
+
+    let status = if outcome.superseded {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    (
+        status,
+        Json(KeyRotationRequestResult {
+            request_id: envelope.request_id,
+            computer_id: outcome.computer_id,
+            runner_id: outcome.runner_id,
+            rotation_credential: outcome.rotation_credential,
+            expires_at: outcome.expires_at,
+            superseded: outcome.superseded,
+        }),
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// POST /keys/sem-rotation-acks（SEM Service Key 轮换的 Runner 签名回执）
+// ---------------------------------------------------------------------------
+
+async fn sem_rotation_ack_endpoint(
+    State(state): State<Arc<RunnerChannelState>>,
+    Extension(verified_authority): Extension<VerifiedAuthority>,
+    body: Bytes,
+) -> Response {
+    let authority = verified_authority.authority().to_string();
+    let envelope = match parse_envelope::<SemKeyRotationAckPayload>(&body, MT_SEM_KEY_ROTATION_ACK)
+    {
+        Ok(envelope) => envelope,
+        Err(err) => return envelope_parse_error_response(err),
+    };
+    let signature = match decode_signature_64(&envelope.payload.signature) {
+        Ok(signature) => signature,
+        Err(err) => return map_identity_error(err),
+    };
+    let cmd = AcceptSemKeyRotationCommand {
+        request_id: envelope.request_id,
+        notice_id: envelope.payload.notice_id,
+        computer_id: envelope.payload.computer_id,
+        runner_id: envelope.payload.runner_id,
+        nonce: envelope.payload.nonce,
+        signature: signature.to_vec(),
+        authority,
+    };
+
+    let mut tx = match PgIdentityTx::begin(&state.pool).await {
+        Ok(tx) => tx,
+        Err(err) => return map_identity_error(err),
+    };
+    let outcome = match accept_sem_key_rotation(&mut tx, &state.ports, cmd).await {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            tx.rollback().await;
+            return map_identity_error(err);
+        }
+    };
+    if let Err(err) = tx.commit().await {
+        return map_identity_error(err);
+    }
+
+    let status = if outcome.replay {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    (
+        status,
+        Json(SemKeyRotationAckResult {
+            request_id: envelope.request_id,
+            notice_id: outcome.notice_id,
+            runner_id: outcome.runner_id,
+            acked_at: outcome.acked_at,
             replay: outcome.replay,
         }),
     )
@@ -650,6 +794,50 @@ fn map_identity_error(err: IdentityError) -> Response {
             error_codes::PAYLOAD_CONFLICT,
             ProtocolErrorClass::Conflict,
             "replayed request id carries a different payload".to_string(),
+        ),
+        IdentityError::RotationCredentialInvalid => (
+            StatusCode::BAD_REQUEST,
+            error_codes::ROTATION_CREDENTIAL_INVALID,
+            ProtocolErrorClass::Protocol,
+            "rotation credential unknown, malformed, or not bound to this rotation request"
+                .to_string(),
+        ),
+        IdentityError::RotationCredentialExpired => (
+            StatusCode::GONE,
+            error_codes::ROTATION_CREDENTIAL_EXPIRED,
+            ProtocolErrorClass::Protocol,
+            "rotation credential expired; request a new credential".to_string(),
+        ),
+        IdentityError::RotationCredentialConsumed => (
+            StatusCode::CONFLICT,
+            error_codes::ROTATION_CREDENTIAL_CONSUMED,
+            ProtocolErrorClass::Conflict,
+            "rotation credential already consumed".to_string(),
+        ),
+        IdentityError::RotationCredentialSuperseded => (
+            StatusCode::CONFLICT,
+            error_codes::ROTATION_CREDENTIAL_SUPERSEDED,
+            ProtocolErrorClass::Conflict,
+            "rotation credential superseded by a re-issued credential for the same request"
+                .to_string(),
+        ),
+        IdentityError::SemRotationUnknown => (
+            StatusCode::NOT_FOUND,
+            error_codes::SEM_ROTATION_UNKNOWN,
+            ProtocolErrorClass::Protocol,
+            "SEM key rotation notice unknown to SEM".to_string(),
+        ),
+        IdentityError::SemRotationExpired => (
+            StatusCode::GONE,
+            error_codes::SEM_ROTATION_EXPIRED,
+            ProtocolErrorClass::Protocol,
+            "SEM key rotation notice expired".to_string(),
+        ),
+        IdentityError::SemRotationClosed => (
+            StatusCode::CONFLICT,
+            error_codes::SEM_ROTATION_CLOSED,
+            ProtocolErrorClass::Conflict,
+            "SEM key rotation notice is closed".to_string(),
         ),
         IdentityError::MetadataTooLarge => (
             StatusCode::BAD_REQUEST,

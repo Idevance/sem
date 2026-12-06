@@ -327,6 +327,11 @@ fixture_definition_map = {
     "redeem_result_201": "RedeemResult",
     "challenge_result": "ChallengeResult",
     "rotation_request": "RotationRequest",
+    "rotation_request_issuance": "RotationCredentialRequest",
+    "rotation_request_issuance_result": "RotationCredentialResult",
+    "verify_result_with_sem_rotation_notice": "VerifyResult",
+    "sem_rotation_ack_request": "SemRotationAckRequest",
+    "sem_rotation_ack_result": "SemRotationAckResult",
 }
 if set(positive) != set(fixture_definition_map):
     raise SystemExit(
@@ -371,7 +376,8 @@ for entry in runner_fixtures["negative"]:
         raise SystemExit(f"negative fixture status must be 4xx/5xx: {entry!r}")
 print(f"runner-identity-negative-ok: {len(runner_fixtures['negative'])} negative cases")
 
-# OpenAPI 与实现路由一致性（4 条 runner 通道路径）。
+# OpenAPI 与实现路由一致性（6 条 runner 通道路径：redeem / challenge /
+# verify / rotation / rotation-credential 签发 / SEM rotation ack）。
 runner_openapi_path = ROOT / "docs/protocol/openapi/runner-identity-v1-draft.yaml"
 runner_openapi = yaml.safe_load(runner_openapi_path.read_text(encoding="utf-8"))
 expected_paths = {
@@ -379,6 +385,8 @@ expected_paths = {
     "/auth/challenges": "post",
     "/auth/verifications": "post",
     "/keys/rotations": "post",
+    "/keys/rotation-requests": "post",
+    "/keys/sem-rotation-acks": "post",
 }
 actual_paths = {
     path: method
@@ -391,4 +399,4 @@ if actual_paths != expected_paths:
         "runner-identity OpenAPI paths must match the implemented router: "
         + repr(actual_paths)
     )
-print("runner-identity-openapi-ok: 4 paths match the implemented runner router")
+print("runner-identity-openapi-ok: 6 paths match the implemented runner router")

@@ -13,16 +13,20 @@ pub use authority::{AuthorityError, CanonicalAuthority};
 pub use canonical::CanonicalJsonError;
 pub use runner_identity::{
     auth_signed_bytes, auth_transcript, challenge_envelope_signed_bytes,
-    challenge_envelope_transcript, error_codes, format_enrollment_code,
+    challenge_envelope_transcript, error_codes, format_enrollment_code, format_rotation_credential,
     identity_assertion_signed_bytes, identity_assertion_transcript, parse_enrollment_code,
-    AuthChallengePayload, AuthChallengeResult, AuthVerifyPayload, AuthVerifyResult,
-    ChallengeEnvelope, ChallengePurpose, EnrollmentRedeemPayload, EnrollmentRedeemResult,
-    IdentityAssertion, KeyRotationPayload, KeyRotationResult, RotationTranscriptFields,
-    RunnerRequestEnvelope, ServiceSignature, ALGORITHM_ED25519, ASSERTION_AUDIENCE,
+    parse_rotation_credential, sem_key_rotation_ack_signed_bytes, sem_key_rotation_ack_transcript,
+    sem_key_rotation_notice_signed_bytes, sem_key_rotation_notice_transcript, AuthChallengePayload,
+    AuthChallengeResult, AuthVerifyPayload, AuthVerifyResult, ChallengeEnvelope, ChallengePurpose,
+    EnrollmentRedeemPayload, EnrollmentRedeemResult, IdentityAssertion, KeyRotationPayload,
+    KeyRotationRequestPayload, KeyRotationRequestResult, KeyRotationResult,
+    RotationTranscriptFields, RunnerRequestEnvelope, SemKeyRotationAckFields,
+    SemKeyRotationAckPayload, SemKeyRotationAckResult, SemKeyRotationNotice,
+    SemKeyRotationNoticeFields, ServiceSignature, ALGORITHM_ED25519, ASSERTION_AUDIENCE,
     ASSERTION_DOMAIN_PREFIX, ASSERTION_TTL_SECONDS, AUTH_AUDIENCE, AUTH_DOMAIN_PREFIX,
     CHALLENGE_TTL_SECONDS, CODE_RANDOM_BYTES, MT_AUTH_CHALLENGE, MT_AUTH_VERIFY,
-    MT_ENROLLMENT_REDEEM, MT_KEY_ROTATION, RUNNER_API_VERSION, RUNNER_METADATA_MAX_BYTES,
-    RUNNER_SCHEMA_VERSION,
+    MT_ENROLLMENT_REDEEM, MT_KEY_ROTATION, MT_KEY_ROTATION_REQUEST, MT_SEM_KEY_ROTATION_ACK,
+    RUNNER_API_VERSION, RUNNER_METADATA_MAX_BYTES, RUNNER_SCHEMA_VERSION,
 };
 
 use chrono::{DateTime, Utc};

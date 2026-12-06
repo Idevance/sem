@@ -175,6 +175,42 @@ async fn request_auth_challenge(
     .await
 }
 
+/// 换钥凭证签发（走真 HTTP 通道）：challenge(key_rotation) → 旧钥签名申请
+/// → 一次性凭证字符串。`new_public_key` 必须与后续 rotation 提交一致。
+async fn request_rotation_credential(
+    app: &axum::Router,
+    computer_id: uuid::Uuid,
+    current_key: &SigningKey,
+    new_public_key: &str,
+    request_id: uuid::Uuid,
+) -> String {
+    let (_, challenge) = request_auth_challenge(app, computer_id, "key_rotation").await;
+    let envelope = envelope_from(&challenge);
+    let rotation = RotationTranscriptFields {
+        request_id,
+        new_public_key: new_public_key.to_string(),
+        new_key_version: envelope.key_version + 1,
+    };
+    let body = json!({
+        "message_type": "runner.key.rotation_request",
+        "schema_version": 1,
+        "request_id": request_id,
+        "payload": {
+            "computer_id": computer_id,
+            "challenge_id": envelope.challenge_id,
+            "nonce": envelope.nonce,
+            "runner_id": envelope.runner_id,
+            "current_key_version": envelope.key_version,
+            "new_public_key": rotation.new_public_key,
+            "new_key_version": rotation.new_key_version,
+            "signature": sign_rotation(&envelope, AUTHORITY, &rotation, current_key)
+        }
+    });
+    let (status, result) = post_json(app, "/internal/runner/v1/keys/rotation-requests", body).await;
+    assert_eq!(status, StatusCode::CREATED, "{result}");
+    result["rotation_credential"].as_str().unwrap().to_string()
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn authenticate_with_real_key_and_replay_nonce(pool: PgPool) {
     let key = service_key();
@@ -335,6 +371,9 @@ async fn rotation_swaps_keys_atomically(pool: PgPool) {
         new_public_key: STANDARD.encode(k2.verifying_key().to_bytes()),
         new_key_version: 2,
     };
+    let credential =
+        request_rotation_credential(&app, computer_id, &k1, &rotation.new_public_key, request_id)
+            .await;
     let rotate_body = json!({
         "message_type": "runner.key.rotation",
         "schema_version": 1,
@@ -345,7 +384,8 @@ async fn rotation_swaps_keys_atomically(pool: PgPool) {
             "nonce": envelope.nonce,
             "new_public_key": rotation.new_public_key,
             "new_key_version": 2,
-            "signature": sign_rotation(&envelope, AUTHORITY, &rotation, &k1)
+            "signature": sign_rotation(&envelope, AUTHORITY, &rotation, &k1),
+            "rotation_credential": credential
         }
     });
     let (status, result) = post_json(
@@ -402,8 +442,7 @@ async fn rotation_swaps_keys_atomically(pool: PgPool) {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(err["error"]["code"], "SIGNATURE_INVALID");
 
-    // 只持有 K2 不能伪造旧 Key 授权的轮换（新 challenge 的 key_version=2，
-    // 若伪造 version 1 授权 → challenge.key_version 校验拒绝）。
+    // 旧钥 K1 连换钥凭证都申请不到：凭证签发用当前 active 公钥（K2）验签。
     let (_, rot_challenge) = request_auth_challenge(&app, computer_id, "key_rotation").await;
     let rot_envelope = envelope_from(&rot_challenge);
     assert_eq!(rot_envelope.key_version, 2);
@@ -412,6 +451,34 @@ async fn rotation_swaps_keys_atomically(pool: PgPool) {
         new_public_key: STANDARD.encode([0x77u8; 32]),
         new_key_version: 3,
     };
+    let forged_request = json!({
+        "message_type": "runner.key.rotation_request",
+        "schema_version": 1,
+        "request_id": forged.request_id,
+        "payload": {
+            "computer_id": computer_id,
+            "challenge_id": rot_envelope.challenge_id,
+            "nonce": rot_envelope.nonce,
+            "runner_id": rot_envelope.runner_id,
+            "current_key_version": rot_envelope.key_version,
+            "new_public_key": forged.new_public_key,
+            "new_key_version": 3,
+            "signature": sign_rotation(&rot_envelope, AUTHORITY, &forged, &k1)
+        }
+    });
+    let (status, err) = post_json(
+        &app,
+        "/internal/runner/v1/keys/rotation-requests",
+        forged_request,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "旧钥 K1 不能申请换钥凭证");
+    assert_eq!(err["error"]["code"], "SIGNATURE_INVALID");
+
+    // 绕过签发直接提交轮换（占位凭证）→ 签名校验（主授权）先于凭证闸门：
+    // 旧钥 K1 的签名无法通过，401 且零副作用。
+    let placeholder_credential =
+        sem_protocol::format_rotation_credential(forged.request_id, &[1u8; 32]);
     let forged_body = json!({
         "message_type": "runner.key.rotation",
         "schema_version": 1,
@@ -422,7 +489,8 @@ async fn rotation_swaps_keys_atomically(pool: PgPool) {
             "nonce": rot_envelope.nonce,
             "new_public_key": forged.new_public_key,
             "new_key_version": 3,
-            "signature": sign_rotation(&rot_envelope, AUTHORITY, &forged, &k1)
+            "signature": sign_rotation(&rot_envelope, AUTHORITY, &forged, &k1),
+            "rotation_credential": placeholder_credential
         }
     });
     let (status, err) = post_json(&app, "/internal/runner/v1/keys/rotations", forged_body).await;
@@ -456,6 +524,22 @@ async fn concurrent_rotation_single_winner(pool: PgPool) {
         new_public_key: STANDARD.encode(k2b.verifying_key().to_bytes()),
         new_key_version: 2,
     };
+    let cred_a = request_rotation_credential(
+        &app,
+        computer_id,
+        &k1,
+        &rot_a.new_public_key,
+        rot_a.request_id,
+    )
+    .await;
+    let cred_b = request_rotation_credential(
+        &app,
+        computer_id,
+        &k1,
+        &rot_b.new_public_key,
+        rot_b.request_id,
+    )
+    .await;
     let body_a = json!({
         "message_type": "runner.key.rotation", "schema_version": 1,
         "request_id": rot_a.request_id,
@@ -465,7 +549,8 @@ async fn concurrent_rotation_single_winner(pool: PgPool) {
             "nonce": env_a.nonce,
             "new_public_key": rot_a.new_public_key,
             "new_key_version": 2,
-            "signature": sign_rotation(&env_a, AUTHORITY, &rot_a, &k1)
+            "signature": sign_rotation(&env_a, AUTHORITY, &rot_a, &k1),
+            "rotation_credential": cred_a
         }
     });
     let body_b = json!({
@@ -477,7 +562,8 @@ async fn concurrent_rotation_single_winner(pool: PgPool) {
             "nonce": env_b.nonce,
             "new_public_key": rot_b.new_public_key,
             "new_key_version": 2,
-            "signature": sign_rotation(&env_b, AUTHORITY, &rot_b, &k1)
+            "signature": sign_rotation(&env_b, AUTHORITY, &rot_b, &k1),
+            "rotation_credential": cred_b
         }
     });
 
@@ -532,6 +618,9 @@ async fn same_request_id_different_payload_conflicts(pool: PgPool) {
         new_public_key: STANDARD.encode([0x66u8; 32]),
         new_key_version: 2,
     };
+    let credential =
+        request_rotation_credential(&app, computer_id, &k1, &rotation.new_public_key, request_id)
+            .await;
     let body = json!({
         "message_type": "runner.key.rotation", "schema_version": 1,
         "request_id": request_id,
@@ -541,10 +630,11 @@ async fn same_request_id_different_payload_conflicts(pool: PgPool) {
             "nonce": envelope.nonce,
             "new_public_key": rotation.new_public_key,
             "new_key_version": 2,
-            "signature": sign_rotation(&envelope, AUTHORITY, &rotation, &k1)
+            "signature": sign_rotation(&envelope, AUTHORITY, &rotation, &k1),
+            "rotation_credential": credential
         }
     });
-    // 失败的提交不落幂等行（错误签名）。
+    // 失败的提交不落幂等行（错误签名；凭证同样不消费）。
     let mut bad = body.clone();
     bad["payload"]["signature"] = json!(STANDARD.encode([0u8; 64]));
     let (status, _) = post_json(&app, "/internal/runner/v1/keys/rotations", bad).await;
@@ -573,6 +663,9 @@ async fn rotation_replay_with_different_payload_conflicts(pool: PgPool) {
         new_public_key: STANDARD.encode(k2.verifying_key().to_bytes()),
         new_key_version: 2,
     };
+    let credential =
+        request_rotation_credential(&app, computer_id, &k1, &rotation.new_public_key, request_id)
+            .await;
     let body = json!({
         "message_type": "runner.key.rotation", "schema_version": 1,
         "request_id": request_id,
@@ -582,7 +675,8 @@ async fn rotation_replay_with_different_payload_conflicts(pool: PgPool) {
             "nonce": envelope.nonce,
             "new_public_key": rotation.new_public_key,
             "new_key_version": 2,
-            "signature": sign_rotation(&envelope, AUTHORITY, &rotation, &k1)
+            "signature": sign_rotation(&envelope, AUTHORITY, &rotation, &k1),
+            "rotation_credential": credential
         }
     });
     let (status, _) = post_json(&app, "/internal/runner/v1/keys/rotations", body.clone()).await;
@@ -625,6 +719,9 @@ async fn rotation_replay_with_different_authority_conflicts(pool: PgPool) {
         new_public_key: STANDARD.encode(k2.verifying_key().to_bytes()),
         new_key_version: 2,
     };
+    let credential =
+        request_rotation_credential(&app, computer_id, &k1, &rotation.new_public_key, request_id)
+            .await;
     let body = json!({
         "message_type": "runner.key.rotation", "schema_version": 1,
         "request_id": request_id,
@@ -634,7 +731,8 @@ async fn rotation_replay_with_different_authority_conflicts(pool: PgPool) {
             "nonce": envelope.nonce,
             "new_public_key": rotation.new_public_key,
             "new_key_version": 2,
-            "signature": sign_rotation(&envelope, AUTHORITY, &rotation, &k1)
+            "signature": sign_rotation(&envelope, AUTHORITY, &rotation, &k1),
+            "rotation_credential": credential
         }
     });
     let (status, _) = post_json(&app, "/internal/runner/v1/keys/rotations", body.clone()).await;
@@ -691,6 +789,9 @@ async fn concurrent_identical_rotation_retries_collapse_to_one(pool: PgPool) {
         new_public_key: STANDARD.encode(k2.verifying_key().to_bytes()),
         new_key_version: 2,
     };
+    let credential =
+        request_rotation_credential(&app, computer_id, &k1, &rotation.new_public_key, request_id)
+            .await;
     let body = json!({
         "message_type": "runner.key.rotation", "schema_version": 1,
         "request_id": request_id,
@@ -700,7 +801,8 @@ async fn concurrent_identical_rotation_retries_collapse_to_one(pool: PgPool) {
             "nonce": envelope.nonce,
             "new_public_key": rotation.new_public_key,
             "new_key_version": 2,
-            "signature": sign_rotation(&envelope, AUTHORITY, &rotation, &k1)
+            "signature": sign_rotation(&envelope, AUTHORITY, &rotation, &k1),
+            "rotation_credential": credential
         }
     });
 
@@ -758,6 +860,14 @@ async fn restart_preserves_rotated_identity(pool: PgPool) {
         new_public_key: STANDARD.encode(k2.verifying_key().to_bytes()),
         new_key_version: 2,
     };
+    let credential = request_rotation_credential(
+        &app,
+        computer_id,
+        &k1,
+        &rotation.new_public_key,
+        rotation.request_id,
+    )
+    .await;
     let body = json!({
         "message_type": "runner.key.rotation", "schema_version": 1,
         "request_id": rotation.request_id,
@@ -767,7 +877,8 @@ async fn restart_preserves_rotated_identity(pool: PgPool) {
             "nonce": envelope.nonce,
             "new_public_key": rotation.new_public_key,
             "new_key_version": 2,
-            "signature": sign_rotation(&envelope, AUTHORITY, &rotation, &k1)
+            "signature": sign_rotation(&envelope, AUTHORITY, &rotation, &k1),
+            "rotation_credential": credential
         }
     });
     let (status, _) = post_json(&app, "/internal/runner/v1/keys/rotations", body).await;
@@ -897,6 +1008,9 @@ async fn cross_purpose_challenge_is_rejected(pool: PgPool) {
         new_public_key: STANDARD.encode([0x66u8; 32]),
         new_key_version: 2,
     };
+    // 格式合法的占位凭证：purpose 校验先于凭证核验，仍应 CHALLENGE_PURPOSE_MISMATCH。
+    let placeholder_credential =
+        sem_protocol::format_rotation_credential(rotation.request_id, &[1u8; 32]);
     let body = json!({
         "message_type": "runner.key.rotation", "schema_version": 1,
         "request_id": rotation.request_id,
@@ -906,7 +1020,8 @@ async fn cross_purpose_challenge_is_rejected(pool: PgPool) {
             "nonce": envelope.nonce,
             "new_public_key": rotation.new_public_key,
             "new_key_version": 2,
-            "signature": sign_rotation(&envelope, AUTHORITY, &rotation, &k1)
+            "signature": sign_rotation(&envelope, AUTHORITY, &rotation, &k1),
+            "rotation_credential": placeholder_credential
         }
     });
     let (status, err) = post_json(&app, "/internal/runner/v1/keys/rotations", body).await;

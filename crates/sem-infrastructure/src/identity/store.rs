@@ -9,7 +9,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sem_application::identity_ports::{
     AuditEventRow, ChallengeRow, ComputerRow, EnrollmentRow, IdempotentRedeemRow,
-    IdempotentRotationRow, IdentityTx, KeyRow, RunnerRow,
+    IdempotentRotationRow, IdentityTx, KeyRow, RotationCredentialRow, RunnerRotationStatusRow,
+    RunnerRow, SemRotationNoticeRow, SemRotationRunnerNoticeRow,
 };
 use sem_domain::{ChallengePurpose, ComputerStatus, IdentityError, KeyStatus, RunnerStatus};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -68,6 +69,33 @@ fn key_version_i64(value: u64) -> Result<i64, IdentityError> {
 fn purpose_from(value: &str) -> Result<ChallengePurpose, IdentityError> {
     ChallengePurpose::parse(value)
         .map_err(|_| IdentityError::StoreFailure("unknown challenge purpose".into()))
+}
+
+/// `sem_key_rotation_notice` 行的查询投影（notice_id, old/new key_id, 公钥,
+/// 版本, 签发/过期/关闭时间）。
+type SemNoticeRowTuple = (
+    Uuid,
+    String,
+    String,
+    Vec<u8>,
+    i64,
+    DateTime<Utc>,
+    DateTime<Utc>,
+    Option<DateTime<Utc>>,
+);
+
+fn sem_notice_from_row(row: SemNoticeRowTuple) -> Result<SemRotationNoticeRow, IdentityError> {
+    Ok(SemRotationNoticeRow {
+        notice_id: row.0,
+        old_key_id: row.1,
+        new_key_id: row.2,
+        new_public_key: bytes32(row.3, "sem_rotation_notice.new_public_key")?,
+        service_key_version: u64::try_from(row.4)
+            .map_err(|_| IdentityError::StoreFailure("negative service_key_version".into()))?,
+        issued_at: row.5,
+        expires_at: row.6,
+        closed_at: row.7,
+    })
 }
 
 impl PgIdentityTx {
@@ -689,6 +717,350 @@ impl IdentityTx for PgIdentityTx {
             ));
         }
         Ok(())
+    }
+
+    async fn rotation_credential_lock_by_random_hash(
+        &mut self,
+        random_code_hash: [u8; 32],
+    ) -> Result<Option<RotationCredentialRow>, IdentityError> {
+        let row = sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                Uuid,
+                Uuid,
+                Uuid,
+                Vec<u8>,
+                i64,
+                i64,
+                DateTime<Utc>,
+                DateTime<Utc>,
+                Option<DateTime<Utc>>,
+                Option<DateTime<Utc>>,
+            ),
+        >(
+            "SELECT credential_id, request_id, runner_id, computer_id, new_public_key_hash, \
+             from_key_version, to_key_version, created_at, expires_at, consumed_at, superseded_at \
+             FROM runner_rotation_credential WHERE random_code_hash = $1 FOR UPDATE",
+        )
+        .bind(random_code_hash.as_slice())
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(|e| map_err("rotation_credential_lock_by_random_hash", e))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(RotationCredentialRow {
+            credential_id: row.0,
+            request_id: row.1,
+            runner_id: row.2,
+            computer_id: row.3,
+            random_code_hash,
+            new_public_key_hash: bytes32(row.4, "rotation_credential_lock")?,
+            from_key_version: u64::try_from(row.5)
+                .map_err(|_| IdentityError::StoreFailure("negative from_key_version".into()))?,
+            to_key_version: u64::try_from(row.6)
+                .map_err(|_| IdentityError::StoreFailure("negative to_key_version".into()))?,
+            created_at: row.7,
+            expires_at: row.8,
+            consumed_at: row.9,
+            superseded_at: row.10,
+        }))
+    }
+
+    async fn rotation_credential_issue(
+        &mut self,
+        row: RotationCredentialRow,
+        now: DateTime<Utc>,
+    ) -> Result<u64, IdentityError> {
+        // 先取代同 request_id 的活凭证（partial unique 保证至多一个），再插入。
+        let superseded = sqlx::query_scalar::<_, Uuid>(
+            "UPDATE runner_rotation_credential SET superseded_at = $1 \
+             WHERE request_id = $2 AND consumed_at IS NULL AND superseded_at IS NULL \
+             RETURNING credential_id",
+        )
+        .bind(now)
+        .bind(row.request_id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(|e| map_err("rotation_credential_issue.supersede", e))?;
+        sqlx::query(
+            "INSERT INTO runner_rotation_credential \
+             (credential_id, request_id, runner_id, computer_id, random_code_hash, \
+              new_public_key_hash, from_key_version, to_key_version, created_at, expires_at, \
+              consumed_at, superseded_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, NULL)",
+        )
+        .bind(row.credential_id)
+        .bind(row.request_id)
+        .bind(row.runner_id)
+        .bind(row.computer_id)
+        .bind(row.random_code_hash.as_slice())
+        .bind(row.new_public_key_hash.as_slice())
+        .bind(key_version_i64(row.from_key_version)?)
+        .bind(key_version_i64(row.to_key_version)?)
+        .bind(row.created_at)
+        .bind(row.expires_at)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(|e| map_err("rotation_credential_issue.insert", e))?;
+        Ok(u64::from(superseded.is_some()))
+    }
+
+    async fn rotation_credential_consume(
+        &mut self,
+        credential_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool, IdentityError> {
+        let consumed = sqlx::query_scalar::<_, Uuid>(
+            "UPDATE runner_rotation_credential SET consumed_at = $1 \
+             WHERE credential_id = $2 AND consumed_at IS NULL AND superseded_at IS NULL \
+             RETURNING credential_id",
+        )
+        .bind(now)
+        .bind(credential_id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(|e| map_err("rotation_credential_consume", e))?;
+        Ok(consumed.is_some())
+    }
+
+    async fn sem_rotation_notice_get_open(
+        &mut self,
+    ) -> Result<Option<SemRotationNoticeRow>, IdentityError> {
+        let row = sqlx::query_as::<_, SemNoticeRowTuple>(
+            "SELECT notice_id, old_key_id, new_key_id, new_public_key, service_key_version, \
+             issued_at, expires_at, closed_at FROM sem_key_rotation_notice \
+             WHERE closed_at IS NULL ORDER BY issued_at DESC LIMIT 1",
+        )
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(|e| map_err("sem_rotation_notice_get_open", e))?;
+        Ok(row.map(sem_notice_from_row).transpose()?)
+    }
+
+    async fn sem_rotation_notice_insert(
+        &mut self,
+        row: SemRotationNoticeRow,
+    ) -> Result<(), IdentityError> {
+        sqlx::query(
+            "INSERT INTO sem_key_rotation_notice \
+             (notice_id, old_key_id, new_key_id, new_public_key, service_key_version, \
+              issued_at, expires_at, closed_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, NULL)",
+        )
+        .bind(row.notice_id)
+        .bind(&row.old_key_id)
+        .bind(&row.new_key_id)
+        .bind(row.new_public_key.as_slice())
+        .bind(i64::try_from(row.service_key_version).map_err(|_| {
+            IdentityError::StoreFailure("service_key_version overflow for BIGINT".into())
+        })?)
+        .bind(row.issued_at)
+        .bind(row.expires_at)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(|e| map_err("sem_rotation_notice_insert", e))?;
+        Ok(())
+    }
+
+    async fn sem_rotation_notice_get(
+        &mut self,
+        notice_id: Uuid,
+    ) -> Result<Option<SemRotationNoticeRow>, IdentityError> {
+        let row = sqlx::query_as::<_, SemNoticeRowTuple>(
+            "SELECT notice_id, old_key_id, new_key_id, new_public_key, service_key_version, \
+             issued_at, expires_at, closed_at FROM sem_key_rotation_notice WHERE notice_id = $1",
+        )
+        .bind(notice_id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(|e| map_err("sem_rotation_notice_get", e))?;
+        Ok(row.map(sem_notice_from_row).transpose()?)
+    }
+
+    async fn sem_rotation_notice_max_version(&mut self) -> Result<u64, IdentityError> {
+        let (max,): (Option<i64>,) =
+            sqlx::query_as("SELECT max(service_key_version) FROM sem_key_rotation_notice")
+                .fetch_one(&mut *self.tx)
+                .await
+                .map_err(|e| map_err("sem_rotation_notice_max_version", e))?;
+        Ok(max.map(|v| u64::try_from(v).unwrap_or(0)).unwrap_or(0))
+    }
+
+    async fn sem_rotation_notice_close(
+        &mut self,
+        notice_id: Uuid,
+        operator: &str,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, IdentityError> {
+        let closed = sqlx::query_scalar::<_, Uuid>(
+            "UPDATE sem_key_rotation_notice SET closed_at = $1, closed_by = $2, close_reason = $3 \
+             WHERE notice_id = $4 AND closed_at IS NULL RETURNING notice_id",
+        )
+        .bind(now)
+        .bind(operator)
+        .bind(reason)
+        .bind(notice_id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(|e| map_err("sem_rotation_notice_close", e))?;
+        Ok(closed.is_some())
+    }
+
+    async fn sem_rotation_runner_notice_get_or_create(
+        &mut self,
+        notice_id: Uuid,
+        runner_id: Uuid,
+        computer_id: Uuid,
+        nonce: [u8; 32],
+        nonce_hash: [u8; 32],
+        now: DateTime<Utc>,
+    ) -> Result<SemRotationRunnerNoticeRow, IdentityError> {
+        sqlx::query(
+            "INSERT INTO sem_key_rotation_runner_notice \
+             (notice_id, runner_id, computer_id, nonce, nonce_hash, issued_at, acked_at, \
+              ack_key_version) VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL) \
+             ON CONFLICT (notice_id, runner_id) DO NOTHING",
+        )
+        .bind(notice_id)
+        .bind(runner_id)
+        .bind(computer_id)
+        .bind(nonce.as_slice())
+        .bind(nonce_hash.as_slice())
+        .bind(now)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(|e| map_err("sem_rotation_runner_notice_get_or_create", e))?;
+        self.sem_rotation_runner_notice_get(notice_id, runner_id)
+            .await?
+            .ok_or(IdentityError::StoreFailure(
+                "sem rotation runner notice row vanished".into(),
+            ))
+    }
+
+    async fn sem_rotation_runner_notice_ack(
+        &mut self,
+        notice_id: Uuid,
+        runner_id: Uuid,
+        ack_key_version: u64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, IdentityError> {
+        let acked = sqlx::query_as::<_, (Uuid, Uuid)>(
+            "UPDATE sem_key_rotation_runner_notice SET acked_at = $1, ack_key_version = $2 \
+             WHERE notice_id = $3 AND runner_id = $4 AND acked_at IS NULL \
+             RETURNING notice_id, runner_id",
+        )
+        .bind(now)
+        .bind(key_version_i64(ack_key_version)?)
+        .bind(notice_id)
+        .bind(runner_id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(|e| map_err("sem_rotation_runner_notice_ack", e))?;
+        Ok(acked.is_some())
+    }
+
+    async fn sem_rotation_runner_notice_get(
+        &mut self,
+        notice_id: Uuid,
+        runner_id: Uuid,
+    ) -> Result<Option<SemRotationRunnerNoticeRow>, IdentityError> {
+        let row = sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                Uuid,
+                Vec<u8>,
+                Vec<u8>,
+                DateTime<Utc>,
+                Option<DateTime<Utc>>,
+                Option<i64>,
+            ),
+        >(
+            "SELECT notice_id, computer_id, nonce, nonce_hash, issued_at, acked_at, \
+             ack_key_version FROM sem_key_rotation_runner_notice \
+             WHERE notice_id = $1 AND runner_id = $2",
+        )
+        .bind(notice_id)
+        .bind(runner_id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(|e| map_err("sem_rotation_runner_notice_get", e))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(SemRotationRunnerNoticeRow {
+            notice_id,
+            runner_id,
+            computer_id: row.1,
+            nonce: bytes32(row.2, "sem_rotation_runner_notice_get.nonce")?,
+            nonce_hash: bytes32(row.3, "sem_rotation_runner_notice_get.nonce_hash")?,
+            issued_at: row.4,
+            acked_at: row.5,
+            ack_key_version: row
+                .6
+                .map(u64::try_from)
+                .transpose()
+                .map_err(|_| IdentityError::StoreFailure("negative ack_key_version".into()))?,
+        }))
+    }
+
+    async fn sem_rotation_runner_notice_list(
+        &mut self,
+        notice_id: Uuid,
+    ) -> Result<Vec<RunnerRotationStatusRow>, IdentityError> {
+        let rows = sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                Uuid,
+                Option<Vec<u8>>,
+                Option<DateTime<Utc>>,
+                Option<i64>,
+            ),
+        >(
+            "SELECT r.computer_id, r.runner_id, n.nonce_hash, n.acked_at, n.ack_key_version \
+             FROM runner r \
+             LEFT JOIN sem_key_rotation_runner_notice n \
+               ON n.notice_id = $1 AND n.runner_id = r.runner_id \
+             WHERE r.status = 'active' ORDER BY r.created_at",
+        )
+        .bind(notice_id)
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(|e| map_err("sem_rotation_runner_notice_list", e))?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(RunnerRotationStatusRow {
+                    computer_id: row.0,
+                    runner_id: row.1,
+                    notice: row
+                        .2
+                        .map(|nonce_hash| {
+                            Ok(SemRotationRunnerNoticeRow {
+                                notice_id,
+                                runner_id: row.1,
+                                computer_id: row.0,
+                                // status 视图不外送 nonce 明文。
+                                nonce: [0; 32],
+                                nonce_hash: bytes32(nonce_hash, "sem_rotation_runner_notice_list")?,
+                                issued_at: Utc::now(),
+                                acked_at: row.3,
+                                ack_key_version: row.4.map(u64::try_from).transpose().map_err(
+                                    |_| {
+                                        IdentityError::StoreFailure(
+                                            "negative ack_key_version".into(),
+                                        )
+                                    },
+                                )?,
+                            })
+                        })
+                        .transpose()?,
+                })
+            })
+            .collect()
     }
 
     async fn audit_insert(&mut self, row: AuditEventRow) -> Result<(), IdentityError> {

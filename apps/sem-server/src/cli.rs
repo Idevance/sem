@@ -268,6 +268,152 @@ fn run_service_key_command(args: &[String]) -> Result<(), Box<dyn std::error::Er
     }
 }
 
+/// `sem-server admin identity service-key-rotation announce|status|close`。
+///
+/// SEM Service Key 轮换的操作员流程（V1，pull 投递，无推送通道）：
+/// 1. `service-key generate --out <staged>`（既有命令）产出新钥文件；
+/// 2. `service-key-rotation announce --staged-key <staged> --operator <name>`
+///    登记轮换通知。此后服务进程把通知实例（旧钥签名、按 Runner 绑定）
+///    随每个 Runner 的 auth verify 响应投递；
+/// 3. Runner 验签后暂存新公钥并签名 ack；`status` 观察 per-Runner 状态；
+/// 4. 全部 active Runner 已 ack 后，用 staged 密钥文件重启服务（
+///    `SEM_SERVICE_KEY_PATH=<staged>` + `SEM_SERVICE_KEY_MUST_EXIST=true`），
+///    再 `close` 归档本次轮换。**旧密钥文件在切换完成前不得删除/改名。**
+#[allow(clippy::too_many_lines)]
+async fn run_service_key_rotation_command(
+    args: &[String],
+    pool: &PgPool,
+    ports: &Arc<IdentityPorts>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use sem_application::identity::{
+        announce_sem_key_rotation, close_sem_key_rotation, sem_key_rotation_status,
+        AnnounceSemKeyRotationCommand, CloseSemKeyRotationCommand,
+    };
+
+    let Some(action) = args.first().map(String::as_str) else {
+        return Err("service-key-rotation requires an action: announce | status | close".into());
+    };
+    let flags = Flags::parse(&args[1..]).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    match action {
+        "announce" => {
+            let staged_path = flags.required("staged-key")?;
+            // 旧钥：只加载（announce 绝不能生成/覆盖身份）；新钥：从 staged
+            // 文件读公钥材料（该文件由 `service-key generate` 产出）。
+            let old_key = ServiceIdentityKey::load(Path::new(&service_key_path_from_env()))
+                .map_err(service_key_error)?;
+            let staged =
+                ServiceIdentityKey::load(Path::new(&staged_path)).map_err(service_key_error)?;
+            if staged.key_id() == old_key.key_id() {
+                return Err(format!(
+                    "staged key {staged_path} is the currently active identity; rotation \
+                     requires a distinct staged key (service-key generate --out <new path>)"
+                )
+                .into());
+            }
+            let cmd = AnnounceSemKeyRotationCommand {
+                old_key_id: old_key.key_id().to_string(),
+                new_key_id: staged.key_id().to_string(),
+                new_public_key: *staged.public_key_bytes(),
+                operator: flags.required("operator")?,
+                ttl_seconds: flags.parsed::<i64>("ttl-seconds")?,
+            };
+            let outcome = in_tx!(&pool, tx, announce_sem_key_rotation(&mut tx, ports, cmd))
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            println!("notice_id:             {}", outcome.notice_id);
+            println!("service_key_version:   {}", outcome.service_key_version);
+            println!("old_key_id:            {}", old_key.key_id());
+            println!("new_key_id:            {}", staged.key_id());
+            println!("new_public_key:        {}", staged.public_key_base64());
+            println!("new_public_key_sha256: {}", staged.public_key_sha256());
+            println!("expires_at:            {}", outcome.expires_at.to_rfc3339());
+            println!();
+            println!("The notice is delivered to each Runner inside its auth verify response");
+            println!("(pull; there is no push channel in V1). Runners verify the old-key");
+            println!("signature, stage the new key locally and send a signed ack.");
+            println!("Track per-Runner state with: identity service-key-rotation status");
+            println!("Switch the server to the staged key ONLY after every active Runner has");
+            println!("acked (restart with SEM_SERVICE_KEY_PATH pointed at the staged file),");
+            println!("then close this rotation. Keep the old key file until the switch is done.");
+            Ok(())
+        }
+        "status" => {
+            let notice_id: Uuid = flags.required("notice-id")?.parse().map_err(
+                |e| -> Box<dyn std::error::Error> { format!("--notice-id: {e}").into() },
+            )?;
+            let (notice, runners) = in_tx!(&pool, tx, sem_key_rotation_status(&mut tx, notice_id))
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            println!(
+                "notice {}  {} -> {}  service_key_version={}  expires_at={}  closed={}",
+                notice.notice_id,
+                notice.old_key_id,
+                notice.new_key_id,
+                notice.service_key_version,
+                notice.expires_at.to_rfc3339(),
+                notice
+                    .closed_at
+                    .map(|t| t.to_rfc3339())
+                    .unwrap_or_else(|| "open".into()),
+            );
+            println!(
+                "computer_id                          runner_id                             state"
+            );
+            for row in &runners {
+                let state = match &row.notice {
+                    None => {
+                        "NOT_DELIVERED (runner has not authenticated since announce)".to_string()
+                    }
+                    Some(instance) => match instance.acked_at {
+                        Some(acked_at) => format!(
+                            "ACKED at {} (runner key_version {})",
+                            acked_at.to_rfc3339(),
+                            instance
+                                .ack_key_version
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "?".into())
+                        ),
+                        None => format!(
+                            "DELIVERED at {} awaiting signed ack",
+                            instance.issued_at.to_rfc3339()
+                        ),
+                    },
+                };
+                println!("{}  {}  {}", row.computer_id, row.runner_id, state);
+            }
+            let acked = runners
+                .iter()
+                .filter(|r| r.notice.as_ref().is_some_and(|n| n.acked_at.is_some()))
+                .count();
+            println!();
+            println!("{acked}/{} active runners acked", runners.len());
+            println!(
+                "Switch condition: {acked}/{} acked AND every active runner shows ACKED. \
+                 NOT_DELIVERED / DELIVERED runners are NOT done and must not be assumed updated.",
+                runners.len()
+            );
+            Ok(())
+        }
+        "close" => {
+            let notice_id: Uuid = flags.required("notice-id")?.parse().map_err(
+                |e| -> Box<dyn std::error::Error> { format!("--notice-id: {e}").into() },
+            )?;
+            let cmd = CloseSemKeyRotationCommand {
+                notice_id,
+                operator: flags.required("operator")?,
+                reason: flags.optional("reason"),
+            };
+            in_tx!(&pool, tx, close_sem_key_rotation(&mut tx, ports, cmd))
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            println!("notice {notice_id} closed (audited). Delivery and acks stop; the notice");
+            println!("row is kept as the audit record for this rotation.");
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown service-key-rotation action {other:?}; expected: announce | status | close"
+        )
+        .into()),
+    }
+}
+
 pub async fn run_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let Some(command) = args.first() else {
         return Err("admin requires a subcommand (computer|enrollment|runner|identity)".into());
@@ -282,6 +428,9 @@ pub async fn run_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     let ports = Arc::new(admin_ports());
 
     match (command.as_str(), args.get(1).map(String::as_str)) {
+        ("identity", Some("service-key-rotation")) => {
+            run_service_key_rotation_command(&args[2..], &pool, &ports).await
+        }
         ("computer", Some("create-enrollment")) => {
             let flags =
                 Flags::parse(&args[2..]).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
