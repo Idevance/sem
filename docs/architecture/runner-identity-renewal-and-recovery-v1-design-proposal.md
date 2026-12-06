@@ -1,6 +1,6 @@
 # Runner Identity Renewal and Recovery Lifecycle V1 — Cross-Repository Design
 
-- Status: **CHANGES REQUIRED — R6 remediation of R4-X findings in progress; Draft only**
+- Status: **READY FOR FRESH INDEPENDENT REVIEW — Draft only; R4-X returned CHANGES_REQUIRED on R5; R6 has not yet been independently reviewed. IDL-OD-08 remains an owner decision.**
 - Date: 2026-12-06
 - Scope: SEM + Linux Runner + Windows Runner identity lifecycle
 - Baseline: SEM `main` at `4c4bce7038d1d67b49fdea13e74bf94ce85810a9`
@@ -483,8 +483,8 @@ Tests in a library or mock HTTP harness are not evidence of real Desktop Agent/S
 - [x] R4-X independent expert review (2026-12-06, report commit `55afa94` on origin branch `docs/review-r4-independent-expert-review-2026-12-06`): **CHANGES_REQUIRED** — direction reversal to B-same recommended; all five R4 findings independently confirmed.
 - [x] **R5 revision (2026-12-06): owner directive adopts B-same; this revision deletes the F-01 machinery and the canonicalization spec (Appendix A) and designs `runner revoke` + B-same re-enrollment (§5).**
 
-- [ ] **R6 remediation (2026-12-06): generation-scoped revoke replay; invalidate pre-revocation enrollment codes; require exact expected RunnerId; resolve legacy `recover-key` owner disposition; align protocol retry semantics and lock order.**
-- [ ] Independent review of R6 remediation.
+- [x] **R6 documentation remediation completed (2026-12-06): generation-scoped replay before writes; invalidate pre-revocation codes; mandatory exact RunnerId; aligned HTTP Protocol and completion register; CI Run 47621771406 passed.**
+- [ ] Fresh independent review of R6, including the open IDL-OD-08 decision.
 - [ ] Owner decisions IDL-OD-02..08 recorded (IDL-OD-01 decided per §12; IDL-OD-07 withdrawn).
 
 **R5 revision record (2026-12-06).** R5 adopted B-same and removed the withdrawn recovery-digest machinery. R6 is a corrective follow-up; its additional changes are recorded separately below.
@@ -542,4 +542,4 @@ Not deleted (verified unaffected): transcript-JCS challenge/assertion canonicali
 
 ---
 
-**R6 REMEDIATION IN PROGRESS — Draft only. R4-X returned CHANGES_REQUIRED. This revision addresses generation-scoped revoke idempotency, stale enrollment-code invalidation, the legacy recover-key disposition, and the associated lock-order contract. It remains unapproved and must receive a fresh independent review before implementation or merge.**
+**READY FOR FRESH INDEPENDENT REVIEW — Draft only. R6 documentation corrections are complete and contract-validation CI is green. R4-X's CHANGES_REQUIRED verdict applies to R5; R6 has not yet been independently reviewed. IDL-OD-08 remains an owner decision. Do not merge or implement before fresh review and owner gates.**
