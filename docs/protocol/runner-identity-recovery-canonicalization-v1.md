@@ -383,7 +383,7 @@ Negative — rejection happens before a comparable digest exists, so no expected
 
 ```json
 {
-  "id": "rec-canon-v1-neg-001",
+  "id": "rec-canon-v1-neg-015",
   "kind": "negative",
   "description": "one mandatory field is absent",
   "rule_refs": ["§8", "§13.2"],
