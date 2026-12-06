@@ -231,7 +231,7 @@ Add a read-only SEM-local command, e.g. `sem-server admin identity recovery-stat
 - the matching committed recovery audit event (operation ID, RunnerId, source/target versions, public-key fingerprint, operation digest and timestamp); and
 - the currently active key version and SHA-256 public-key fingerprint, obtained from the authoritative key table.
 
-The command reports `MATCHED_ACTIVE` only when ComputerId, RunnerId, target key version and fingerprint all match. If the audit event is absent, the operation is unresolved/not committed. If the event exists but the active key version or fingerprint differs, report `COMMITTED_COMMITTED_NOT_CURRENT`/mismatch and fail closed; never tell Runner to adopt a historical key that is no longer active. It exposes public-key fingerprints only, never private material. The existing generic audit listing may remain for investigation but is not a substitute for this machine-checkable result.
+The command reports `MATCHED_ACTIVE` only when ComputerId, RunnerId, target key version and fingerprint all match. If the audit event is absent, the operation is unresolved/not committed. If the event exists but the active key version or fingerprint differs, report `COMMITTED_NOT_CURRENT`/mismatch and fail closed; never tell Runner to adopt a historical key that is no longer active. It exposes public-key fingerprints only, never private material. The existing generic audit listing may remain for investigation but is not a substitute for this machine-checkable result.
 
 **Runner adoption rule**
 
@@ -256,14 +256,14 @@ A same-ID/same-digest replay is a historical idempotency lookup, not a new recov
 The read-only status command must return one of:
 
 - `NOT_COMMITTED`: no committed operation record exists (or `UNRESOLVED` if the implementation cannot distinguish an in-flight transaction safely).
-- `COMMITTED_COMMITTED_NOT_CURRENT`: the historical operation exists, but Computer is inactive, Runner is not the active Runner or is revoked, key version has moved, or active-key fingerprint differs.
+- `COMMITTED_NOT_CURRENT`: the historical operation exists, but Computer is inactive, Runner is not the active Runner or is revoked, key version has moved, or active-key fingerprint differs.
 - `MATCHED_ACTIVE`: in one consistent database snapshot, Computer is active, the recorded Runner remains the active Runner and is active, current key version equals the operation target version, and active-key fingerprint equals the recorded replacement fingerprint.
 
 Return the historical operation receipt separately from the current identity snapshot. The current-state check must include Computer and Runner lifecycle status, not merely the public-key row. It must read the current Computer/Runner/key state consistently (single SQL statement or transaction snapshot).
 
 **Runner adoption rule**
 
-Only `MATCHED_ACTIVE` authorizes local key adoption. A historical replay receipt alone never does. If a response was lost and the identity was subsequently retired/revoked or the key superseded, exact replay still returns the original receipt, but status is `COMMITTED_COMMITTED_NOT_CURRENT`; Runner must retain its protected journal and must not adopt the historical key. The status read is an observation, not a lease: a later rotation/revocation may make the key unusable, and identity adoption never grants execution permission.
+Only `MATCHED_ACTIVE` authorizes local key adoption. A historical replay receipt alone never does. If a response was lost and the identity was subsequently retired/revoked or the key superseded, exact replay still returns the original receipt, but status is `COMMITTED_NOT_CURRENT`; Runner must retain its protected journal and must not adopt the historical key. The status read is an observation, not a lease: a later rotation/revocation may make the key unusable, and identity adoption never grants execution permission.
 
 This correction adds no network handshake, no Runner-facing recovery endpoint, and no PREPARE/COMMIT/CONFIRM protocol.
 
@@ -351,7 +351,7 @@ This does not require a three-phase protocol. It repairs the existing idempotenc
 | Layer | Required tests |
 |---|---|
 | SEM application | Existing recovery gates remain green; Computer retired rejection; key version monotonicity; old-key revocation; audit rollback; same-operation replay before lifecycle/quiescence gates; same-ID/different-payload conflict; duplicate/concurrent invocation; idempotency uniqueness guard; replay after retirement/revocation; replay after a later key rotation |
-| SEM HTTP/CLI | No anonymous recovery endpoint; admin command requires operation ID/operator/reason/evidence refs; lost-output exact retry; read-only recovery-status returns audit + Computer/Runner lifecycle + active fingerprint from one snapshot; NOT_COMMITTED vs COMMITTED_COMMITTED_NOT_CURRENT vs MATCHED_ACTIVE; no secret leakage |
+| SEM HTTP/CLI | No anonymous recovery endpoint; admin command requires operation ID/operator/reason/evidence refs; lost-output exact retry; read-only recovery-status returns audit + Computer/Runner lifecycle + active fingerprint from one snapshot; NOT_COMMITTED vs COMMITTED_NOT_CURRENT vs MATCHED_ACTIVE; no secret leakage |
 | Linux store | Crash points around temp write/fsync/rename/dir fsync; corrupt/truncated pending file; restrictive permissions; multi-process lock contention |
 | Linux client | Exact rotation replay after lost response and restart; PAYLOAD_CONFLICT preserves pending key; recovery journal persists operation ID; adoption requires MATCHED_ACTIVE + exact identifiers/version/fingerprint |
 | Windows store | DPAPI user/profile unavailable; crash points around temp write/flush/replace; corrupted pending data; no secret output |
