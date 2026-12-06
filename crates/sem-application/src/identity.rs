@@ -1447,6 +1447,9 @@ pub async fn announce_sem_key_rotation(
 ) -> Result<AnnounceSemKeyRotationOutcome, IdentityError> {
     let now = ports.db_now();
     let ttl = clamp_enrollment_ttl(cmd.ttl_seconds)?;
+    if cmd.old_key_id != ports.signer.key_id() {
+        return Err(IdentityError::ServiceKeyMismatch);
+    }
     if tx.sem_rotation_notice_get_open().await?.is_some() {
         return Err(IdentityError::StoreConflict(
             "an open SEM key rotation notice already exists; close it before announcing \
