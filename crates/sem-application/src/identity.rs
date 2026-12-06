@@ -13,18 +13,17 @@ use sem_domain::{
 };
 use sem_protocol::canonical::canonical_json;
 use sem_protocol::{
-    format_enrollment_code, format_rotation_credential, parse_enrollment_code,
-    parse_rotation_credential, AuthChallengeResult, AuthVerifyResult, ChallengeEnvelope,
-    IdentityAssertion, RotationTranscriptFields, SemKeyRotationNotice, SemKeyRotationNoticeFields,
-    ServiceSignature, ALGORITHM_ED25519, ASSERTION_AUDIENCE, ASSERTION_TTL_SECONDS,
-    CHALLENGE_TTL_SECONDS, RUNNER_METADATA_MAX_BYTES,
+    format_enrollment_code, parse_enrollment_code, AuthChallengeResult, AuthVerifyResult,
+    ChallengeEnvelope, IdentityAssertion, RotationTranscriptFields, SemKeyRotationNotice,
+    SemKeyRotationNoticeFields, ServiceSignature, ALGORITHM_ED25519, ASSERTION_AUDIENCE,
+    ASSERTION_TTL_SECONDS, CHALLENGE_TTL_SECONDS, RUNNER_METADATA_MAX_BYTES,
 };
 use uuid::Uuid;
 
 use crate::identity_ports::{
     audit_actions, AuditEventRow, ChallengeRow, ComputerRow, EnrollmentRow, IdGenerator,
     IdempotentRedeemRow, IdempotentRotationRow, IdentityPorts, IdentityTx, KeyRow,
-    RotationCredentialRow, RunnerRotationStatusRow, RunnerRow, SemRotationNoticeRow,
+    RunnerRotationStatusRow, RunnerRow, SemRotationNoticeRow,
 };
 
 // ---------------------------------------------------------------------------
@@ -102,9 +101,6 @@ pub struct RotateCommand {
     pub new_key_version: u64,
     pub signature: Vec<u8>,
     pub authority: String,
-    /// 一次性换钥凭证（`runner.key.rotation_request` 签发）。最终公钥切换
-    /// 仍只发生在本事务；凭证是旧钥签名之外的**额外**授权条件，一次性消费。
-    pub rotation_credential: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -115,37 +111,6 @@ pub struct RotateOutcome {
     pub rotated_at: DateTime<Utc>,
     pub replay: bool,
 }
-
-/// Runner 主动换钥第一步：旧钥签名授权 → SEM 签发一次性换钥凭证。
-#[derive(Debug, Clone)]
-pub struct IssueRotationCredentialCommand {
-    pub request_id: Uuid,
-    pub computer_id: Uuid,
-    pub challenge_id: Uuid,
-    pub nonce: String,
-    /// 回显字段（同时经 challenge envelope 进入签名），SEM 交叉核对。
-    pub runner_id: Uuid,
-    pub current_key_version: u64,
-    pub new_public_key: Vec<u8>,
-    pub new_key_version: u64,
-    pub signature: Vec<u8>,
-    pub authority: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct RotationCredentialIssued {
-    pub request_id: Uuid,
-    pub computer_id: Uuid,
-    pub runner_id: Uuid,
-    /// 一次性凭证明文（`<request_id>.<base64url 32B>`）；只在本结果出现一次。
-    pub rotation_credential: String,
-    pub expires_at: DateTime<Utc>,
-    /// true = 同 request_id 重新申请，旧凭证已作废并被本凭证取代。
-    pub superseded: bool,
-}
-
-/// 换钥凭证有效期（秒）。与注册码同默认值；服务端策略，不经请求指定。
-pub const ROTATION_CREDENTIAL_TTL_SECONDS: i64 = 600;
 
 // ---------------------------------------------------------------------------
 // SEM Service Key 轮换（SEM 主动换钥；通知经 verify 响应 pull 投递）
@@ -875,7 +840,6 @@ fn rotation_fingerprint(cmd: &RotateCommand) -> serde_json::Value {
         "new_key_version": cmd.new_key_version,
         "authority": cmd.authority,
         "signature": STANDARD.encode(&cmd.signature),
-        "rotation_credential": cmd.rotation_credential,
     })
 }
 
@@ -919,159 +883,11 @@ async fn rotation_replay_outcome(
     })
 }
 
-/// Runner 主动换钥第一步：验证旧钥签名的换钥请求，签发一次性换钥凭证。
+/// Runner 主动换钥：验证旧钥签名（当前 active 公钥）、身份/版本/challenge
+/// 绑定后，在单一事务内消费 challenge、原子切换公钥与版本、落审计与幂等行。
 ///
-/// 本用例**不切换公钥**：唯一的切换事务仍是 [`rotate_key`]。凭证复用注册码
-/// 机制的最小必要部分（SHA-256 只存哈希、一次性条件消费、TTL），但落在
-/// 独立存储——结构性不可能被 redeem 当作首次注册码。同 request_id 重新
-/// 申请会作废旧凭证并签发新凭证（supersede，旧的从此不可用）。
-pub async fn issue_rotation_credential(
-    tx: &mut dyn IdentityTx,
-    ports: &IdentityPorts,
-    cmd: IssueRotationCredentialCommand,
-) -> Result<RotationCredentialIssued, IdentityError> {
-    let now = ports.db_now();
-    let new_public_key = validate_public_key(ALGORITHM_ED25519, &cmd.new_public_key)?;
-
-    let computer = tx
-        .computer_get(cmd.computer_id)
-        .await?
-        .ok_or(IdentityError::ComputerUnknown)?;
-    if computer.status != ComputerStatus::Active {
-        return Err(IdentityError::ComputerRetired);
-    }
-
-    // 锁序与 rotate_key 一致（challenge → [credential] → runner）。
-    let challenge = tx
-        .challenge_lock(cmd.challenge_id)
-        .await?
-        .ok_or(IdentityError::ChallengeUnknown)?;
-    if challenge.purpose != ChallengePurpose::KeyRotation {
-        return Err(IdentityError::ChallengePurposeMismatch);
-    }
-    if challenge.computer_id != cmd.computer_id {
-        return Err(IdentityError::SignatureInvalid);
-    }
-    challenge_usable(
-        &sem_domain::ChallengeFact {
-            expires_at: challenge.expires_at,
-            consumed_at: challenge.consumed_at,
-        },
-        now,
-    )?;
-    let nonce = decode_nonce(&cmd.nonce)?;
-    if ports.hasher.hash(&nonce) != challenge.nonce_hash {
-        return Err(IdentityError::NonceMismatch);
-    }
-
-    let runner = tx
-        .runner_lock_active_by_computer(challenge.computer_id)
-        .await?
-        .ok_or(IdentityError::RunnerUnknown)?;
-    // 回显 runner_id / current_key_version 必须与 challenge envelope（签名已
-    // 覆盖它们）一致；不一致 = transcript 与声明身份不符，fail-closed。
-    if runner.runner_id != challenge.runner_id
-        || runner.runner_id != cmd.runner_id
-        || cmd.current_key_version != challenge.key_version
-    {
-        return Err(IdentityError::SignatureInvalid);
-    }
-
-    let current_key = tx
-        .key_get_active(runner.runner_id)
-        .await?
-        .ok_or(IdentityError::RunnerUnknown)?;
-    if current_key.key_version != challenge.key_version {
-        return Err(IdentityError::StaleKeyVersion {
-            expected: challenge.key_version,
-            got: current_key.key_version,
-        });
-    }
-    KeyVersion(runner.current_key_version).expects_successor(KeyVersion(cmd.new_key_version))?;
-
-    // 旧钥（当前 active 公钥）对 rotation transcript 签名授权换钥请求。
-    // transcript 与 rotate_key 完全同形（跨语言向量共用 runner_key_rotation）。
-    let envelope = ChallengeEnvelope {
-        nonce: cmd.nonce.clone(),
-        ..envelope_from_row(&challenge)?
-    };
-    let rotation_fields = RotationTranscriptFields {
-        request_id: cmd.request_id,
-        new_public_key: STANDARD.encode(new_public_key),
-        new_key_version: cmd.new_key_version,
-    };
-    let message =
-        sem_protocol::auth_signed_bytes(&envelope, &cmd.authority, Some(&rotation_fields))?;
-    let signature: [u8; 64] = cmd
-        .signature
-        .as_slice()
-        .try_into()
-        .map_err(|_| IdentityError::SignatureInvalid)?;
-    ports
-        .verifier
-        .verify(&current_key.public_key, &message, &signature)?;
-
-    // 签发一次性凭证（不消费 challenge：最终切换时由 rotate_key 消费自己的
-    // challenge；两段各自一次性）。同 request_id 的未决旧凭证先作废。
-    let random = ports.random.random_32();
-    let expires_at = now + chrono::Duration::seconds(ROTATION_CREDENTIAL_TTL_SECONDS);
-    let row = RotationCredentialRow {
-        credential_id: ports.ids.new_id(),
-        request_id: cmd.request_id,
-        runner_id: runner.runner_id,
-        computer_id: challenge.computer_id,
-        random_code_hash: ports.hasher.hash(&random),
-        new_public_key_hash: ports.hasher.hash(&new_public_key),
-        from_key_version: runner.current_key_version,
-        to_key_version: cmd.new_key_version,
-        created_at: now,
-        expires_at,
-        consumed_at: None,
-        superseded_at: None,
-    };
-    let superseded_count = tx.rotation_credential_issue(row, now).await?;
-    let superseded = superseded_count > 0;
-    if superseded {
-        tx.audit_insert(audit(
-            ports.ids.as_ref(),
-            now,
-            audit_actions::RUNNER_ROTATION_CREDENTIAL_SUPERSEDED,
-            Some(challenge.computer_id),
-            Some(runner.runner_id),
-            None,
-            Some(runner.current_key_version),
-            None,
-            serde_json::json!({ "request_id": cmd.request_id.to_string() }),
-        ))
-        .await?;
-    }
-    tx.audit_insert(audit(
-        ports.ids.as_ref(),
-        now,
-        audit_actions::RUNNER_ROTATION_CREDENTIAL_ISSUED,
-        Some(challenge.computer_id),
-        Some(runner.runner_id),
-        None,
-        Some(runner.current_key_version),
-        None,
-        serde_json::json!({
-            "request_id": cmd.request_id.to_string(),
-            "to_key_version": cmd.new_key_version,
-            "expires_at": expires_at,
-        }),
-    ))
-    .await?;
-
-    Ok(RotationCredentialIssued {
-        request_id: cmd.request_id,
-        computer_id: challenge.computer_id,
-        runner_id: runner.runner_id,
-        rotation_credential: format_rotation_credential(cmd.request_id, &random),
-        expires_at,
-        superseded,
-    })
-}
-
+/// 授权只有一个因子：旧私钥对 rotation transcript（challenge envelope +
+/// rotation 字段）的签名。无第二套切换机制。
 pub async fn rotate_key(
     tx: &mut dyn IdentityTx,
     ports: &IdentityPorts,
@@ -1170,47 +986,7 @@ pub async fn rotate_key(
         .verifier
         .verify(&current_key.public_key, &message, &signature)?;
 
-    // 一次性换钥凭证：旧钥签名（主授权）之后的**额外**授权条件。格式、
-    // 请求绑定与存储存在性（锁序 challenge → runner → credential，无环：
-    // 凭证锁只在持有 runner 锁之后申请）。凭证绑定本次请求 + 新公钥 +
-    // 版本对，且只能由签发它的 runner 在其当前版本上消费。
-    let (credential_request_id, credential_random) =
-        parse_rotation_credential(&cmd.rotation_credential)?;
-    if credential_request_id != cmd.request_id {
-        return Err(IdentityError::RotationCredentialInvalid);
-    }
-    let credential = tx
-        .rotation_credential_lock_by_random_hash(ports.hasher.hash(&credential_random))
-        .await?
-        .ok_or(IdentityError::RotationCredentialInvalid)?;
-    if credential.request_id != cmd.request_id
-        || credential.runner_id != challenge.runner_id
-        || credential.computer_id != challenge.computer_id
-        || credential.new_public_key_hash != ports.hasher.hash(&new_public_key)
-        || credential.to_key_version != cmd.new_key_version
-        || credential.from_key_version != challenge.key_version
-    {
-        return Err(IdentityError::RotationCredentialInvalid);
-    }
-    if credential.superseded_at.is_some() {
-        return Err(IdentityError::RotationCredentialSuperseded);
-    }
-    if credential.consumed_at.is_some() {
-        // challenge 未消费而凭证已消费：切换事务从未提交（同一事务内两者
-        // 一起落库），属于跨请求错用，确定性拒绝。
-        return Err(IdentityError::RotationCredentialConsumed);
-    }
-    if now >= credential.expires_at {
-        return Err(IdentityError::RotationCredentialExpired);
-    }
-
-    // 提交前原子消费凭证与 challenge（并发重放 fail-closed）。
-    let credential_consumed = tx
-        .rotation_credential_consume(credential.credential_id, now)
-        .await?;
-    if !credential_consumed {
-        return Err(IdentityError::RotationCredentialConsumed);
-    }
+    // 原子消费 challenge（并发重放 fail-closed：恰一个赢家）。
     let consumed = tx.challenge_consume(cmd.challenge_id, now).await?;
     if !consumed {
         return Err(IdentityError::ChallengeAlreadyUsed);
@@ -1275,8 +1051,7 @@ pub async fn rotate_key(
             "request_id": cmd.request_id.to_string(),
             "from_key_version": runner.current_key_version,
             "to_key_version": next_version.0,
-            "authorized_by": "runner_initiated_rotation_credential",
-            "rotation_credential_id": credential.credential_id.to_string(),
+            "authorized_by": "runner_old_key_signature",
         }),
     ))
     .await?;
@@ -1703,7 +1478,7 @@ mod tests {
         }
     }
 
-    /// 每次调用递增的"随机"源：多次签发（注册码/凭证/nonce）得到不同值，
+    /// 每次调用递增的"随机"源：多次签发（注册码/nonce）得到不同值，
     /// 避免唯一哈希冲突；值本身仍确定性可复现。
     struct TestRandom(Mutex<u8>);
     impl RandomSource for TestRandom {
@@ -1792,8 +1567,6 @@ mod tests {
         keys: HashMap<(Uuid, u64), KeyRow>,
         challenges: HashMap<Uuid, ChallengeRow>,
         rotations: HashMap<Uuid, IdempotentRotationRow>,
-        rotation_credentials: HashMap<Uuid, RotationCredentialRow>,
-        rotation_credential_by_hash: HashMap<[u8; 32], Uuid>,
         sem_notices: HashMap<Uuid, SemRotationNoticeRow>,
         sem_runner_notices: HashMap<(Uuid, Uuid), SemRotationRunnerNoticeRow>,
         audit: Vec<AuditEventRow>,
@@ -2019,55 +1792,6 @@ mod tests {
             }
             self.rotations.insert(row.request_id, row);
             Ok(())
-        }
-        async fn rotation_credential_lock_by_random_hash(
-            &mut self,
-            hash: [u8; 32],
-        ) -> Result<Option<RotationCredentialRow>, IdentityError> {
-            Ok(self
-                .rotation_credential_by_hash
-                .get(&hash)
-                .and_then(|id| self.rotation_credentials.get(id))
-                .cloned())
-        }
-        async fn rotation_credential_issue(
-            &mut self,
-            row: RotationCredentialRow,
-            now: DateTime<Utc>,
-        ) -> Result<u64, IdentityError> {
-            let mut superseded = 0u64;
-            for existing in self.rotation_credentials.values_mut() {
-                if existing.request_id == row.request_id
-                    && existing.consumed_at.is_none()
-                    && existing.superseded_at.is_none()
-                {
-                    existing.superseded_at = Some(now);
-                    superseded += 1;
-                }
-            }
-            if self
-                .rotation_credential_by_hash
-                .contains_key(&row.random_code_hash)
-            {
-                return Err(key_conflict());
-            }
-            self.rotation_credential_by_hash
-                .insert(row.random_code_hash, row.credential_id);
-            self.rotation_credentials.insert(row.credential_id, row);
-            Ok(superseded)
-        }
-        async fn rotation_credential_consume(
-            &mut self,
-            id: Uuid,
-            now: DateTime<Utc>,
-        ) -> Result<bool, IdentityError> {
-            match self.rotation_credentials.get_mut(&id) {
-                Some(c) if c.consumed_at.is_none() && c.superseded_at.is_none() => {
-                    c.consumed_at = Some(now);
-                    Ok(true)
-                }
-                _ => Ok(false),
-            }
         }
         async fn sem_rotation_notice_get_open(
             &mut self,
@@ -2474,8 +2198,8 @@ mod tests {
         sig.to_vec()
     }
 
-    /// 完整的换钥凭证签发辅助：challenge(key_rotation) → 旧钥签名请求 → 凭证。
-    fn issue_credential(
+    /// 完整的换钥辅助：challenge(key_rotation) → 旧钥签名 → 组装换钥命令。
+    fn build_rotation(
         tx: &mut MemTx,
         p: &IdentityPorts,
         computer_id: Uuid,
@@ -2483,7 +2207,7 @@ mod tests {
         new_pk: u8,
         new_version: u64,
         authority: &str,
-    ) -> RotationCredentialIssued {
+    ) -> RotateCommand {
         let ch = futures_block(issue_challenge(
             tx,
             p,
@@ -2500,23 +2224,16 @@ mod tests {
             new_public_key: STANDARD.encode([new_pk; 32]),
             new_key_version: new_version,
         };
-        futures_block(issue_rotation_credential(
-            tx,
-            p,
-            IssueRotationCredentialCommand {
-                request_id,
-                computer_id,
-                challenge_id: envelope.challenge_id,
-                nonce: envelope.nonce.clone(),
-                runner_id: envelope.runner_id,
-                current_key_version: envelope.key_version,
-                new_public_key: vec![new_pk; 32],
-                new_key_version: new_version,
-                signature: sign_rotation(&envelope, authority, &rotation, 0x11),
-                authority: authority.into(),
-            },
-        ))
-        .expect("issue rotation credential")
+        RotateCommand {
+            request_id,
+            computer_id,
+            challenge_id: envelope.challenge_id,
+            nonce: envelope.nonce.clone(),
+            new_public_key: vec![new_pk; 32],
+            new_key_version: new_version,
+            signature: sign_rotation(&envelope, authority, &rotation, 0x11),
+            authority: authority.into(),
+        }
     }
 
     #[test]
@@ -2642,51 +2359,26 @@ mod tests {
         let runner_id = seed_runner(&mut tx, &p, computer_id, 0x11);
         let authority = "sem:8080";
 
-        // 第一步：旧钥签名申请 → 一次性换钥凭证。
-        let request_id = Uuid::new_v4();
-        let issued = issue_credential(&mut tx, &p, computer_id, request_id, 0x33, 2, authority);
-        assert!(!issued.superseded);
-        assert_eq!(issued.runner_id, runner_id);
-
-        // 第二步：凭证 + 新 challenge 完成切换（原子换钥）。
-        let rot_ch = futures_block(issue_challenge(
-            &mut tx,
-            &p,
-            ChallengeCommand {
-                computer_id,
-                purpose: ChallengePurpose::KeyRotation,
-                authority: authority.into(),
-            },
-        ))
-        .expect("rot challenge");
-        let envelope = rot_ch.envelope.clone();
-        let rotation = RotationTranscriptFields {
-            request_id,
-            new_public_key: STANDARD.encode([0x33u8; 32]),
-            new_key_version: 2,
-        };
-        let cmd = RotateCommand {
-            request_id,
-            computer_id,
-            challenge_id: envelope.challenge_id,
-            nonce: envelope.nonce.clone(),
-            new_public_key: vec![0x33; 32],
-            new_key_version: 2,
-            signature: sign_rotation(&envelope, authority, &rotation, 0x11),
-            authority: authority.into(),
-            rotation_credential: issued.rotation_credential,
-        };
+        // 单因子授权：旧钥签名的完整换钥请求直接切换（原子换钥）。
+        let cmd = build_rotation(&mut tx, &p, computer_id, Uuid::new_v4(), 0x33, 2, authority);
         let out = futures_block(rotate_key(&mut tx, &p, cmd.clone())).expect("rotate");
         assert_eq!(out.new_key_version, 2);
         assert!(!out.replay);
+        assert_eq!(out.runner_id, runner_id);
 
         // 旧 key revoked、新 key active、版本单调；RunnerId/ComputerId 不变。
         let runner = tx.runners.get(&runner_id).unwrap();
         assert_eq!(runner.current_key_version, 2);
         assert!(tx.keys.get(&(runner_id, 1)).unwrap().status == KeyStatus::Revoked);
         assert!(tx.keys.get(&(runner_id, 2)).unwrap().status == KeyStatus::Active);
+        assert!(
+            tx.audit
+                .iter()
+                .any(|a| a.action == audit_actions::RUNNER_KEY_ROTATED),
+            "换钥必须带审计"
+        );
 
-        // 同 request_id 重试 → replay（凭证已消费不影响幂等回执）。
+        // 同 request_id 重试 → replay（challenge 已消费不影响幂等回执）。
         let replay = futures_block(rotate_key(&mut tx, &p, cmd)).expect("replay");
         assert!(replay.replay);
         assert_eq!(replay.new_key_version, 2);
@@ -2717,7 +2409,7 @@ mod tests {
     }
 
     #[test]
-    fn rotation_rejects_stale_version_and_bad_signature() {
+    fn rotation_rejects_stale_version_bad_signature_and_identity_mismatch() {
         let now = Utc::now();
         let p = ports(now);
         let mut tx = MemTx::default();
@@ -2725,75 +2417,52 @@ mod tests {
         seed_runner(&mut tx, &p, computer_id, 0x11);
         let authority = "sem:8080";
 
-        // new_key_version 跳号 → 申请阶段即拒绝（expects_successor）。
-        let request_id = Uuid::new_v4();
-        let ch = futures_block(issue_challenge(
-            &mut tx,
-            &p,
-            ChallengeCommand {
-                computer_id,
-                purpose: ChallengePurpose::KeyRotation,
-                authority: authority.into(),
-            },
-        ))
-        .expect("rot challenge");
-        let envelope = ch.envelope.clone();
-        let rotation = RotationTranscriptFields {
-            request_id,
-            new_public_key: STANDARD.encode([0x33u8; 32]),
-            new_key_version: 3,
-        };
+        // new_key_version 跳号（1 → 3）→ 直接拒绝（expects_successor）。
+        let skip = build_rotation(&mut tx, &p, computer_id, Uuid::new_v4(), 0x33, 3, authority);
         assert_eq!(
-            futures_block(issue_rotation_credential(
-                &mut tx,
-                &p,
-                IssueRotationCredentialCommand {
-                    request_id,
-                    computer_id,
-                    challenge_id: envelope.challenge_id,
-                    nonce: envelope.nonce.clone(),
-                    runner_id: envelope.runner_id,
-                    current_key_version: envelope.key_version,
-                    new_public_key: vec![0x33; 32],
-                    new_key_version: 3,
-                    signature: sign_rotation(&envelope, authority, &rotation, 0x11),
-                    authority: authority.into(),
-                },
-            )),
+            futures_block(rotate_key(&mut tx, &p, skip)),
             Err(IdentityError::StaleKeyVersion {
                 expected: 2,
                 got: 3
             })
         );
 
-        // 合法凭证 + 正常版本号但错误签名 → 拒绝（challenge/凭证未消费）。
-        let issued = issue_credential(&mut tx, &p, computer_id, Uuid::new_v4(), 0x33, 2, authority);
-        let rot_ch = futures_block(issue_challenge(
-            &mut tx,
-            &p,
-            ChallengeCommand {
-                computer_id,
-                purpose: ChallengePurpose::KeyRotation,
-                authority: authority.into(),
-            },
-        ))
-        .expect("rot challenge");
-        let env2 = rot_ch.envelope.clone();
-        let cmd = RotateCommand {
-            request_id: issued.request_id,
-            computer_id,
-            challenge_id: env2.challenge_id,
-            nonce: env2.nonce.clone(),
-            new_public_key: vec![0x33; 32],
-            new_key_version: 2,
-            signature: vec![0; 64],
-            authority: authority.into(),
-            rotation_credential: issued.rotation_credential,
-        };
+        // 正常版本号但错误旧私钥签名 → 拒绝，且零副作用。
+        let cmd = build_rotation(&mut tx, &p, computer_id, Uuid::new_v4(), 0x33, 2, authority);
+        let mut bad_signature = cmd.clone();
+        bad_signature.signature = vec![0; 64];
         assert_eq!(
-            futures_block(rotate_key(&mut tx, &p, cmd)),
+            futures_block(rotate_key(&mut tx, &p, bad_signature)),
             Err(IdentityError::SignatureInvalid)
         );
+        assert!(tx.rotations.is_empty(), "失败轮换不得落幂等行");
+        assert!(
+            !tx.audit
+                .iter()
+                .any(|a| a.action == audit_actions::RUNNER_KEY_ROTATED),
+            "失败轮换不得写审计成功事件"
+        );
+
+        // 声明的 computer_id 与 challenge 归属不一致：payload 换成另一台
+        // 已注册机器 → transcript 与声明身份不符，fail-closed。
+        let foreign_computer = Uuid::new_v4();
+        seed_runner(&mut tx, &p, foreign_computer, 0x99);
+        let mut foreign = cmd.clone();
+        foreign.computer_id = foreign_computer;
+        assert_eq!(
+            futures_block(rotate_key(&mut tx, &p, foreign)),
+            Err(IdentityError::SignatureInvalid)
+        );
+        // 未知 ComputerId 在绑定检查之前即被拒。
+        let mut unknown = cmd.clone();
+        unknown.computer_id = Uuid::new_v4();
+        assert_eq!(
+            futures_block(rotate_key(&mut tx, &p, unknown)),
+            Err(IdentityError::ComputerUnknown)
+        );
+        // 拒绝路径不消费 challenge：原命令随后仍可完成换钥。
+        let out = futures_block(rotate_key(&mut tx, &p, cmd)).expect("rotate after rejects");
+        assert_eq!(out.new_key_version, 2);
     }
 
     #[test]
@@ -2805,11 +2474,7 @@ mod tests {
         seed_runner(&mut tx, &p, computer_id, 0x11);
         let authority = "sem:8080";
 
-        // 两份凭证都基于 version 1；第一个轮换成功后第二个必须 stale。
-        let issued1 =
-            issue_credential(&mut tx, &p, computer_id, Uuid::new_v4(), 0x33, 2, authority);
-        let issued2 =
-            issue_credential(&mut tx, &p, computer_id, Uuid::new_v4(), 0x44, 2, authority);
+        // 两个换钥挑战都在 version 1 签发（模拟并发竞争）。
         let ch1 = futures_block(issue_challenge(
             &mut tx,
             &p,
@@ -2834,12 +2499,12 @@ mod tests {
         assert_eq!(ch2.envelope.key_version, 1);
 
         let r1 = RotationTranscriptFields {
-            request_id: issued1.request_id,
+            request_id: Uuid::new_v4(),
             new_public_key: STANDARD.encode([0x33u8; 32]),
             new_key_version: 2,
         };
         let cmd1 = RotateCommand {
-            request_id: issued1.request_id,
+            request_id: r1.request_id,
             computer_id,
             challenge_id: ch1.envelope.challenge_id,
             nonce: ch1.envelope.nonce.clone(),
@@ -2847,18 +2512,17 @@ mod tests {
             new_key_version: 2,
             signature: sign_rotation(&ch1.envelope, authority, &r1, 0x11),
             authority: authority.into(),
-            rotation_credential: issued1.rotation_credential,
         };
         futures_block(rotate_key(&mut tx, &p, cmd1)).expect("first rotation");
 
-        // 第二个（同一旧版本 1 的凭证）→ stale（并发轮换分叉被拒）。
+        // 第二个（基于同一旧版本 1 的挑战）→ stale（并发轮换分叉被拒）。
         let r2 = RotationTranscriptFields {
-            request_id: issued2.request_id,
+            request_id: Uuid::new_v4(),
             new_public_key: STANDARD.encode([0x44u8; 32]),
             new_key_version: 2,
         };
         let cmd2 = RotateCommand {
-            request_id: issued2.request_id,
+            request_id: r2.request_id,
             computer_id,
             challenge_id: ch2.envelope.challenge_id,
             nonce: ch2.envelope.nonce.clone(),
@@ -2866,12 +2530,20 @@ mod tests {
             new_key_version: 2,
             signature: sign_rotation(&ch2.envelope, authority, &r2, 0x11),
             authority: authority.into(),
-            rotation_credential: issued2.rotation_credential,
         };
         assert!(matches!(
             futures_block(rotate_key(&mut tx, &p, cmd2)),
             Err(IdentityError::StaleKeyVersion { .. })
         ));
+        // 无分叉：恰一条幂等行、一把 active key。
+        assert_eq!(tx.rotations.len(), 1);
+        assert_eq!(
+            tx.keys
+                .values()
+                .filter(|k| k.status == KeyStatus::Active)
+                .count(),
+            1
+        );
     }
 
     #[test]

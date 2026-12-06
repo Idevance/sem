@@ -136,10 +136,14 @@ paths:
       description: >
         The current private key signs a rotation transcript binding request_id,
         nonce, current key_version, new public key and new_key_version
-        (must equal current+1). Switch is atomic: old version revoked, new
-        version active, ComputerId unchanged. Concurrent rotations serialize on
-        the runner row lock; the loser receives 412 STALE_KEY_VERSION.
-        Response loss is recovered by retrying the same request_id (idempotent).
+        (must equal current+1). SEM verifies the old-key signature against the
+        stored active public key together with the identity/key-version/
+        challenge/nonce bindings, then performs the atomic switch in a single
+        transaction: challenge consumed, old version revoked, new version
+        active, ComputerId unchanged, audit and idempotency recorded.
+        Concurrent rotations serialize on the runner row lock; the loser
+        receives 412 STALE_KEY_VERSION. Response loss is recovered by retrying
+        the same request_id (idempotent).
       requestBody:
         required: true
         content:
@@ -157,43 +161,6 @@ paths:
           description: Idempotent replay of a previously committed rotation
         "401": { $ref: "#/components/responses/ProtocolError" }
         "409": { $ref: "#/components/responses/ProtocolError" }
-        "410": { $ref: "#/components/responses/ProtocolError" }
-        "412": { $ref: "#/components/responses/ProtocolError" }
-        "4xx": { $ref: "#/components/responses/ProtocolError" }
-        "503": { $ref: "#/components/responses/ProtocolError" }
-  /keys/rotation-requests:
-    post:
-      summary: Request a one-time rotation credential (old-key proof; no key switch)
-      description: >
-        First step of a Runner-initiated rotation. The current private key signs
-        the rotation transcript (same shape as /keys/rotations); SEM verifies it
-        against the active key and issues a one-time credential bound to this
-        exact request (computer_id, runner_id, request_id, new public key hash,
-        from/to key versions), with a TTL and single consumption. The plaintext
-        credential is returned ONCE; SEM stores only its SHA-256. Re-requesting
-        with the same request_id invalidates (supersedes) the previous live
-        credential and issues a fresh one. The public key is NOT switched here;
-        the only switch transaction remains POST /keys/rotations.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "../json-schema/runner-identity-v1.schema.yaml#/components/schemas/RotationCredentialRequest"
-      responses:
-        "201":
-          description: Credential issued
-          content:
-            application/json:
-              schema:
-                $ref: "../json-schema/runner-identity-v1.schema.yaml#/components/schemas/RotationCredentialResult"
-        "200":
-          description: Credential re-issued (previous live credential superseded)
-          content:
-            application/json:
-              schema:
-                $ref: "../json-schema/runner-identity-v1.schema.yaml#/components/schemas/RotationCredentialResult"
-        "401": { $ref: "#/components/responses/ProtocolError" }
         "410": { $ref: "#/components/responses/ProtocolError" }
         "412": { $ref: "#/components/responses/ProtocolError" }
         "4xx": { $ref: "#/components/responses/ProtocolError" }
@@ -261,8 +228,6 @@ components:
                       SIGNATURE_INVALID | STALE_KEY_VERSION | PAYLOAD_CONFLICT |
                       METADATA_TOO_LARGE | INTERNAL_STORAGE_FAILED | TRUSTED_INGRESS_REQUIRED |
                       AUTHORITY_MISMATCH | AUTHORITY_NOT_CONFIGURED |
-                      ROTATION_CREDENTIAL_INVALID | ROTATION_CREDENTIAL_EXPIRED |
-                      ROTATION_CREDENTIAL_CONSUMED | ROTATION_CREDENTIAL_SUPERSEDED |
                       SEM_ROTATION_UNKNOWN | SEM_ROTATION_EXPIRED | SEM_ROTATION_CLOSED
                   class: { type: string, enum: [protocol, conflict, transient] }
                   retryable: { type: boolean }

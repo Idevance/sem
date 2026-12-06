@@ -24,7 +24,6 @@ components:
             - runner.auth.challenge
             - runner.auth.verify
             - runner.key.rotation
-            - runner.key.rotation_request
             - runner.sem_key_rotation.ack
         schema_version: { type: integer, const: 1 }
         request_id: { type: string, format: uuid }
@@ -172,17 +171,14 @@ components:
         request_id: { type: string, format: uuid, description: "rotation idempotency anchor" }
         payload:
           type: object
-          required: [computer_id, challenge_id, nonce, new_public_key, new_key_version, signature, rotation_credential]
+          required: [computer_id, challenge_id, nonce, new_public_key, new_key_version, signature]
           properties:
             computer_id: { type: string, format: uuid }
             challenge_id: { type: string, format: uuid }
             nonce: { type: string, pattern: "^[A-Za-z0-9_-]{43}$" }
             new_public_key: { type: string, pattern: "^[A-Za-z0-9+/]{43}=$" }
             new_key_version: { type: integer, minimum: 2 }
-            signature: { type: string, pattern: "^[A-Za-z0-9+/]{86}==$" }
-            # one-time credential issued by runner.key.rotation_request;
-            # `<request_id uuid>.<base64url 32B no pad>`, bound to this exact request.
-            rotation_credential: { type: string, minLength: 50, maxLength: 90 }
+            signature: { type: string, pattern: "^[A-Za-z0-9+/]{86}==$", description: "old (current) key over the rotation transcript (§6.3)" }
           additionalProperties: false
 
     RotationResult:
@@ -195,39 +191,6 @@ components:
         key_version: { type: integer, minimum: 1 }
         rotated_at: { type: string, format: date-time }
         replay: { type: boolean }
-      additionalProperties: false
-
-    RotationCredentialRequest:
-      type: object
-      required: [message_type, schema_version, request_id, payload]
-      properties:
-        message_type: { const: runner.key.rotation_request }
-        schema_version: { const: 1 }
-        request_id: { type: string, format: uuid, description: "rotation idempotency anchor; the credential is bound to it" }
-        payload:
-          type: object
-          required: [computer_id, challenge_id, nonce, runner_id, current_key_version, new_public_key, new_key_version, signature]
-          properties:
-            computer_id: { type: string, format: uuid }
-            challenge_id: { type: string, format: uuid }
-            nonce: { type: string, pattern: "^[A-Za-z0-9_-]{43}$" }
-            runner_id: { type: string, format: uuid, description: "must equal the challenge envelope runner_id" }
-            current_key_version: { type: integer, minimum: 1, description: "must equal the challenge envelope key_version" }
-            new_public_key: { type: string, pattern: "^[A-Za-z0-9+/]{43}=$" }
-            new_key_version: { type: integer, minimum: 2 }
-            signature: { type: string, pattern: "^[A-Za-z0-9+/]{86}==$", description: "old (current) key over the rotation transcript (§6.3)" }
-          additionalProperties: false
-
-    RotationCredentialResult:
-      type: object
-      required: [request_id, computer_id, runner_id, rotation_credential, expires_at, superseded]
-      properties:
-        request_id: { type: string, format: uuid }
-        computer_id: { type: string, format: uuid }
-        runner_id: { type: string, format: uuid }
-        rotation_credential: { type: string, minLength: 50, maxLength: 90, description: "plaintext shown ONCE; SEM stores only SHA-256" }
-        expires_at: { type: string, format: date-time }
-        superseded: { type: boolean, description: "true = a previous live credential for this request was invalidated" }
       additionalProperties: false
 
     SemRotationAckRequest:

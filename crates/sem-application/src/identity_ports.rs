@@ -99,23 +99,6 @@ pub struct IdempotentRotationRow {
     pub payload_hash: [u8; 32],
 }
 
-/// Runner 主动换钥的一次性凭证行（明文只存在于签发响应；表内只有哈希）。
-#[derive(Debug, Clone)]
-pub struct RotationCredentialRow {
-    pub credential_id: Uuid,
-    pub request_id: Uuid,
-    pub runner_id: Uuid,
-    pub computer_id: Uuid,
-    pub random_code_hash: [u8; 32],
-    pub new_public_key_hash: [u8; 32],
-    pub from_key_version: u64,
-    pub to_key_version: u64,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    pub consumed_at: Option<DateTime<Utc>>,
-    pub superseded_at: Option<DateTime<Utc>>,
-}
-
 /// SEM Service Key 轮换的全局通知行（announce 落行；closed 后不可复活）。
 #[derive(Debug, Clone)]
 pub struct SemRotationNoticeRow {
@@ -176,10 +159,6 @@ pub mod audit_actions {
     pub const RUNNER_AUTHENTICATED: &str = "runner.authenticated";
     pub const RUNNER_KEY_ROTATED: &str = "runner.key_rotated";
     pub const RUNNER_KEY_RECOVERED: &str = "runner.key_recovered";
-    /// Runner 发起换钥：SEM 验证旧钥签名后签发一次性换钥凭证。
-    pub const RUNNER_ROTATION_CREDENTIAL_ISSUED: &str = "runner.rotation_credential_issued";
-    /// 同一换钥请求重新申请：旧凭证被作废（superseded），新凭证签发。
-    pub const RUNNER_ROTATION_CREDENTIAL_SUPERSEDED: &str = "runner.rotation_credential_superseded";
     /// SEM 发起换钥：管理员 announce 落全局通知行（此时尚未投递）。
     pub const SEM_KEY_ROTATION_NOTICE_ISSUED: &str = "sem.key_rotation_notice_issued";
     /// 轮换通知已发送：随某 Runner 的 verify 响应首次投递该 Runner 的通知实例。
@@ -354,28 +333,6 @@ pub trait IdentityTx: Send {
         &mut self,
         row: IdempotentRotationRow,
     ) -> Result<(), IdentityError>;
-
-    // -- Runner 主动换钥的一次性凭证（注册码机制的最小复用） -----------------
-
-    /// `FOR UPDATE`：完成换钥时串行化同一凭证的并发消费。
-    async fn rotation_credential_lock_by_random_hash(
-        &mut self,
-        random_code_hash: [u8; 32],
-    ) -> Result<Option<RotationCredentialRow>, IdentityError>;
-    /// 签发新凭证。同 request_id 的旧凭证若仍未消费/未取代，先作废
-    /// （superseded_at）；返回被作废的凭证数（0 或 1）。
-    async fn rotation_credential_issue(
-        &mut self,
-        row: RotationCredentialRow,
-        now: DateTime<Utc>,
-    ) -> Result<u64, IdentityError>;
-    /// 条件消费（`WHERE consumed_at IS NULL AND superseded_at IS NULL`）；
-    /// false = 已被并发消费或已取代。
-    async fn rotation_credential_consume(
-        &mut self,
-        credential_id: Uuid,
-        now: DateTime<Utc>,
-    ) -> Result<bool, IdentityError>;
 
     // -- SEM Service Key 轮换通知账本 -----------------------------------------
 

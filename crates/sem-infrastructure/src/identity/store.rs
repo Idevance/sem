@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sem_application::identity_ports::{
     AuditEventRow, ChallengeRow, ComputerRow, EnrollmentRow, IdempotentRedeemRow,
-    IdempotentRotationRow, IdentityTx, KeyRow, RotationCredentialRow, RunnerRotationStatusRow,
-    RunnerRow, SemRotationNoticeRow, SemRotationRunnerNoticeRow,
+    IdempotentRotationRow, IdentityTx, KeyRow, RunnerRotationStatusRow, RunnerRow,
+    SemRotationNoticeRow, SemRotationRunnerNoticeRow,
 };
 use sem_domain::{ChallengePurpose, ComputerStatus, IdentityError, KeyStatus, RunnerStatus};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -717,112 +717,6 @@ impl IdentityTx for PgIdentityTx {
             ));
         }
         Ok(())
-    }
-
-    async fn rotation_credential_lock_by_random_hash(
-        &mut self,
-        random_code_hash: [u8; 32],
-    ) -> Result<Option<RotationCredentialRow>, IdentityError> {
-        let row = sqlx::query_as::<
-            _,
-            (
-                Uuid,
-                Uuid,
-                Uuid,
-                Uuid,
-                Vec<u8>,
-                i64,
-                i64,
-                DateTime<Utc>,
-                DateTime<Utc>,
-                Option<DateTime<Utc>>,
-                Option<DateTime<Utc>>,
-            ),
-        >(
-            "SELECT credential_id, request_id, runner_id, computer_id, new_public_key_hash, \
-             from_key_version, to_key_version, created_at, expires_at, consumed_at, superseded_at \
-             FROM runner_rotation_credential WHERE random_code_hash = $1 FOR UPDATE",
-        )
-        .bind(random_code_hash.as_slice())
-        .fetch_optional(&mut *self.tx)
-        .await
-        .map_err(|e| map_err("rotation_credential_lock_by_random_hash", e))?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        Ok(Some(RotationCredentialRow {
-            credential_id: row.0,
-            request_id: row.1,
-            runner_id: row.2,
-            computer_id: row.3,
-            random_code_hash,
-            new_public_key_hash: bytes32(row.4, "rotation_credential_lock")?,
-            from_key_version: u64::try_from(row.5)
-                .map_err(|_| IdentityError::StoreFailure("negative from_key_version".into()))?,
-            to_key_version: u64::try_from(row.6)
-                .map_err(|_| IdentityError::StoreFailure("negative to_key_version".into()))?,
-            created_at: row.7,
-            expires_at: row.8,
-            consumed_at: row.9,
-            superseded_at: row.10,
-        }))
-    }
-
-    async fn rotation_credential_issue(
-        &mut self,
-        row: RotationCredentialRow,
-        now: DateTime<Utc>,
-    ) -> Result<u64, IdentityError> {
-        // 先取代同 request_id 的活凭证（partial unique 保证至多一个），再插入。
-        let superseded = sqlx::query_scalar::<_, Uuid>(
-            "UPDATE runner_rotation_credential SET superseded_at = $1 \
-             WHERE request_id = $2 AND consumed_at IS NULL AND superseded_at IS NULL \
-             RETURNING credential_id",
-        )
-        .bind(now)
-        .bind(row.request_id)
-        .fetch_optional(&mut *self.tx)
-        .await
-        .map_err(|e| map_err("rotation_credential_issue.supersede", e))?;
-        sqlx::query(
-            "INSERT INTO runner_rotation_credential \
-             (credential_id, request_id, runner_id, computer_id, random_code_hash, \
-              new_public_key_hash, from_key_version, to_key_version, created_at, expires_at, \
-              consumed_at, superseded_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, NULL)",
-        )
-        .bind(row.credential_id)
-        .bind(row.request_id)
-        .bind(row.runner_id)
-        .bind(row.computer_id)
-        .bind(row.random_code_hash.as_slice())
-        .bind(row.new_public_key_hash.as_slice())
-        .bind(key_version_i64(row.from_key_version)?)
-        .bind(key_version_i64(row.to_key_version)?)
-        .bind(row.created_at)
-        .bind(row.expires_at)
-        .execute(&mut *self.tx)
-        .await
-        .map_err(|e| map_err("rotation_credential_issue.insert", e))?;
-        Ok(u64::from(superseded.is_some()))
-    }
-
-    async fn rotation_credential_consume(
-        &mut self,
-        credential_id: Uuid,
-        now: DateTime<Utc>,
-    ) -> Result<bool, IdentityError> {
-        let consumed = sqlx::query_scalar::<_, Uuid>(
-            "UPDATE runner_rotation_credential SET consumed_at = $1 \
-             WHERE credential_id = $2 AND consumed_at IS NULL AND superseded_at IS NULL \
-             RETURNING credential_id",
-        )
-        .bind(now)
-        .bind(credential_id)
-        .fetch_optional(&mut *self.tx)
-        .await
-        .map_err(|e| map_err("rotation_credential_consume", e))?;
-        Ok(consumed.is_some())
     }
 
     async fn sem_rotation_notice_get_open(

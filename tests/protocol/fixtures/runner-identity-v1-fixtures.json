@@ -59,32 +59,8 @@
     "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
     "new_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
     "new_key_version": 2,
-    "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
-    "rotation_credential": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0005.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
-   }
-  },
-  "rotation_request_issuance": {
-   "message_type": "runner.key.rotation_request",
-   "schema_version": 1,
-   "request_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0005",
-   "payload": {
-    "computer_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002",
-    "challenge_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0004",
-    "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
-    "runner_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003",
-    "current_key_version": 1,
-    "new_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-    "new_key_version": 2,
     "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
    }
-  },
-  "rotation_request_issuance_result": {
-   "request_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0005",
-   "computer_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002",
-   "runner_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003",
-   "rotation_credential": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0005.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
-   "expires_at": "2026-12-04T00:10:00Z",
-   "superseded": false
   },
   "verify_result_with_sem_rotation_notice": {
    "computer_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002",
@@ -221,31 +197,6 @@
    "case": "runner channel enabled without a configured canonical authority",
    "expect_status": 503,
    "expect_error_code": "AUTHORITY_NOT_CONFIGURED"
-  },
-  {
-   "case": "rotation credential malformed (bad base64 / wrong length)",
-   "expect_status": 400,
-   "expect_error_code": "ROTATION_CREDENTIAL_INVALID"
-  },
-  {
-   "case": "rotation credential bound to a different rotation request",
-   "expect_status": 400,
-   "expect_error_code": "ROTATION_CREDENTIAL_INVALID"
-  },
-  {
-   "case": "rotation credential expired",
-   "expect_status": 410,
-   "expect_error_code": "ROTATION_CREDENTIAL_EXPIRED"
-  },
-  {
-   "case": "rotation credential already consumed",
-   "expect_status": 409,
-   "expect_error_code": "ROTATION_CREDENTIAL_CONSUMED"
-  },
-  {
-   "case": "rotation credential superseded by a re-issuance",
-   "expect_status": 409,
-   "expect_error_code": "ROTATION_CREDENTIAL_SUPERSEDED"
   },
   {
    "case": "SEM rotation notice unknown",

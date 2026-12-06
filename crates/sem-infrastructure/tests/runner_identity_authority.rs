@@ -236,8 +236,6 @@ fn verify_body(envelope: &ChallengeEnvelope, signature: &str) -> Value {
 }
 
 fn rotation_body(envelope: &ChallengeEnvelope, request_id: uuid::Uuid, signature: &str) -> Value {
-    // 格式合法的占位凭证：authority 边界与签名校验先于凭证核验，
-    // 占位值不影响本文件断言的错误码。
     json!({
         "message_type": "runner.key.rotation",
         "schema_version": 1,
@@ -248,9 +246,7 @@ fn rotation_body(envelope: &ChallengeEnvelope, request_id: uuid::Uuid, signature
             "nonce": envelope.nonce,
             "new_public_key": STANDARD.encode([0x77; 32]),
             "new_key_version": 2,
-            "signature": signature,
-            "rotation_credential":
-                sem_protocol::format_rotation_credential(request_id, &[1u8; 32])
+            "signature": signature
         }
     })
 }

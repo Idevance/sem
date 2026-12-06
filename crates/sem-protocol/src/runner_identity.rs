@@ -25,8 +25,6 @@ pub const MT_ENROLLMENT_REDEEM: &str = "runner.enrollment.redeem";
 pub const MT_AUTH_CHALLENGE: &str = "runner.auth.challenge";
 pub const MT_AUTH_VERIFY: &str = "runner.auth.verify";
 pub const MT_KEY_ROTATION: &str = "runner.key.rotation";
-/// 换钥凭证申请（旧钥签名授权 → SEM 签发一次性凭证；不切换公钥）。
-pub const MT_KEY_ROTATION_REQUEST: &str = "runner.key.rotation_request";
 /// Runner 对 SEM Service Key 轮换通知的签名接受回执。
 pub const MT_SEM_KEY_ROTATION_ACK: &str = "runner.sem_key_rotation.ack";
 
@@ -71,12 +69,6 @@ pub mod error_codes {
     pub const STALE_KEY_VERSION: &str = "STALE_KEY_VERSION";
     pub const PAYLOAD_CONFLICT: &str = "PAYLOAD_CONFLICT";
     pub const METADATA_TOO_LARGE: &str = "METADATA_TOO_LARGE";
-    /// 换钥凭证格式错误、与请求绑定不符或未知（fail-closed，不区分具体原因）。
-    pub const ROTATION_CREDENTIAL_INVALID: &str = "ROTATION_CREDENTIAL_INVALID";
-    pub const ROTATION_CREDENTIAL_EXPIRED: &str = "ROTATION_CREDENTIAL_EXPIRED";
-    pub const ROTATION_CREDENTIAL_CONSUMED: &str = "ROTATION_CREDENTIAL_CONSUMED";
-    /// 同一换钥请求重新申请后旧凭证已被取代。
-    pub const ROTATION_CREDENTIAL_SUPERSEDED: &str = "ROTATION_CREDENTIAL_SUPERSEDED";
     /// SEM Service Key 轮换通知未知（未签发或已关闭）。
     pub const SEM_ROTATION_UNKNOWN: &str = "SEM_ROTATION_UNKNOWN";
     pub const SEM_ROTATION_EXPIRED: &str = "SEM_ROTATION_EXPIRED";
@@ -127,21 +119,8 @@ pub fn parse_enrollment_code(code: &str) -> Result<(Uuid, [u8; CODE_RANDOM_BYTES
 }
 
 // ---------------------------------------------------------------------------
-// 换钥凭证格式：`<request_id uuid>.<base64url 32B no pad>`（与注册码同构，
-// 但哈希落在独立表，结构性不可用于首次注册 redeem）。
+// 一次性码格式：`<uuid>.<base64url 32B no pad>`（注册码）
 // ---------------------------------------------------------------------------
-
-/// 一次性换钥凭证明文（仅签发响应返回一次；SEM 只存 SHA-256 哈希）。
-pub fn format_rotation_credential(request_id: Uuid, random: &[u8; CODE_RANDOM_BYTES]) -> String {
-    format_uuid_dot_random(request_id, random)
-}
-
-/// 解析换钥凭证 → `(request_id, random)`。
-pub fn parse_rotation_credential(
-    code: &str,
-) -> Result<(Uuid, [u8; CODE_RANDOM_BYTES]), IdentityError> {
-    parse_uuid_dot_random(code)
-}
 
 fn format_uuid_dot_random(id: Uuid, random: &[u8; CODE_RANDOM_BYTES]) -> String {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -288,10 +267,6 @@ pub struct KeyRotationPayload {
     /// 必须恰为 `current_key_version + 1`。
     pub new_key_version: u64,
     pub signature: String,
-    /// 一次性换钥凭证（`runner.key.rotation_request` 签发，格式
-    /// `<request_id uuid>.<base64url 32B no pad>`）；绑定本次请求，
-    /// 一次性消费，不能用于首次注册。
-    pub rotation_credential: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -302,44 +277,6 @@ pub struct KeyRotationResult {
     pub key_version: u64,
     pub rotated_at: DateTime<Utc>,
     pub replay: bool,
-}
-
-// ---------------------------------------------------------------------------
-// 换钥凭证申请（Runner 主动换钥第一步：旧钥签名授权，SEM 签发一次性凭证）
-// ---------------------------------------------------------------------------
-
-/// `runner.key.rotation_request` payload。旧私钥对 rotation transcript
-/// （与 `runner.key.rotation` 完全同形：challenge envelope + rotation 字段）
-/// 签名；`runner_id` / `current_key_version` 是 SEM 交叉核对的回显字段
-/// （它们同时经 challenge envelope 进入签名）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct KeyRotationRequestPayload {
-    pub computer_id: Uuid,
-    pub challenge_id: Uuid,
-    pub nonce: String,
-    /// 必须与 challenge envelope 的 runner_id 一致。
-    pub runner_id: Uuid,
-    /// 必须与 challenge envelope 的 key_version（= 当前 active 版本）一致。
-    pub current_key_version: u64,
-    /// base64（std padded）32 字节新公钥。
-    pub new_public_key: String,
-    /// 必须恰为 `current_key_version + 1`。
-    pub new_key_version: u64,
-    pub signature: String,
-}
-
-/// 凭证只签发一次：明文 `rotation_credential` 仅出现在本响应里，
-/// SEM 只存 SHA-256 哈希。同 request_id 重新申请会作废（supersede）旧凭证
-/// 并签发新凭证（`superseded = true`）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct KeyRotationRequestResult {
-    pub request_id: Uuid,
-    pub computer_id: Uuid,
-    pub runner_id: Uuid,
-    pub rotation_credential: String,
-    pub expires_at: DateTime<Utc>,
-    pub superseded: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -926,26 +863,6 @@ mod tests {
             serde_json::from_value(positive["rotation_request"].clone())
                 .expect("rotation_request 必须匹配 wire DTO");
         assert_eq!(rotation.message_type, MT_KEY_ROTATION);
-        // 凭证字段是必填的一次性授权；格式 `<request_id>.<base64url 32B>`。
-        let (cred_request_id, cred_random) =
-            parse_rotation_credential(&rotation.payload.rotation_credential)
-                .expect("rotation_credential 必须可解析");
-        assert_eq!(cred_request_id, rotation.request_id);
-        assert_eq!(
-            cred_random,
-            [
-                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-                23, 24, 25, 26, 27, 28, 29, 30, 31
-            ]
-        );
-
-        let rotation_issuance: RunnerRequestEnvelope<KeyRotationRequestPayload> =
-            serde_json::from_value(positive["rotation_request_issuance"].clone())
-                .expect("rotation_request_issuance 必须匹配 wire DTO");
-        assert_eq!(rotation_issuance.message_type, MT_KEY_ROTATION_REQUEST);
-        let issuance_result: KeyRotationRequestResult =
-            serde_json::from_value(positive["rotation_request_issuance_result"].clone())
-                .expect("rotation_request_issuance_result 必须匹配 wire DTO");
 
         let verify_with_notice: AuthVerifyResult =
             serde_json::from_value(positive["verify_result_with_sem_rotation_notice"].clone())
@@ -966,7 +883,6 @@ mod tests {
             expires_at: notice.expires_at,
         };
         let _ = sem_key_rotation_notice_signed_bytes(&notice_fields).expect("notice transcript");
-        let _ = issuance_result;
 
         let ack: RunnerRequestEnvelope<SemKeyRotationAckPayload> =
             serde_json::from_value(positive["sem_rotation_ack_request"].clone())

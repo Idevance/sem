@@ -2,7 +2,7 @@
 
 - Status: **DRAFT — implementation contract proposal**
 - Version: `1.0-draft`
-- Date: 2026-12-04 (revised 2026-12-06, R6: generation-scoped revocation and stale enrollment-code invalidation — §4.4, §8, §10, §12)
+- Date: 2026-12-04 (revised 2026-12-06, R6: generation-scoped revocation and stale enrollment-code invalidation — §4.4, §8, §10, §12; revised 2026-12-06, Runner-initiated rotation simplified to single-factor old-key signing — the one-time rotation credential and `/keys/rotation-requests` are removed from this PR before release — §6, §8, §10)
 - Scope: Linux Runner and Windows Desktop Agent client interoperability with SEM Runner Identity API.
 - Server implementation reference: [smark-sem PR #10](https://github.com/luqizheng/smark-sem/pull/10) and the remediation stack on top of it (`fix/runner-identity-*`, `fix/sem-service-key-file-permissions`, `fix/identity-audit-append-only` branches; PRs #14–#18), all Draft.
 - Related artifacts on the implementation branch: [OpenAPI draft](https://github.com/luqizheng/smark-sem/blob/feat/computer-identity-enrollment-v1/docs/protocol/openapi/runner-identity-v1-draft.yaml), [JSON Schema](https://github.com/luqizheng/smark-sem/blob/feat/computer-identity-enrollment-v1/docs/protocol/json-schema/runner-identity-v1.schema.yaml), [Rust wire DTOs](https://github.com/luqizheng/smark-sem/blob/feat/computer-identity-enrollment-v1/crates/sem-protocol/src/runner_identity.rs).
@@ -405,16 +405,14 @@ The Runner MUST verify the SEM signature, expected audience, identity tuple and 
 
 Key rotation preserves ComputerId and RunnerId. It replaces the active Runner public key and increments key_version exactly by one. The old key is revoked immediately after the transaction commits; there is no overlap period.
 
-Runner-initiated rotation is authorized by TWO independent factors: the old private key's signature over the rotation transcript (verified against the currently stored public key), and a one-time rotation credential issued by SEM (`runner.key.rotation_request`). The credential reuses the enrollment-code mechanism (256-bit CSPRNG random component, SHA-256-only storage, single conditional consumption, TTL) but lives in dedicated storage and is structurally unusable for first enrollment. The public-key switch happens only in the `/keys/rotations` transaction; there is no second switch mechanism.
+Runner-initiated rotation is authorized by a single factor: the old private key's signature over the complete rotation transcript (verified against the currently stored active public key). There is no second credential, ticket, or pre-authorization step; the public-key switch happens only in the `/keys/rotations` transaction, and there is no second switch mechanism.
 
 The full Runner-initiated flow:
 
 1. Generate the replacement key locally (§6.1).
 2. Obtain a `key_rotation` challenge (§6.2) and verify SEM's signature on it.
-3. `POST /keys/rotation-requests` with the old-key-signed rotation transcript (§6.4). SEM verifies the signature, cross-checks runner_id/current_key_version against its locked state, and returns the one-time credential — shown ONCE.
-4. Obtain a fresh `key_rotation` challenge (the first one remains unconsumed but a new one is required for the switch submission).
-5. `POST /keys/rotations` with the same request_id, the new public key, a fresh old-key signature, and the credential (§6.5). SEM verifies the signature first (primary authorization), then the credential binding (additional authorization), then performs the atomic switch.
-6. On confirmed success, promote the pending private key locally (§6.5).
+3. `POST /keys/rotations` with the old-key-signed rotation transcript (§6.4). SEM verifies the signature together with the identity, key-version, challenge and nonce bindings, then performs the atomic switch.
+4. On confirmed success, promote the pending private key locally (§6.4).
 
 ### 6.1 Generate the replacement key
 
@@ -450,35 +448,7 @@ The full transcript therefore contains all base fields plus:
 
 The top-level HTTP envelope `request_id` MUST equal the transcript's `rotation.request_id`. `new_key_version` MUST equal the current version + 1. Sign the complete transcript with the **current/old** private key using the Runner proof domain prefix.
 
-### 6.4 Request the one-time rotation credential
-
-`POST {SEM_ORIGIN}/internal/runner/v1/keys/rotation-requests`
-
-```json
-{
-  "message_type": "runner.key.rotation_request",
-  "schema_version": 1,
-  "request_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0020",
-  "payload": {
-    "computer_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002",
-    "challenge_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0021",
-    "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
-    "runner_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003",
-    "current_key_version": 1,
-    "new_public_key": "<standard-base64-32-byte-public-key>",
-    "new_key_version": 2,
-    "signature": "<old-key-signature>"
-  }
-}
-```
-
-`runner_id` and `current_key_version` are echo fields: the signature transcript already binds them through the challenge envelope, and SEM cross-checks the echoes against its locked state. The envelope `request_id` MUST equal the transcript's `rotation.request_id`; it is also the idempotency anchor and the credential's binding anchor.
-
-Success is HTTP 201 with `rotation_credential` (`<request_id>.<base64url-32B>`), `expires_at` (10 minutes), and `superseded=false`. Re-requesting with the same `request_id` and identical payload returns HTTP 200 with a NEW credential and `superseded=true`; the previous live credential for that request is invalidated (`ROTATION_CREDENTIAL_SUPERSEDED` if later presented). The plaintext credential is shown once; store it with the pending key until the switch commits. If the credential expires (10 minutes) or is lost, re-request with the same `request_id`.
-
-This endpoint never switches a key and never consumes the challenge.
-
-### 6.5 Submit rotation
+### 6.4 Submit rotation
 
 `POST {SEM_ORIGIN}/internal/runner/v1/keys/rotations`
 
@@ -493,19 +463,18 @@ This endpoint never switches a key and never consumes the challenge.
     "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
     "new_public_key": "<standard-base64-32-byte-public-key>",
     "new_key_version": 2,
-    "signature": "<old-key-signature>",
-    "rotation_credential": "<request_id>.<base64url-32B>"
+    "signature": "<old-key-signature>"
   }
 }
 ```
 
-The payload MUST carry the credential issued for this exact `request_id` with the same `new_public_key` and `new_key_version`. SEM order of verification: challenge/nonce, old-key signature (primary authorization, HTTP 401 on failure), then credential binding/one-time/TTL (HTTP 400/409/410 per code), then the atomic switch.
+SEM order of verification: computer/challenge ownership and purpose, challenge/nonce binding, old-key signature over the transcript (HTTP 401 on failure), key-version successor check (HTTP 412 on a stale contender), then the atomic switch in one transaction (challenge consumed, old key revoked, new key inserted, audit and idempotency recorded).
 
 Success is HTTP 201; an identical idempotent replay is HTTP 200. The response contains `request_id`, `computer_id`, `runner_id`, `key_version`, `rotated_at`, and `replay`.
 
 After confirmed success, atomically promote the pending private key to active local key and record the new key_version. Retain the previous key only as long as needed for safe local crash recovery, then securely retire it according to platform capabilities.
 
-**Unknown outcome:** retry the exact same rotation request with the same request_id and identical payload (the same credential is part of that payload). Do not create a second rotation request while the first outcome is unknown. The server supports idempotent recovery for the same request ID and payload. If the response was lost after commit, the old key is already invalid for new challenges; the same request retry is the recovery path.
+**Unknown outcome:** retry the exact same rotation request with the same request_id and identical payload. Do not create a second rotation request while the first outcome is unknown. The server supports idempotent recovery for the same request ID and payload. If the response was lost after commit, the old key is already invalid for new challenges; the same request retry is the recovery path.
 
 Concurrent rotation from the same old key version is serialized by SEM. A stale contender receives HTTP 412 `STALE_KEY_VERSION`.
 
@@ -598,17 +567,13 @@ Clients MUST branch on HTTP status and `error.code`, not human-readable `detail`
 | 409 | `CODE_REVOKED`, `CODE_ALREADY_CONSUMED`, `COMPUTER_ALREADY_HAS_RUNNER`, `COMPUTER_RETIRED`, `RUNNER_NOT_ACTIVE`, `PAYLOAD_CONFLICT`, `CHALLENGE_ALREADY_USED` | Do not retry with a new identity automatically |
 | 410 | `CODE_EXPIRED`, `CHALLENGE_EXPIRED` | Enrollment requires a newly issued code; auth requires a fresh challenge |
 | 412 | `STALE_KEY_VERSION` | Reload current registration state and require controlled reconciliation |
-| 400 | `ROTATION_CREDENTIAL_INVALID` | The credential is unknown, malformed, or not bound to this request/payload; do not retry unchanged |
-| 410 | `ROTATION_CREDENTIAL_EXPIRED` | Re-request a credential with the same request_id (§6.4) |
-| 409 | `ROTATION_CREDENTIAL_CONSUMED` | The credential was already consumed; treat the rotation outcome as unknown and reconcile with the same request_id |
-| 409 | `ROTATION_CREDENTIAL_SUPERSEDED` | A re-issued credential replaced this one; use the newest credential for the request |
 | 404 | `SEM_ROTATION_UNKNOWN` | Notice unknown or never delivered to this Runner; do not guess |
 | 410 | `SEM_ROTATION_EXPIRED` | Notice expired; await a fresh notice with a higher service_key_version |
 | 409 | `SEM_ROTATION_CLOSED` | Notice closed by the operator; no further acks are accepted |
 | 503 | `RUNNER_CHANNEL_DISABLED`, `AUTHORITY_NOT_CONFIGURED` | Back off; fail-closed channel/authority gate; do not downgrade to HTTP |
 | 500 | `INTERNAL_STORAGE_FAILED` | Treat outcome as potentially unknown for mutating requests; retry only with same idempotency anchor where defined |
 
-The exhaustive set is the 27 runner-channel codes in the Rust `error_codes` module; the
+The exhaustive set is the 30 runner-channel codes in the Rust `error_codes` module; the
 contract validator (`scripts/validate_sem_runner_authority.py`) cross-checks it against
 the OpenAPI `ProtocolError` list, the negative fixtures and this document, so the four
 artifacts cannot drift apart silently.
@@ -616,8 +581,7 @@ artifacts cannot drift apart silently.
 Idempotency rules:
 - Enrollment redeem: same `request_id` + same semantic payload returns original outcome; same ID + different payload is `409 PAYLOAD_CONFLICT`.
 - Enrollment redeem failure with `COMPUTER_ALREADY_HAS_RUNNER` is a deterministic constraint failure: nothing commits and the code is not consumed. A later revocation invalidates all then-outstanding codes for that Computer; re-enrollment requires a fresh code issued after revocation and a new enrollment request ID/keypair. The failed old request is not repurposed.
-- Key rotation: same `request_id` + same semantic payload (including the same `rotation_credential`) returns original outcome; same ID + different payload is `409 PAYLOAD_CONFLICT`.
-- Rotation credential request: same `request_id` + same payload re-issues a fresh credential and supersedes the previous live one (`superseded=true`); the superseded credential is permanently unusable.
+- Key rotation: same `request_id` + same semantic payload returns original outcome; same ID + different payload is `409 PAYLOAD_CONFLICT`.
 - Challenge issuance: no client idempotency guarantee; request a new challenge if response is lost.
 - Proof verification: challenge is single-use; on unknown outcome request a new challenge.
 - Never retry a mutation using a new request ID merely because the response timed out.
@@ -658,7 +622,7 @@ Both Linux and Windows implementations MUST preserve all of the following:
 11. Unknown outcomes are reconciled using the same idempotency anchor; do not create replacement identities speculatively.
 12. Loss or compromise of a private key is never repaired anonymously or automatically. The sole supported V1 identity-loss path is administrator-controlled SEM-side revocation followed by re-enrollment with a newly issued one-time code for the same ComputerId (§4.4). The pre-R6 `recover-key` command is deprecated and is not a supported V1 identity-loss path. Recommended: remove/disable it from the SEM CLI/application surface before `runner revoke` is enabled; this removal remains subject to owner decision in the lifecycle design's IDL-OD-08. If retained, it must receive a separate idempotency/locking design and independent review and must not be presented as a V1 fallback. The Runner never self-repairs, self-revokes, or re-enrolls on its own initiative, and no Runner-facing recovery/revocation HTTP endpoint exists.
 13. Identity recovery does not prove a previously running process has terminated or been isolated. The Runner must not infer execution release from identity/key recovery.
-14. Runner-initiated key rotation requires BOTH the old-key signature and a valid one-time rotation credential; the credential cannot be used for first enrollment, for another Runner, or twice.
+14. Runner-initiated key rotation is authorized solely by the old key's signature over the complete transcript; the same signed request can never enroll a first key, authorize another Runner's rotation, or commit twice (idempotency is per request_id and payload).
 15. A new SEM service public key is trusted only after the OLD pinned SEM key signed its rotation notice; it is staged as pending and promoted only on a signature that verifies under the new key. Never trust a key merely because it was received.
 16. SEM rotation notices are per-Runner (bound to computer_id, runner_id and a per-Runner nonce), single-consumption on the client, and protected against rollback by the strictly monotonic service_key_version.
 17. A Runner that has not acked the open notice is explicitly in the not-updated state on the SEM side; SEM switching its signing key before all active Runners acked is an operator error the status command is required to expose.
