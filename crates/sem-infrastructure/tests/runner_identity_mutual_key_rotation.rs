@@ -298,7 +298,7 @@ async fn sem_rotation_announce_rejects_mismatched_signer_key_id(pool: PgPool) {
     )
     .await;
     assert!(result.is_err(), "mismatched old_key_id must fail closed");
-    tx.rollback().await.expect("rollback");
+    tx.rollback().await;
 }
 
 /// Runner 认证一次并返回（assertion 结果, 通知若投递）。
