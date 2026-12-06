@@ -1,14 +1,14 @@
 # Runner Identity Renewal and Recovery Lifecycle V1 — Cross-Repository Design
 
-- Status: **PROPOSAL / READY FOR INDEPENDENT REVIEW (R5 revision — B-same Revoke + Re-enrollment, 2026-12-06; see §13)**
+- Status: **CHANGES REQUIRED — R6 remediation of R4-X findings in progress; Draft only**
 - Date: 2026-12-06
 - Scope: SEM + Linux Runner + Windows Runner identity lifecycle
 - Baseline: SEM `main` at `4c4bce7038d1d67b49fdea13e74bf94ce85810a9`
 - Related tracking: [SEM #30](https://github.com/luqizheng/smark-sem/issues/30), [Linux #16](https://github.com/luqizheng/smark-linux-runner/issues/16), [Windows #8](https://github.com/luqizheng/smark-window-runner/issues/8)
 - R3 context: [Independent review PR #29](https://github.com/luqizheng/smark-sem/pull/29)
-- R5 inputs: R4 architecture audit (`docs/reviews/r4-runner-recovery-digest-responsibility-audit-2026-12-06.md` @ `f472f6f`, branch `docs/review-r4-recovery-digest-audit-2026-12-06`) and R4-X independent expert review (`docs/reviews/r4-independent-expert-review-2026-12-06.md` @ `55afa94`, branch `docs/review-r4-independent-expert-review-2026-12-06`, delivered in the reviewer's local clone; that report commit was not pushed to origin at revision time)
+- R5 inputs: R4 architecture audit (`docs/reviews/r4-runner-recovery-digest-responsibility-audit-2026-12-06.md` @ `f472f6f`, branch `docs/review-r4-recovery-digest-audit-2026-12-06`) and R4-X independent expert review (`docs/reviews/r4-independent-expert-review-2026-12-06.md` @ `55afa94`, branch `docs/review-r4-independent-expert-review-2026-12-06`, now published on origin)
 
-> This document is a design proposal, not an approved protocol revision. It does not change wire contracts, database schema, production code, or R3 findings. Where existing behavior is described, it is explicitly separated from recommendations. Nothing in §5–§8 is implemented; the only implemented identity lifecycle on SEM today is enrollment/redeem, challenge-response authentication, planned rotation, and the existing `recover-key` command as documented in §3.2 and §4.
+ > This document is a design proposal, not an approved protocol revision. It does not change wire contracts, database schema, or production code. Nothing in §5–§8 is implemented. The pre-R6 SEM baseline contains enrollment/redeem, challenge-response authentication, planned rotation, and a legacy `recover-key` command; R6 deprecates that command and defines B-same as the sole supported V1 identity-loss path. Implementation must remove/disable the legacy command before enabling the new revoke path.
 
 ## 1. Executive decision proposal
 
@@ -20,7 +20,7 @@ The lifecycle keeps three distinct mechanisms with different authorization prope
 |---|---|---|
 | Planned renewal; current private key available | Online key rotation (`POST /internal/runner/v1/keys/rotations`), unchanged | Proof signed by current active key |
 | Identity invalidation: key lost/unavailable, key compromised (including live-key theft), host replacement, unrecoverable local Runner state | `runner revoke` (new SEM-local admin command, §5.2) followed by re-enrollment through the **existing** redeem endpoint (§5.4) — B-same keeps the ComputerId and issues a new RunnerId | Trusted SEM host operator; mandatory `--operator`/`--reason`; append-only audit receipt |
-| Lost key, same Runner registration intentionally kept (explicit operator choice, not the default path) | Existing SEM-local `recover-key` (§4.3) — unchanged existing behavior; its correction proposal is withdrawn (Appendix A) | Trusted SEM host operator + evidence references + 900s quiescence gate |
+| Legacy `recover-key` command present in the pre-R6 code baseline | **Deprecated; not an approved V1 identity-loss path.** R6 requires removal/disablement before the revoke/re-enrollment implementation is enabled | No supported operational use; use B-same only |
 | Computer retired/revoked | Neither | Fail closed; no identity resurrection |
 
 Explicitly retained decisions:
@@ -151,33 +151,13 @@ sequenceDiagram
 
 Protocol V1 specifies immediate old-key revocation after the SEM transaction commits; there is no overlap period. Unknown mutating outcomes must retry the exact same request ID and payload. A fresh challenge is not interchangeable with the original challenge for an already-created signed rotation request.
 
-### 4.3 Lost-key recovery (existing behavior; correction proposal withdrawn)
+### 4.3 Legacy `recover-key` command (pre-R6 baseline; deprecated)
 
-```mermaid
-sequenceDiagram
-    participant Operator as SEM host operator
-    participant Runner as Replacement/rebuilt Runner host
-    participant SEM as SEM local admin + identity DB
-    Runner->>Runner: Generate replacement key; protect and durably persist private key
-    Operator->>Operator: Confirm host isolation and reconcile execution ledger externally
-    Operator->>SEM: admin runner recover-key (ComputerId, public key, operator, reason, evidence refs)
-    SEM->>SEM: Check Computer active, active Runner, evidence fields, 900s gate
-    SEM->>SEM: Atomic revoke old key + activate next version + update Runner + append audit
-    SEM-->>Operator: Recovery result + next key_version
-    Operator->>Runner: Convey approved recovery result through controlled local procedure
-    Runner->>Runner: Adopt already-persisted replacement key and record version
-```
+The pre-R6 SEM baseline contains a local `recover-key` command that preserves ComputerId/RunnerId and changes the active key without proof from the old key. R4-X independently confirmed that this command has no operation ID or idempotency anchor (a repeated invocation can perform another key-version transition), and that its Computer-status read is unlocked (TOCTOU risk). Its 900-second quiescence gate also permanently blocks recovery while a stolen key continues authenticating.
 
-`recover-key` remains existing, unchanged behavior. The F-01 correction proposal that earlier revisions of this document defined for it (operation ID, expected-value gates, canonical payload digest, idempotent receipts and uniqueness guard, `identity recovery-status` read-back, Runner protected journal and adoption gates) is **withdrawn in R5** (Appendix A); the B-same path (§5) is the designed answer to the situations that correction targeted. The known, uncorrected limitations of the existing command are recorded honestly:
+**R6 disposition: this command is deprecated and is not a supported V1 identity-loss or recovery path.** The implementation work that introduces `runner revoke` MUST remove/disable the `recover-key` CLI/application mutation surface in the same release slice, so operators cannot choose between competing lifecycle mechanisms. Do not use `recover-key` as a fallback when revoke/re-enrollment is inconvenient or temporarily unavailable. No recovery journal, adoption channel, digest, or replacement-key handover protocol is retained.
 
-- The command has no operation ID, no replacement-key fingerprint in its audit detail, and no idempotency anchor: re-running it performs a second key-version transition (R4-05, independently confirmed by R4-X §2.5).
-- A lost CLI output cannot be reconciled by exact replay; the operator must inspect `identity audit` manually.
-- The 900-second quiescence gate rejects recovery whenever the current key successfully authenticated within the window. A **live-key theft where the attacker keeps authenticating** therefore has no path through `recover-key` at all — that event class is handled by the revocation path (§5.2), which is one of the reasons the revocation primitive is required regardless of direction (R4-X IR-04).
-- The Computer-status read is not locked (time-of-check-to-time-of-use risk registered in §5.3.1 for the future retirement command).
-
-Operator handover invariant for this existing path (guidance, scope unchanged): when `recover-key` is used, the replacement private key must be durably protected on the Runner host **before** its public key is handed to the SEM operator; the Runner must adopt only the exact locally persisted replacement key whose fingerprint was provided, must record the operator-confirmed key version, must not attempt ordinary authentication with the revoked old key, and must never regenerate a replacement key after SEM may have committed the supplied public key. This proposal still does not prescribe a wire API for recovery confirmation — the conveyance remains an unstandardized controlled local procedure, which is precisely why §5 is the designed path for invalidation events rather than an expanded recovery protocol.
-
-No Runner HTTP self-service recovery or revocation endpoint exists or is proposed.
+The old implementation and its tests are baseline evidence only until removal. R6 does not attempt to repair its idempotency or locking defects because it is not retained as a V1 operation. Planned key rotation remains the only in-place key change, and it continues to require proof from the current active key. Loss, compromise, or replacement of an identity is handled only by the B-same revoke + re-enrollment flow in §5.
 
 ## 5. Identity invalidation: revocation and re-enrollment (B-same)
 
@@ -197,19 +177,20 @@ No Runner HTTP self-service recovery or revocation endpoint exists or is propose
 
 ```text
 sem-server admin runner revoke --computer-id <uuid> --operator <id> --reason <text>
-                               [--expected-runner-id <uuid>]
+                               --expected-runner-id <uuid>
 ```
 
-`--computer-id`, `--operator` and `--reason` are mandatory. `--reason` must be non-empty after trimming (same rule as `recover-key`). `--expected-runner-id` is optional; when supplied it must equal the locked active RunnerId, otherwise the command fails closed before any mutation — a cheap operator double-check against revoking the wrong registration. The command resolves the **current active Runner of the Computer**; it does not accept an arbitrary RunnerId to revoke a non-active row.
+`--computer-id`, `--expected-runner-id`, `--operator` and `--reason` are all mandatory. `--reason` must be non-empty after trimming. `--expected-runner-id` MUST identify the exact active Runner generation to revoke; the command MUST NOT resolve a target by ComputerId alone. This identifier is both the operator's target confirmation and the idempotency anchor for safe replay across later re-enrollment generations.
 
 The command performs exactly one transaction; every step below is inside it, and any failure rolls the whole transaction back (including the audit append), leaving the identity state exactly as before:
 
-1. **Lock and re-check the Computer row.** `SELECT ... FROM computer WHERE computer_id=$1 FOR UPDATE` (new port; `recover_key` today reads this row unlocked — the new command must not repeat that, see §5.3.1). Unknown ComputerId → `COMPUTER_UNKNOWN`; status `retired` → reject (`COMPUTER_RETIRED`), fail closed. Retirement is terminal; a retired Computer's registrations cannot be revoked, resurrected, or re-enrolled.
-2. **Runner state check.** `SELECT ... FROM runner WHERE computer_id=$1 AND status='active' FOR UPDATE` — the same lock site already used by challenge issuance, proof verification, rotation and recovery (`runner_lock_active_by_computer`, `crates/sem-infrastructure/src/identity/store.rs`). No active row → duplicate/invalid-invocation path (step 7). If `--expected-runner-id` was supplied and does not match the locked row → reject without mutation.
-3. **Display evidence in the result (not a gate).** The locked row's `last_authenticated_at` is read for the operator-facing output and the audit receipt (§5.6). There is **no quiescence gate on revoke** — see §5.6 for the honest security consequences of that.
-4. **Revoke the active key.** `key_revoke(runner_id, current_key_version, now)` — the existing port used by rotation and recovery. Exactly one active key exists per Runner (`uq_runner_one_active_key`); after this step the old Runner possesses zero active keys. `runner.current_key_version` is left unchanged: it remains a historical record of the last version the registration used; authentication is impossible regardless because no active key row and no active registration remain.
-5. **Set Runner status to `revoked`** — new port, implemented as a compare-and-set update: `UPDATE runner SET status='revoked' WHERE runner_id=$1 AND status='active'`. The conditional form is the application-level guard: if it reports zero rows, the invocation lost a race (step 7 handles it). At commit, the row leaves the partial unique index `uq_runner_active_per_computer`, releasing the Computer's single active-Runner slot.
-6. **Append the append-only audit receipt** — action `runner.revoked` (new value; see the migration note below), with `computer_id`, `runner_id` (the revoked registration), `key_version` (the revoked key version), `operator`, and `detail`:
+1. **Lock and re-check the Computer row.** `SELECT ... FROM computer WHERE computer_id=$1 FOR UPDATE`. Unknown ComputerId → `COMPUTER_UNKNOWN`; status `retired` → reject (`COMPUTER_RETIRED`), fail closed. Retirement is terminal; a retired Computer's registrations cannot be revoked, resurrected, or re-enrolled.
+2. **Invalidate outstanding enrollment codes before taking the Runner lock.** Lock all unconsumed, unrevoked enrollment-code rows for this Computer in deterministic primary-key order and revoke them in this transaction. This prevents a code issued before the revocation (including one left unconsumed by a failed `COMPUTER_ALREADY_HAS_RUNNER` redeem) from becoming a stale credential that can enroll a Runner after this revocation. The later re-enrollment code MUST be issued only after this transaction commits. This lock order is deliberate: redeem locks its code before attempting Runner insertion; revocation must not hold the Runner row while waiting for a code row.
+3. **Runner state check.** Lock the active Runner row for the exact `(computer_id, expected_runner_id)` target. If that Runner is already revoked, look up and replay its exact `runner.revoked` receipt (step 8); if a different Runner generation is active, fail with `RUNNER_ID_MISMATCH` and do not mutate it. If the target is neither active nor represented by a prior revocation receipt, fail with `RUNNER_UNKNOWN`.
+4. **Display evidence in the result (not a gate).** The locked row's `last_authenticated_at` is read for the operator-facing output and the audit receipt (§5.6). There is **no quiescence gate on revoke** — see §5.6 for the honest security consequences of that.
+5. **Revoke the active key.** `key_revoke(runner_id, current_key_version, now)` — the existing port used by rotation and recovery. Exactly one active key exists per Runner (`uq_runner_one_active_key`); after this step the old Runner possesses zero active keys. `runner.current_key_version` is left unchanged: it remains a historical record of the last version the registration used; authentication is impossible regardless because no active key row and no active registration remain.
+6. **Set Runner status to `revoked`** — new port, implemented as a compare-and-set update: `UPDATE runner SET status='revoked' WHERE runner_id=$1 AND status='active'`. The conditional form is the application-level guard: if it reports zero rows, the invocation lost a race (step 7 handles it). At commit, the row leaves the partial unique index `uq_runner_active_per_computer`, releasing the Computer's single active-Runner slot.
+7. **Append the append-only audit receipt** — action `runner.revoked` (new value; see the migration note below), with `computer_id`, `runner_id` (the revoked registration), `key_version` (the revoked key version), `operator`, and `detail`:
 
    ```json
    {
@@ -229,9 +210,9 @@ The command performs exactly one transaction; every step below is inside it, and
    }
    ```
 
-   The `revoke_scope` block preserves the boundary discipline already used by `recover_key`'s audit detail (`crates/sem-application/src/identity.rs::recover_key`): revocation is identity-only, releases nothing, changes no execution state, and claims no process exit. Because this audit event is the **durable receipt of the revocation** (step 7), it is appended in the same transaction as the mutation; if the append fails, the entire transaction rolls back and no revocation happened.
+   The `revoke_scope` block preserves the boundary discipline already used by `recover_key`'s audit detail (`crates/sem-application/src/identity.rs::recover_key`): revocation is identity-only, releases nothing, changes no execution state, and claims no process exit. Because this audit event is the **durable receipt of the revocation** (step 8), it is appended in the same transaction as the mutation; if the append fails, the entire transaction rolls back and no revocation happened.
 
-7. **Concurrent and duplicate invocation (idempotency).** Two concurrent invocations serialize on the Computer/Runner row locks (§5.3). The loser — or any later re-run of the same command after a lost CLI output — finds no `status='active'` row. The command then deterministically resolves the duplicate path: it loads the Computer's most recent `runner.revoked` audit event and returns its original receipt (revoked RunnerId, revoked key version, timestamp, operator, reason) with an explicit `already revoked (replayed receipt)` marker, appending **no** new audit event. If the Computer has no `runner.revoked` event and no active Runner (never enrolled, or all registrations revoked and this is genuinely a stale invocation), the command fails with `RUNNER_UNKNOWN`. Repeating the command with identical arguments after a lost output therefore returns the original outcome — the property the deleted F-01 machinery tried to give `recover-key`, obtained here from the append-only audit itself, with no operation ID, no new table, and no digest.
+8. **Concurrent and duplicate invocation (generation-scoped idempotency).** The exact target is `(computer_id, expected_runner_id)`, not “the latest revoked Runner for this Computer.” On every invocation, first look for a `runner.revoked` audit receipt for that exact RunnerId; if found, return that receipt unchanged with `already revoked (replayed receipt)` and append no event, even if a newer RunnerId is now active. Otherwise lock and re-check that exact Runner row is active, then revoke it. If another RunnerId is active, fail `RUNNER_ID_MISMATCH`; never fall through to revoking the newer registration. Concurrent invocations for the same expected Runner serialize on the Computer/Runner locks; one commits and the other replays the same receipt. This makes a lost-output retry safe even after a subsequent B-same enrollment. No operation ID or digest is needed because the immutable RunnerId is the generation-scoped idempotency anchor.
 
 **Migration note.** The audit action CHECK allow-list (`migrations/0002_computer_identity.sql`) must be extended with `runner.revoked`. This is an allow-list widening: every existing row satisfies the widened constraint by construction, so the migration may replace the CHECK in one transaction (`DROP CONSTRAINT` + `ADD CONSTRAINT`) as a metadata-only change under a brief `ACCESS EXCLUSIVE` lock; at V1 audit-table scale this window is negligible, and the register's "measure first, do not assume" discipline (§5.4 runbook discipline of the previous revision) applies to scheduling. If schema review prefers the `NOT VALID` + `VALIDATE` two-step pattern instead, that is an acceptable equivalent. No historical row is rewritten; the append-only triggers of migration `0004` are untouched.
 
@@ -239,14 +220,14 @@ The command performs exactly one transaction; every step below is inside it, and
 
 ### 5.3 Concurrency, lock order, and TOCTOU analysis
 
-**Lock order.** The identity layer's global lock order is: **Computer row → Runner row (active, per Computer) → that Runner's key rows → inserts** (enrollment codes, idempotency rows, audit events are insert-only and take no row locks that participate in this order). Every existing mutating identity path already respects a compatible order: `recover_key` reads the Computer unlocked and then locks the Runner row; rotation and proof verification lock only the Runner row. A cycle requires two transactions each holding what the other wants; because at most one transaction in any pair holds a Computer-row lock while also wanting a Runner-row lock, and no path locks Runner-then-Computer, no cycle exists. The new command takes locks in the stated order and takes no lock after an insert.
+**Lock order for the new admin path.** `runner revoke` takes locks in this order: **Computer row → that Computer's outstanding enrollment-code rows (stable primary-key order) → exact Runner row → active key row(s) → append-only audit insert**. It must revoke outstanding codes before acquiring the Runner lock, because redeem locks a code row before attempting Runner insertion. The existing redeem path does not acquire the Computer row after locking a code, so it cannot form a reverse Computer/code cycle. The B-same `enrollment issue --computer-id` variant locks the Computer row, re-checks active status and absence of an active Runner, then inserts the new code. Rotation and proof verification lock Runner then key rows and never request the Computer or enrollment-code rows. The legacy `recover-key` path is deprecated and MUST be removed/disabled before the new revoke implementation ships; no supported V1 operation may race it. The database constraints remain final invariants, not substitutes for this application lock protocol.
 
 **Pairwise analysis.** In every pair, one transaction commits first and the other observes a clean, deterministic post-state; there is no interleaving that produces a half-revoked or half-enrolled committed state:
 
 | Pair | Serializable outcome | Mechanism |
 |---|---|---|
 | `revoke` vs `revoke` (same Computer) | Exactly one revocation; loser replays the winner's receipt (§5.2 step 7) | Runner-row `FOR UPDATE`; CAS status update; audit receipt |
-| `revoke` vs `recover-key` (same Computer) | If revoke commits first: recovery's `runner_lock_active_by_computer` returns no active row → `RUNNER_UNKNOWN`, no mutation. If recovery commits first: revoke revokes the registration with its **new** key version — the correct outcome (the operator asked to invalidate the registration, whatever key it currently has) | Same Runner-row lock serializes both |
+| `revoke` vs legacy `recover-key` | Not a supported concurrent state. The legacy command is deprecated and must be removed/disabled before revoke ships; the implementation gate fails if both mutation paths remain exposed | Remove/disable legacy CLI/application command before enabling revoke |
 | `revoke` vs planned rotation | Rotation holds the same Runner-row lock for its whole transaction. Rotate-first: revoke proceeds against the rotated key. Revoke-first: rotation's lock/re-check observes `status='revoked'` (its active-runner lock returns no row) → fails with `RUNNER_UNKNOWN` | Runner-row lock |
 | `revoke` vs `redeem` (new code, same Computer) | If revoke commits first: redeem's `runner_insert` succeeds (index slot released). If redeem's insert is concurrent with an uncommitted revoke, its index insertion waits on the revoking transaction and then either succeeds (revoke committed) or fails with the deterministic `uq_runner_active_per_computer` violation → `409 COMPUTER_ALREADY_HAS_RUNNER`, whole redeem transaction aborted, **code not consumed** (the consume happens later in the same transaction) | Partial unique index `uq_runner_active_per_computer` arbitrating concurrent inserts against the uncommitted status flip |
 | `revoke` vs challenge issuance / proof verification | After revoke commits: challenge issuance finds no active Runner → `404 RUNNER_UNKNOWN`; an in-flight challenge's proof verification locks the active Runner row, finds none → `404 RUNNER_UNKNOWN` (mapped `RUNNER_UNKNOWN` on this path, `409 RUNNER_NOT_ACTIVE` where a non-active registration row is resolved). Every subsequent authentication attempt of the old identity fails closed with an existing protocol error code; no new code is introduced | Runner-row lock; challenge rows simply expire unconsumed (capacity-only concern, per the protocol's existing position) |
@@ -256,11 +237,11 @@ The command performs exactly one transaction; every step below is inside it, and
 
 #### 5.3.1 Computer-status TOCTOU register (carried forward, extended)
 
-Recorded facts from current code (observations, not new behavior): the schema admits a retired Computer; `recover_key` reads the Computer row with a plain read (`computer_get`) and does not lock it; no command in the codebase writes `retired`; Computer retirement does not exist in V1.
+Recorded facts from the pre-R6 code baseline: the schema admits a retired Computer; legacy `recover_key` reads the Computer row without a lock; no command writes `retired`; Computer retirement does not exist in V1. R6 deprecates and requires removal/disablement of `recover-key`.
 
-Risk (time-of-check-to-time-of-use): once a Computer retirement command exists, it could commit between `recover_key`'s unlocked Computer-status read and that command's key-switch commit, producing a key transition on a retired Computer. The same window would exist for any new command that checks Computer status unlocked — which is why the new `runner revoke` command (§5.2 step 1) locks the Computer row and re-checks its status inside its transaction, and does not repeat `recover_key`'s unlocked read.
+Risk (time-of-check-to-time-use): the legacy `recover_key` implementation can race a future Computer-retirement command because its Computer-status read is unlocked. R6 does not carry that command into the supported V1 design; it must be removed/disabled before revoke ships. Any future retirement command must serialize on the Computer row with every remaining identity mutation path.
 
-Carried-forward requirement (future work; explicitly not implemented by this design PR): when a Computer retirement command is implemented, it must mutate Computer status under the Computer-row lock within its own transaction, and both `recover_key` and the retirement command must serialize on that row (`recover_key` must be changed to lock the Computer row before its key switch, or its use must be restricted to Computers guarded against concurrent retirement). Until that locking protocol exists and is reviewed, no Computer retirement command should ship. This entry only registers the risk and the future requirement; this PR does not implement retirement and does not modify `recover_key`.
+Carried-forward requirement: any future Computer-retirement command must mutate Computer status under the Computer-row lock and serialize with all supported identity mutations. The legacy `recover-key` path is not an exception to preserve; it is to be removed/disabled as part of the implementation gate. No Computer-retirement command should ship without a reviewed lock protocol.
 
 ### 5.4 B-same re-enrollment flow
 
@@ -291,7 +272,7 @@ sequenceDiagram
 Steps and required properties:
 
 1. **Revoke** (§5.2) — commits first, as its own transaction.
-2. **Issue a new one-time code for the existing Computer** (design-only command variant, §5.4.1). The ComputerId is retained; no new Computer row is created.
+2. **Issue a fresh one-time code only after revocation commits** (design-only command variant, §5.4.1). `runner revoke` has invalidated every pre-existing unconsumed code for the Computer; the issuance transaction locks the Computer row, verifies it is active and has no active Runner, and then inserts one new code. The ComputerId is retained; no new Computer row is created.
 3. **Redeem through the unchanged existing flow** (§4.1): fresh keypair, fresh `request_id`, single-use code consumption, new `runner` row at `key_version=1`, `enrollment.redeemed` + `runner.enrolled` audit events. The redeem endpoint, DTOs, idempotency and error codes are **unchanged**; the database partial unique index admits the new active Runner precisely because the old one is revoked.
 4. **New RunnerId.** The replacement registration receives a fresh SEM-issued RunnerId. The old RunnerId is never reused and never reactivated; `redeem` does not accept or reference it.
 5. **Old identity cannot authenticate.** From the revocation commit onward, every authentication attempt of the old registration fails closed with an existing protocol error code (§5.3, pair table). This is unconditional and does not depend on the new registration ever happening.
@@ -315,7 +296,7 @@ Steps and required properties:
 sem-server admin enrollment issue --computer-id <uuid> --operator <id> [--ttl-seconds N]
 ```
 
-Design: reuse `enrollment_insert` and the `enrollment.issued` audit event of the existing `issue_enrollment` path (`crates/sem-application/src/identity.rs::issue_enrollment`), omitting `computer_insert`. Required checks inside one transaction: Computer exists (`COMPUTER_UNKNOWN`) and is active (`COMPUTER_RETIRED` otherwise); **no active Runner on the Computer** (reject otherwise — fail early with `COMPUTER_ALREADY_HAS_RUNNER` rather than letting a useless code circulate); TTL within the existing 60–3600 s policy. Audit detail additionally records `re_enrollment: true` and `predecessor_runner_id` (§5.4 step 7) when a previously revoked registration exists.
+Design: reuse `enrollment_insert` and the `enrollment.issued` audit event of the existing `issue_enrollment` path, omitting `computer_insert`. In one transaction, lock the Computer row first; require Computer exists (`COMPUTER_UNKNOWN`), is active (`COMPUTER_RETIRED` otherwise), has no active Runner, and has a prior `runner.revoked` receipt; require TTL within 60–3600 seconds. The new code must be issued strictly after the revocation transaction. Audit detail records `re_enrollment: true` and `predecessor_runner_id` equal to the exact RunnerId revoked by the immediately preceding lifecycle action. A Computer with no prior revocation follows the initial-enrollment command, not this variant.
 
 **Operational order.** The prescribed order is **revoke → issue → redeem**. The audit chain is then chronological and self-explanatory. Issuing a code *before* revoking is not forbidden by the database — the code simply cannot be redeemed until the slot is free (`409 COMPUTER_ALREADY_HAS_RUNNER`, code not consumed, retry later succeeds) — but the prescription exists so that an issued code never outlives its intended revocation plan; an issued-but-unredeemable code must be revoked explicitly (`admin enrollment revoke`) if the plan is abandoned.
 
@@ -382,7 +363,7 @@ Transitions into `IdentityBlocked` — complete list:
 3. **New — server-reported invalid registration:** on the authentication path, `404 RUNNER_UNKNOWN`, `409 RUNNER_NOT_ACTIVE`, or `409 COMPUTER_RETIRED` returned for the persisted identity (§5.7 Q8). The client preserves all local material, stops identity-dependent operation, and surfaces an operator-visible blocked status.
 4. **New — revocation during pending rotation:** the codes of rule 3 (or `PAYLOAD_CONFLICT` reconciliation failure per §9) observed while `RotationPending` → `IdentityBlocked`, preserving the pending private key and exact request material (never clear pending on conflict — R3-X-01 discipline).
 
-There is no automatic exit from `IdentityBlocked`. Recovery from it is always operator-mediated: SEM-side resolution (revocation/re-enrollment per §5, or recovery per §4.3 when deliberately chosen), then an explicit operator-commanded local identity reset/clear on the Runner host, then a fresh enroll through the normal flow. Do not persist raw private keys in logs, command-line arguments, workspace files or Agent environments. Linux and Windows retain their native protection mechanisms.
+There is no automatic exit from `IdentityBlocked`. Resolution is always operator-mediated: SEM-side `runner revoke` followed by B-same re-enrollment per §5, then an explicit operator-commanded local identity reset/clear on the Runner host, then a fresh enroll through the normal flow. The deprecated `recover-key` path is not a supported fallback. Do not persist raw private keys in logs, command-line arguments, workspace files or Agent environments. Linux and Windows retain their native protection mechanisms.
 
 ## 7. Failure and recovery matrix
 
@@ -425,8 +406,8 @@ There is no automatic exit from `IdentityBlocked`. Recovery from it is always op
 
 ### 8.3 SEM
 
-- Keep online rotation, admin lost-key recovery (§4.3, unchanged existing behavior) and the new admin revocation (§5.2) as separate use cases with separate operator semantics; none of them is a Runner-facing HTTP capability.
-- Keep the existing recovery transaction and audit semantics; do not add a recovery or revocation HTTP endpoint in this proposal.
+- Keep online planned rotation and the new admin revocation (§5.2) as the supported identity lifecycle operations; no recovery/revocation operation is a Runner-facing HTTP capability. Remove/disable the legacy `recover-key` command before enabling `runner revoke`.
+- Do not retain the legacy `recover-key` mutation path in the V1 CLI. Do not add a recovery or revocation HTTP endpoint in this proposal.
 - Any future Runner-side automation of identity resolution must be local/operator-mediated unless a separately reviewed secure channel is approved (and any genuine receipt-authentication need is met by service-key signatures, not digests — the R4-03 conclusion, which remains correct).
 - Do not change execution state or release reservations as a side effect of identity recovery **or revocation**.
 
@@ -468,7 +449,7 @@ Tests in a library or mock HTTP harness are not evidence of real Desktop Agent/S
 - Existing online rotation endpoint remains supported; no protocol version bump is proposed.
 - Existing enrollment redemption remains usable for initial enrollment **and**, after revocation, for B-same re-enrollment; the redeem contract is unchanged — no new endpoint, no DTO change, no new error code (`COMPUTER_ALREADY_HAS_RUNNER`, `RUNNER_NOT_ACTIVE`, `RUNNER_UNKNOWN`, `CODE_*` already cover every client-observable outcome of the new flow).
 - Existing Runner versions that implement the current defective rotation retry behavior must not be considered safe for unattended rotation until R3-X-01 is fixed.
-- The `recover-key` command remains available and unchanged (its disposition — kept with warnings, restricted, or deprecated — is IDL-OD-08).
+- The pre-R6 `recover-key` command is deprecated and must be removed/disabled from the SEM admin CLI and application command surface before `runner revoke` is enabled. Its old implementation may remain temporarily only behind an unreachable compatibility/test boundary; it is not an operational fallback.
 - **One additive database migration** is required by the design: the `identity_audit_event.action` CHECK allow-list gains `runner.revoked` (§5.2 migration note). Decide only after validating the audit-table constraints, append-only guarantees and migration conventions. No other schema change is proposed; in particular, no migration backs the deleted F-01 machinery (its uniqueness guard, CHECK predicate and receipt fields are withdrawn together with the design).
 - The Runner Identity Recovery Canonicalization Spec V1 is **deleted** from the repository in this revision (Appendix A). It never had an implementation, vectors, or a consumer; deleting it removes a Draft protocol-surface commitment, not a working dependency. The transcript-JCS fixture regime (`tests/protocol/fixtures/runner-identity-crypto-v1.json` and companions) is unrelated and unchanged.
 - Linux and Windows feature branches remain feature branches until their divergence from main is reconciled and the common protocol fixtures are consumed.
@@ -485,7 +466,7 @@ Tests in a library or mock HTTP harness are not evidence of real Desktop Agent/S
 | IDL-OD-05 | Whether a recovered **or re-enrolled** Runner may accept new executions before separate execution fencing is complete | Unchanged and explicitly extended: **default deny** — a re-enrolled registration starts with zero execution rights (§5.4 step 8) | Identity operations cannot prove old process isolation |
 | IDL-OD-06 | Branch integration order for Linux/Windows identity feature branches | Unchanged: reconcile divergence explicitly after design approval | Both feature branches are ahead/behind main |
 | IDL-OD-07 | ~~Approve the Runner Identity Recovery Canonicalization Spec V1~~ | **WITHDRAWN (R5):** the spec is deleted (Appendix A); no canonicalization approval, version registry, or cross-repository vector governance is proposed anymore. The transcript-JCS fixture regime is unaffected and was never governed by IDL-OD-07 | — |
-| IDL-OD-08 | Disposition of the existing `recover-key` command now that B-same is the designed invalidation path | Recommendation: keep it available, unchanged, with its §4.3 limitations documented, and surface the revocation path as the default operator procedure for invalidation events; revisit deprecation after operational experience | Removing or gating an existing, tested administrative capability is an operations decision with incident-response implications |
+| IDL-OD-08 | Disposition of the existing `recover-key` command | **DECIDED for V1 design: deprecate and remove/disable the CLI/application mutation path before `runner revoke` ships.** B-same is the sole supported identity-loss path. No fallback to the non-idempotent, 900-second-gated legacy command is permitted. Existing implementation/tests are baseline evidence only, not a supported operational contract. | Keeping two competing identity-loss mechanisms would preserve ambiguous lifecycle semantics and the known non-idempotency/TOCTOU defects |
 
 ## 13. Review checklist and status
 
@@ -493,7 +474,7 @@ Tests in a library or mock HTTP harness are not evidence of real Desktop Agent/S
 - [x] Linux identity feature branch inspected and exact HEAD/merge base recorded.
 - [x] Windows identity feature branch inspected and exact HEAD/merge base recorded.
 - [x] Cross-repository authority boundary stated.
-- [x] Normal rotation and lost-key handling separated.
+- [x] Planned rotation separated from identity invalidation; B-same is the sole supported V1 identity-loss path; legacy `recover-key` removal is an implementation gate.
 - [x] R3-X-01 kept independent and explicitly open.
 - [x] No wire/schema/code changes included in this design PR (the one required migration is designed, not implemented).
 - [ ] Linux and Windows owners review platform-specific sections.
@@ -508,7 +489,7 @@ Tests in a library or mock HTTP harness are not evidence of real Desktop Agent/S
 
 **R5 revision record (2026-12-06).** This revision resolves the R4 and R4-X findings by direction decision rather than by patching the withdrawn machinery:
 
-- **R4-01/R4-02/R4-04, IR-01/IR-05** (Runner-side digest unimplementable, PR-internal contradiction, cost without consumer, vector-governance liability) — resolved by deletion: the Runner digest roles, the ten-field digest's cross-platform status, the vector governance, and the canonicalization spec itself are removed; no digest of any kind remains in the loss-of-identity design. The `recover-key` audit path stays as implemented today (no digest, no operation ID — its limitations are documented at §4.3, not corrected).
+- **R4-01/R4-02/R4-04, IR-01/IR-05** (Runner-side digest unimplementable, PR-internal contradiction, cost without consumer, vector-governance liability) — resolved by deletion: the Runner digest roles, the ten-field digest's cross-platform status, the vector governance, and the canonicalization spec itself are removed; no digest of any kind remains in the loss-of-identity design. The legacy `recover-key` command is deprecated and scheduled for removal/disablement; its non-idempotency and TOCTOU defects are not repaired because it is not retained as a V1 operation.
 - **R4-03** (security over-claim risk) — resolved by absence: no digest exists to over-claim; §5.7 of the withdrawn text's successor obligations live on only as the statement that any future Runner-facing automation needing genuine receipt authenticity must use service-key signatures (§8.3).
 - **R4-05** (recover-key non-idempotency) — recorded as a permanent, honestly-documented limitation of the unchanged command (§4.3); the designed answer for invalidation events is the idempotent revocation command (§5.2 step 7); whether to keep or restrict the uncorrected command is IDL-OD-08.
 - **IR-02** (direction) — implemented: §1, §5.
@@ -532,7 +513,7 @@ No code, migration, DTO, or API was changed by this revision, and nothing descri
 | A-6 | Three-repository vector governance (pinned copies, sync PRs, hard-fail CI) and vector-coverage matrix | Canon spec §§12.2–12.4, §14; design proposal §5.5 vectors paragraph, §10 cross-platform row | Pure liability with no Runner-side consumer (R4-04); the vectors never existed | Existing transcript-JCS fixture regime (unchanged) |
 | A-7 | `identity recovery-status` read-back command (`NOT_COMMITTED`/`COMMITTED_NOT_CURRENT`/`MATCHED_ACTIVE`) | Design proposal §5.4/§5.5 | Consumer was the withdrawn adoption gate | Operator inspects `identity audit` (existing command) for investigation; revocation receipts replay via §5.2 step 7 |
 
-Not deleted (verified unaffected): transcript-JCS challenge/assertion canonicalization and its fixtures; rotation idempotency (`runner_key_rotation`, payload fingerprint); redeem idempotency (`runner_enrollment_request`); enrollment-code mechanics; the `recover-key` command itself; the audit append-only guarantees; all existing protocol error codes.
+Not deleted (verified unaffected): transcript-JCS challenge/assertion canonicalization and its fixtures; rotation idempotency (`runner_key_rotation`, payload fingerprint); redeem idempotency (`runner_enrollment_request`); enrollment-code mechanics; the audit append-only guarantees; all existing protocol error codes. The legacy `recover-key` command is explicitly deprecated and must be removed/disabled before the new revoke implementation is enabled.
 
 **Appendix B — R5 additions and security analysis:**
 
@@ -548,4 +529,4 @@ Not deleted (verified unaffected): transcript-JCS challenge/assertion canonicali
 
 ---
 
-**READY FOR INDEPENDENT REVIEW — Draft only. This R5 revision implements the owner's B-same direction at design level and is itself unreviewed. Do not merge or implement based solely on this proposal. The previous R2 approval (at `6fbae88`) and R3 approval (at `893e714`) covered earlier revisions of a design whose recovery machinery this revision withdraws; neither approval covers the current text.**
+**R6 REMEDIATION IN PROGRESS — Draft only. R4-X returned CHANGES_REQUIRED. This revision addresses generation-scoped revoke idempotency, stale enrollment-code invalidation, the legacy recover-key disposition, and the associated lock-order contract. It remains unapproved and must receive a fresh independent review before implementation or merge.**
