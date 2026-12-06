@@ -230,6 +230,34 @@ Runner adopts the pending private key only after the read-back reports `MATCHED_
 
 **Why this is not a three-phase protocol:** it adds no network handshake and no PREPARE/COMMIT/CONFIRM endpoint. It makes the existing local administrative mutation idempotent and queryable, with the audit transaction as the durable outcome record. The unique storage mechanism is subject to schema review; this proposal does not claim it is migration-free.
 
+### 5.5 F-03 correction — historical replay is not current-key adoption
+
+A second-pass author-side adversarial check found that the first F-01 revision did not fully separate historical idempotency from current lifecycle eligibility. This is a design self-review, not an independent review or approval.
+
+**Deterministic operation digest**
+
+The operation digest must not depend on language-specific JSON serialization or CLI argument order. Define a versioned, domain-separated canonical byte encoding, e.g. the ASCII domain `SMARK-SEM-RUNNER-RECOVERY-V1\\0`, followed by fixed-order, length-prefixed fields for ComputerId, recovery operation ID, 32-byte public-key fingerprint, operator identifier, exact reason bytes, and both evidence-reference byte strings. Hash those bytes with SHA-256 and persist the canonicalization version. Specify UTF-8 validity and reject invalid/control-character input at the CLI boundary; do not silently trim or normalize fields after digest creation. Retries reconstruct the same canonical bytes.
+
+**Replay ordering and inactive identities**
+
+A same-ID/same-digest replay is a historical idempotency lookup, not a new recovery attempt. Resolve it before applying new-operation eligibility checks such as Computer-active, Runner-active, and the 900-second gate. The lookup must work even if the Computer or Runner has since been retired/revoked. Return the original committed receipt with `replay=true`; do not reactivate anything. A same ID with a different digest always conflicts, regardless of current lifecycle state. For a genuinely new operation ID, all existing active Computer/Runner and quiescence checks still apply.
+
+**Three distinct read-back outcomes**
+
+The read-only status command must return one of:
+
+- `NOT_COMMITTED`: no committed operation record exists (or `UNRESOLVED` if the implementation cannot distinguish an in-flight transaction safely).
+- `COMMITTED_NOT_CURRENT`: the historical operation exists, but Computer is inactive, Runner is not the active Runner or is revoked, key version has moved, or active-key fingerprint differs.
+- `MATCHED_ACTIVE`: in one consistent database snapshot, Computer is active, the recorded Runner remains the active Runner and is active, current key version equals the operation target version, and active-key fingerprint equals the recorded replacement fingerprint.
+
+Return the historical operation receipt separately from the current identity snapshot. The current-state check must include Computer and Runner lifecycle status, not merely the public-key row. It must read the current Computer/Runner/key state consistently (single SQL statement or transaction snapshot).
+
+**Runner adoption rule**
+
+Only `MATCHED_ACTIVE` authorizes local key adoption. A historical replay receipt alone never does. If a response was lost and the identity was subsequently retired/revoked or the key superseded, exact replay still returns the original receipt, but status is `COMMITTED_NOT_CURRENT`; Runner must retain its protected journal and must not adopt the historical key. The status read is an observation, not a lease: a later rotation/revocation may make the key unusable, and identity adoption never grants execution permission.
+
+This correction adds no network handshake, no Runner-facing recovery endpoint, and no PREPARE/COMMIT/CONFIRM protocol.
+
 ## 6. Minimal state model (client-local proposal)
 
 This is a local operational model, not a new SEM database state machine or wire enum.
@@ -305,8 +333,8 @@ This does not require a three-phase protocol. It repairs the existing idempotenc
 
 | Layer | Required tests |
 |---|---|
-| SEM application | Existing recovery gates remain green; Computer retired rejection; key version monotonicity; old-key revocation; audit rollback; same-operation replay; same-ID/different-payload conflict; duplicate/concurrent invocation; idempotency uniqueness guard |
-| SEM HTTP/CLI | No anonymous recovery endpoint; admin command requires operation ID/operator/reason/evidence refs; lost-output exact retry; read-only recovery-status returns audit + active fingerprint; no secret leakage |
+| SEM application | Existing recovery gates remain green; Computer retired rejection; key version monotonicity; old-key revocation; audit rollback; same-operation replay before lifecycle/quiescence gates; same-ID/different-payload conflict; duplicate/concurrent invocation; idempotency uniqueness guard; replay after retirement/revocation; replay after a later key rotation |
+| SEM HTTP/CLI | No anonymous recovery endpoint; admin command requires operation ID/operator/reason/evidence refs; lost-output exact retry; read-only recovery-status returns audit + Computer/Runner lifecycle + active fingerprint from one snapshot; NOT_COMMITTED vs COMMITTED_NOT_CURRENT vs MATCHED_ACTIVE; no secret leakage |
 | Linux store | Crash points around temp write/fsync/rename/dir fsync; corrupt/truncated pending file; restrictive permissions; multi-process lock contention |
 | Linux client | Exact rotation replay after lost response and restart; PAYLOAD_CONFLICT preserves pending key; recovery journal persists operation ID; adoption requires MATCHED_ACTIVE + exact identifiers/version/fingerprint |
 | Windows store | DPAPI user/profile unavailable; crash points around temp write/flush/replace; corrupted pending data; no secret output |
@@ -352,4 +380,4 @@ Tests in a library or mock HTTP harness are not evidence of real Desktop Agent/S
 - [ ] Independent security/architecture re-review.
 - [ ] Owner decisions IDL-OD-01..06 recorded.
 
-**REVISION_READY_FOR_INDEPENDENT_REVIEW — Draft only. F-01/F-02 remain unapproved until re-review. Do not merge or implement based solely on this proposal.**
+**REVISION_READY_FOR_INDEPENDENT_REVIEW — Draft only. F-01/F-02/F-03 remain unapproved until independent re-review. Do not merge or implement based solely on this proposal.**
