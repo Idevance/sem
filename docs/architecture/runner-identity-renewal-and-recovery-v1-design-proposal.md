@@ -1,6 +1,6 @@
 # Runner Identity Renewal and Recovery Lifecycle V1 — Cross-Repository Design
 
-- Status: **PROPOSAL / READY_FOR_INDEPENDENT_REVIEW**
+- Status: **PROPOSAL / REVISION_READY_FOR_INDEPENDENT_REVIEW**
 - Date: 2026-12-06
 - Scope: SEM + Linux Runner + Windows Runner identity lifecycle
 - Baseline: SEM `main` at `4c4bce7038d1d67b49fdea13e74bf94ce85810a9`
@@ -43,7 +43,7 @@ This follows SEM `AGENTS.md` rule 3 and the existing identity protocol's stateme
 
 - No PREPARE/COMMIT/CONFIRM protocol.
 - No new Re-enrollment HTTP endpoint, anonymous recovery endpoint, or new identity state machine.
-- No database migration or wire DTO/schema change in this design PR.
+- No production code or wire DTO change in this design PR. A narrowly scoped SEM database migration may be required for the recovery-operation uniqueness guard; this remains a design decision pending migration/schema review.
 - No automatic enrollment-code re-issue for an already-active Computer.
 - No execution release, reservation transfer, process termination, or host-isolation claim as a side effect of key recovery.
 - No TLS/HTTPS implementation, proxy configuration, or deployment rehearsal. SEM `AGENTS.md` rule 2 defers transport security work until after SEM 2.0.
@@ -161,7 +161,7 @@ sequenceDiagram
     Runner->>Runner: Adopt already-persisted replacement key and record version
 ```
 
-The final two steps are **not yet a standardized Runner workflow**. The server-side command exists, but a safe, documented cross-platform adoption procedure remains a design gap. No Runner HTTP self-service recovery endpoint exists.
+The final two steps are **not yet a standardized Runner workflow**. The server-side command exists, but a safe, documented cross-platform adoption procedure remains a design gap. F-01 below defines the required operator operation ID, exact retry, and read-back contract. No Runner HTTP self-service recovery endpoint exists.
 
 ## 5. Recovery semantics and hard safety boundaries
 
@@ -198,6 +198,38 @@ After SEM reports success:
 
 This proposal intentionally does not prescribe a new wire API for recovery confirmation. The operator runbook and platform-specific local journal format require independent review before implementation.
 
+### 5.4 F-01 correction proposal — idempotent operator recovery and authoritative read-back
+
+**Problem being corrected:** the current `recover-key` command has no stable operation ID, its audit detail has no replacement-key fingerprint, and its output does not let an operator reconcile a lost response. Re-running the current command performs another key-version transition. This is a P1 blocker; the following is a proposed correction, not current behavior.
+
+**Operation preparation and identity**
+
+1. Before any SEM mutation, Runner creates a cryptographically random UUID `recovery_operation_id` and durably stores it with the protected replacement private key, ComputerId, expected RunnerId, source key version, and SHA-256 fingerprint of the 32-byte replacement public key.
+2. The operator receives that operation ID and the matching public key through the existing controlled local procedure. The CLI requires `--recovery-operation-id` on every `recover-key` invocation. The ID is scoped to one immutable ComputerId; it is not an HTTP request ID and does not create a Runner-facing recovery endpoint.
+3. The operation payload digest binds the operation ID, ComputerId, public-key fingerprint, operator, reason, and both evidence references. Reusing the same operation ID with any different bound value is a conflict. In particular, a different public-key fingerprint must always fail closed.
+
+**SEM transaction and idempotency**
+
+1. `recover_key` validates the command, locks the active Runner row for the Computer (the existing serialization point), then looks up a prior `runner.key_recovered` audit event by `(computer_id, recovery_operation_id)` before calculating/applying a new key version.
+2. If a prior event exists and its stored payload digest matches, return its original RunnerId, source/target versions, fingerprint and timestamp as an idempotent replay; do not mutate keys or append a second recovery event. If any bound value differs, return a deterministic conflict and do not mutate.
+3. For a new operation, keep the existing 900-second gate and all current safety checks. In the same transaction as old-key revocation/new-key activation/version update, append the recovery audit event containing `recovery_operation_id`, public-key SHA-256 fingerprint, payload digest, source/target key versions and existing evidence/audit details.
+4. Add a database uniqueness guard for `(computer_id, recovery_operation_id)` on `runner.key_recovered` events. The Runner-row lock is the normal serialization mechanism; the database guard is the final invariant against alternate writers or future code paths. Whether this can be implemented as a partial expression index over the existing append-only audit JSONB or needs a dedicated operation table must be verified against actual migration constraints before implementation. Do not silently assume no migration is needed.
+5. A repeated invocation with the same operation ID and same payload must return the original outcome even after process restart or lost CLI output. A repeated invocation with a different fingerprint/payload must fail without changing the active key.
+
+**Authoritative read-back**
+
+Add a read-only SEM-local command, e.g. `sem-server admin identity recovery-status --computer-id ... --recovery-operation-id ...`, which returns:
+- the matching committed recovery audit event (operation ID, RunnerId, source/target versions, public-key fingerprint, operation digest and timestamp); and
+- the currently active key version and SHA-256 public-key fingerprint, obtained from the authoritative key table.
+
+The command reports `MATCHED_ACTIVE` only when ComputerId, RunnerId, target key version and fingerprint all match. If the audit event is absent, the operation is unresolved/not committed. If the event exists but the active key version or fingerprint differs, report `NOT_CURRENT`/mismatch and fail closed; never tell Runner to adopt a historical key that is no longer active. It exposes public-key fingerprints only, never private material. The existing generic audit listing may remain for investigation but is not a substitute for this machine-checkable result.
+
+**Runner adoption rule**
+
+Runner adopts the pending private key only after the read-back reports `MATCHED_ACTIVE` and all returned identifiers/fingerprint/version match its protected local recovery journal. A lost `recover-key` response is resolved by re-running the exact same command with the same operation ID and same payload, then using read-back; it is never resolved by generating another key or invoking a new operation ID. Keep the protected journal until local active-key promotion is durable and the matching result is recorded.
+
+**Why this is not a three-phase protocol:** it adds no network handshake and no PREPARE/COMMIT/CONFIRM endpoint. It makes the existing local administrative mutation idempotent and queryable, with the audit transaction as the durable outcome record. The unique storage mechanism is subject to schema review; this proposal does not claim it is migration-free.
+
 ## 6. Minimal state model (client-local proposal)
 
 This is a local operational model, not a new SEM database state machine or wire enum.
@@ -223,7 +255,7 @@ Do not persist raw private keys in logs, command-line arguments, workspace files
 | Runner crashes after rotation commit, before local promotion | Yes | On restart replay exact original request to obtain original result, then promote pending key | None if exact request material survived |
 | Replacement key generated but not handed to SEM | No | Retain or safely abandon pending recovery material; current identity remains as-is if still usable | Decide whether to proceed or cancel |
 | SEM recover-key rejects due to recent authentication | No | Keep recovery-prepared state; do not assume old host is isolated | Investigate active host/identity; wait only if operationally safe |
-| SEM recover-key commits; operator response lost | Yes | Retain prepared key; do not use old key; do not generate another replacement key | Inspect SEM audit/current key version and reconcile against public-key fingerprint |
+| SEM recover-key commits; operator response lost | Yes | Retain prepared key; do not use old key; do not generate another replacement key | Re-run the exact command with the same operation ID/payload; use `identity recovery-status` and require `MATCHED_ACTIVE` |
 | SEM commits; Runner local store write fails | Yes | Keep replacement private key in protected pending storage; remain blocked; never clear pending | Repair local storage/profile, then retry adoption |
 | Runner restarts after SEM recovery but before adoption | Yes | Load protected pending recovery material and require operator-confirmed matching version/fingerprint | Reconcile from SEM audit/current key state |
 | Computer retired | No recovery allowed | Fail closed; no automatic re-enrollment | Create a new Computer only through explicit lifecycle/admin decision |
@@ -273,12 +305,12 @@ This does not require a three-phase protocol. It repairs the existing idempotenc
 
 | Layer | Required tests |
 |---|---|
-| SEM application | Existing recovery gates remain green; Computer retired rejection; key version monotonicity; old-key revocation; audit rollback |
-| SEM HTTP/CLI | No anonymous recovery endpoint; admin command requires operator/reason/evidence refs; no secret leakage |
+| SEM application | Existing recovery gates remain green; Computer retired rejection; key version monotonicity; old-key revocation; audit rollback; same-operation replay; same-ID/different-payload conflict; duplicate/concurrent invocation; idempotency uniqueness guard |
+| SEM HTTP/CLI | No anonymous recovery endpoint; admin command requires operation ID/operator/reason/evidence refs; lost-output exact retry; read-only recovery-status returns audit + active fingerprint; no secret leakage |
 | Linux store | Crash points around temp write/fsync/rename/dir fsync; corrupt/truncated pending file; restrictive permissions; multi-process lock contention |
-| Linux client | Exact rotation replay after lost response and restart; PAYLOAD_CONFLICT preserves pending key; recovery adoption mismatch fails closed |
+| Linux client | Exact rotation replay after lost response and restart; PAYLOAD_CONFLICT preserves pending key; recovery journal persists operation ID; adoption requires MATCHED_ACTIVE + exact identifiers/version/fingerprint |
 | Windows store | DPAPI user/profile unavailable; crash points around temp write/flush/replace; corrupted pending data; no secret output |
-| Windows client | Exact rotation replay after lost response and restart; PAYLOAD_CONFLICT preserves pending key; recovery adoption mismatch fails closed |
+| Windows client | Exact rotation replay after lost response and restart; PAYLOAD_CONFLICT preserves pending key; DPAPI journal persists operation ID; adoption requires MATCHED_ACTIVE + exact identifiers/version/fingerprint |
 | Cross-platform | Same canonical request fixtures, fingerprints, status semantics and failure matrix; no platform-specific wire dialect |
 | Real E2E | SEM + Linux Runner + Windows Runner; drop response after server commit; kill client before local promotion; restart; verify same IDs/version/key and audit outcome |
 | Execution safety | Prove identity recovery leaves execution/release state unchanged; separately verify execution fencing/recovery policy |
@@ -292,7 +324,7 @@ Tests in a library or mock HTTP harness are not evidence of real Desktop Agent/S
 - Existing enrollment redemption remains initial enrollment only; it is not repurposed for active identities.
 - Existing Runner versions that implement the current defective retry behavior must not be considered safe for unattended rotation until R3-X-01 is fixed.
 - Linux and Windows feature branches remain feature branches until their divergence from main is reconciled and the common protocol fixtures are consumed.
-- No database migration is required for this proposal.
+- A SEM migration may be required for a uniqueness guard on recovery operation IDs; decide only after validating the existing audit-table constraints, append-only guarantees and migration conventions. No Runner wire-protocol migration is proposed.
 - No TLS work is included; transport-security work remains deferred until after SEM 2.0 by owner rule.
 
 ## 12. Owner decisions required
@@ -300,7 +332,7 @@ Tests in a library or mock HTTP harness are not evidence of real Desktop Agent/S
 | ID | Decision | Recommendation | Why it remains an Owner decision |
 |---|---|---|---|
 | IDL-OD-01 | Confirm no new Re-enrollment API/state machine in V1 | Approve reuse of online rotation + admin recover-key | This changes the earlier exploratory Re-enrollment direction |
-| IDL-OD-02 | Define the operator-mediated recovery adoption UX | Minimal protected local journal + fingerprint/version confirmation | CLI/Desktop UX and operator workflow are product/operations choices |
+| IDL-OD-02 | Confirm the operator-mediated recovery operation contract and UX | Stable local operation UUID; exact CLI retry; read-only audit + active-key fingerprint read-back; protected local journal | CLI/Desktop UX and operator workflow are product/operations choices |
 | IDL-OD-03 | Decide whether Linux identity CLI and future Runner process share one directory | If shared, require OS-level single-writer lock | Deployment topology is not yet frozen |
 | IDL-OD-04 | Confirm Windows single-process Desktop Agent owns identity lifecycle | Preserve current user-session model | Must align with Desktop Agent startup/Tray/Exit decisions |
 | IDL-OD-05 | Define whether a recovered Runner may accept new executions before separate execution fencing is complete | Default deny until execution-safety policy says otherwise | Identity recovery itself cannot prove old process isolation |
@@ -316,7 +348,8 @@ Tests in a library or mock HTTP harness are not evidence of real Desktop Agent/S
 - [x] R3-X-01 kept independent and explicitly open.
 - [x] No wire/schema/code changes included.
 - [ ] Linux and Windows owners review platform-specific sections.
-- [ ] Independent security/architecture review.
+- [x] First adversarial security/architecture review completed; F-01/F-02 require this revision and re-review.
+- [ ] Independent security/architecture re-review.
 - [ ] Owner decisions IDL-OD-01..06 recorded.
 
-**READY_FOR_INDEPENDENT_REVIEW — Draft only. Do not merge or implement based solely on this proposal.**
+**REVISION_READY_FOR_INDEPENDENT_REVIEW — Draft only. F-01/F-02 remain unapproved until re-review. Do not merge or implement based solely on this proposal.**
