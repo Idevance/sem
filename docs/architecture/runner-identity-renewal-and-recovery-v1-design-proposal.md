@@ -74,7 +74,7 @@ The two Runner feature branches are not fast-forward equivalents of main. Any fu
 | Redeem enrollment | `crates/sem-application/src/identity.rs::redeem`; `crates/sem-infrastructure/src/identity/runner_api.rs` | Atomic single-use code consumption, new Runner creation, initial public-key binding and idempotency record |
 | Authenticate | `crates/sem-application/src/identity.rs::issue_challenge/verify_authentication` | Challenge is purpose/identity/key-version bound; Runner proves possession of active private key |
 | Planned rotation | `crates/sem-application/src/identity.rs::rotate_key`; `runner_api.rs` | Old key authorizes new public key; SEM atomically revokes old key, activates next key, increments version and records idempotency/audit |
-| Lost-key recovery | `crates/sem-application/src/identity.rs::recover_key`; `apps/sem-server/src/cli.rs` | SEM-local admin operation; preserves ComputerId/RunnerId; rotates active key/version without old-key proof |
+| Legacy `recover-key` (deprecated; pre-R6) | `crates/sem-application/src/identity.rs::recover_key`; `apps/sem-server/src/cli.rs` | SEM-local admin operation in the pre-R6 baseline; preserves ComputerId/RunnerId and rotates active key/version without old-key proof; not a supported V1 identity-loss path |
 | Recovery gates/tests | `crates/sem-infrastructure/tests/runner_identity_recovery_gate.rs` | Real PostgreSQL tests cover quiescence, old-key invalidation, transaction rollback, auth-vs-recovery serialization, and no execution-table writes |
 | Runner revocation | schema `migrations/0002_computer_identity.sql` (`runner.status IN ('active','revoked')`, partial unique index `uq_runner_active_per_computer`) | **Schema-expressible but commandless**: no code path writes `status='revoked'`, the audit action enum has no `runner.revoked`, and no CLI surface exists. §5.2 designs the command; it is not implemented |
 
@@ -235,11 +235,11 @@ The command performs exactly one transaction; every mutation below is inside it,
 
 #### 5.3.1 Computer-status TOCTOU register (carried forward, extended)
 
-Recorded facts from the pre-R6 code baseline: the schema admits a retired Computer; legacy `recover_key` reads the Computer row without a lock; no command writes `retired`; Computer retirement does not exist in V1. R6 deprecates and requires removal/disablement of `recover-key`.
+Recorded facts from the pre-R6 code baseline: the schema admits a retired Computer; legacy `recover_key` reads the Computer row without a lock; no command writes `retired`; Computer retirement does not exist in V1. R6 deprecates the command; removal is recommended but remains subject to IDL-OD-08.
 
-Risk (time-of-check-to-time-use): the legacy `recover_key` implementation can race a future Computer-retirement command because its Computer-status read is unlocked. R6 does not carry that command into the supported V1 design; it must be removed/disabled before revoke ships. Any future retirement command must serialize on the Computer row with every remaining identity mutation path.
+Risk (time-of-check-to-time-use): the legacy `recover_key` implementation can race a future Computer-retirement command because its Computer-status read is unlocked. Under the recommended IDL-OD-08 disposition it is removed before revoke ships; if retained, it must be redesigned and independently reviewed before coexistence. Any future retirement command must serialize on the Computer row with every remaining identity mutation path.
 
-Carried-forward requirement: any future Computer-retirement command must mutate Computer status under the Computer-row lock and serialize with all supported identity mutations. The legacy `recover-key` path is not an exception to preserve; it is to be removed/disabled as part of the implementation gate. No Computer-retirement command should ship without a reviewed lock protocol.
+Carried-forward requirement: any future Computer-retirement command must mutate Computer status under the Computer-row lock and serialize with all supported identity mutations. Under the recommended IDL-OD-08 disposition, legacy `recover-key` is removed; if retained, it is not exempt from this lock protocol and must be redesigned. No Computer-retirement command should ship without a reviewed lock protocol.
 
 ### 5.4 B-same re-enrollment flow
 
@@ -405,7 +405,7 @@ There is no automatic exit from `IdentityBlocked`. Resolution is always operator
 ### 8.3 SEM
 
 - Keep online planned rotation and the new admin revocation (§5.2) as the supported identity lifecycle operations;
-- Do not retain the legacy `recover-key` mutation path in the V1 CLI. Do not add a recovery or revocation HTTP endpoint in this proposal.
+- Do not present the legacy `recover-key` mutation path as a supported V1 identity-loss operation. Recommended: remove it from the V1 CLI; if the owner elects to retain it, it requires a separately reviewed idempotency/locking redesign. Do not add a recovery or revocation HTTP endpoint in this proposal.
 - Any future Runner-side automation of identity resolution must be local/operator-mediated unless a separately reviewed secure channel is approved (and any genuine receipt-authentication need is met by service-key signatures, not digests — the R4-03 conclusion, which remains correct).
 - Do not change execution state or release reservations as a side effect of identity recovery **or revocation**.
 
@@ -472,7 +472,7 @@ Tests in a library or mock HTTP harness are not evidence of real Desktop Agent/S
 - [x] Linux identity feature branch inspected and exact HEAD/merge base recorded.
 - [x] Windows identity feature branch inspected and exact HEAD/merge base recorded.
 - [x] Cross-repository authority boundary stated.
-- [x] Planned rotation separated from identity invalidation; B-same is the sole supported V1 identity-loss path; legacy `recover-key` removal is an implementation gate.
+- [x] Planned rotation separated from identity invalidation; B-same is the sole supported V1 identity-loss path; legacy `recover-key` is deprecated and its disposition is tracked by IDL-OD-08.
 - [x] R3-X-01 kept independent and explicitly open.
 - [x] No wire/schema/code changes included in this design PR (the one required migration is designed, not implemented).
 - [ ] Linux and Windows owners review platform-specific sections.
@@ -489,7 +489,7 @@ Tests in a library or mock HTTP harness are not evidence of real Desktop Agent/S
 
 **R5 revision record (2026-12-06).** R5 adopted B-same and removed the withdrawn recovery-digest machinery. R6 is a corrective follow-up; its additional changes are recorded separately below.
 
-- **R4-01/R4-02/R4-04, IR-01/IR-05** (Runner-side digest unimplementable, PR-internal contradiction, cost without consumer, vector-governance liability) — resolved by deletion: the Runner digest roles, the ten-field digest's cross-platform status, the vector governance, and the canonicalization spec itself are removed; no digest of any kind remains in the loss-of-identity design. The legacy `recover-key` command is deprecated and scheduled for removal/disablement; its non-idempotency and TOCTOU defects are not repaired because it is not retained as a V1 operation.
+- **R4-01/R4-02/R4-04, IR-01/IR-05** (Runner-side digest unimplementable, PR-internal contradiction, cost without consumer, vector-governance liability) — resolved by deletion: the Runner digest roles, the ten-field digest's cross-platform status, the vector governance, and the canonicalization spec itself are removed; no digest of any kind remains in the loss-of-identity design. The legacy `recover-key` command is deprecated; removal/disablement is recommended but pending IDL-OD-08 owner decision.
 - **R4-03** (security over-claim risk) — resolved by absence: no digest exists to over-claim; §5.7 of the withdrawn text's successor obligations live on only as the statement that any future Runner-facing automation needing genuine receipt authenticity must use service-key signatures (§8.3).
 - **R4-05** (recover-key non-idempotency) — addressed in the supported V1 design by deprecating the legacy mutation path; the recommended owner disposition is removal/disablement. B-same is the sole supported identity-loss path and revoke replay is generation-scoped by mandatory RunnerId.
 - **IR-02** (direction) — implemented: §1, §5.
