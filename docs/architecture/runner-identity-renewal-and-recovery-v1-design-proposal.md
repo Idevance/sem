@@ -84,7 +84,7 @@ The architecture implementation record is `docs/architecture/computer-identity-e
 | Identity store | `src/sem_identity/store.rs` | Identity and pending documents use restrictive permissions and crash-conscious temp-write/fsync/rename/directory-fsync behavior; corruption fails closed |
 | Operator CLI | `src/bin/smark-identity-ctl.rs` | Separate process from any future long-running Runner integration; supports enroll/authenticate/rotate/status |
 | Rotation retry | `SemIdentityClient::rotate` | Re-fetches challenge while reusing request_id; `PAYLOAD_CONFLICT` currently clears pending rotation — R3-X-01 |
-| Process coordination | identity store/client | No shared cross-process identity-directory lock was found in the reviewed feature branch; multiple CLI/client processes could race local state |
+| Process coordination | identity store/client | No shared cross-process identity-directory lock was found in the reviewed feature branch. The reviewed branch has a separate CLI process; if multiple invocations or a future long-running client can touch the same identity directory concurrently, they can race pending-state transitions. Enforce a single-writer boundary before enabling that topology |
 
 The Linux repository's reviewed feature-branch tree contains no root `AGENTS.md`. Before implementation/integration, add repository-local governance rules requiring SEM contract authority, no protocol dialects, credential hygiene, fail-closed identity handling, accurate execution-exit claims, and the external-Agent-only Runner boundary. That governance addition is not part of this design-only PR.
 
@@ -94,7 +94,7 @@ The Linux repository's reviewed feature-branch tree contains no root `AGENTS.md`
 |---|---|---|
 | Identity client | `src-csharp/WindowRunner.Sem/SemIdentityClient.cs` | Enroll, authenticate and rotate client; existing identity blocks fresh enroll |
 | Identity store | `src-csharp/WindowRunner.Sem/IdentityStore.cs` | DPAPI CurrentUser-protected documents; temp write, flush-to-disk and replace; unavailable user profile fails closed |
-| Concurrency | `SemIdentityClient` | Instance-local `SemaphoreSlim`; not a cross-process lock |
+| Concurrency | `SemIdentityClient` | Instance-local `SemaphoreSlim`; not a cross-process lock. Separately, `WindowRunner.Desktop/App.xaml.cs` acquires `SingleInstanceGuard` before constructing the Supervisor, so the current Desktop Agent application boundary enforces one primary process and forwards secondary launches to it. Preserve that guard and keep SEM identity lifecycle ownership inside the primary interactive user-session process |
 | Rotation retry | `RotateAsync` | Re-fetches challenge while reusing request_id; `PAYLOAD_CONFLICT` currently clears pending rotation — R3-X-01 |
 | Desktop integration | Desktop Agent | Client library exists on feature branch, but Desktop Agent is not yet wired to it |
 
@@ -245,7 +245,7 @@ Do not persist raw private keys in logs, command-line arguments, workspace files
 
 - Keep DPAPI CurrentUser protection and explicitly document that the same Windows user/profile context is required to recover pending identity material.
 - Preserve temp-write/flush/replace semantics and fail closed if DPAPI cannot unprotect the pending record.
-- The instance-local `SemaphoreSlim` protects one client instance only. Preserve the single-process Desktop Agent assumption; enforce it at the application lifecycle boundary rather than introducing a Windows Service or changing explicit Exit semantics.
+- Preserve the existing `App.OnStartup` `SingleInstanceGuard` boundary (acquired before Supervisor construction); the client-local semaphore is not a substitute for it. Keep SEM identity lifecycle ownership inside the primary interactive user-session process rather than introducing a Windows Service or changing explicit Exit semantics.
 - Ensure the Desktop Agent integration, not only the class library, owns startup recovery and operator-visible blocked status.
 - Persist exact signed rotation request material in a DPAPI-protected pending record before network submission.
 
