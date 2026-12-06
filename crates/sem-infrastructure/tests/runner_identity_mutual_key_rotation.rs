@@ -279,6 +279,28 @@ async fn announce_rotation(
     (outcome.notice_id, outcome.service_key_version)
 }
 
+/// announce 必须拒绝与当前进程实际签名钥不一致的 old_key_id。
+#[sqlx::test(migrations = "../../migrations")]
+async fn sem_rotation_announce_rejects_mismatched_signer_key_id(pool: PgPool) {
+    let key = service_key();
+    let ports = Arc::new(test_ports(Arc::clone(&key)));
+    let mut tx = PgIdentityTx::begin(&pool).await.expect("tx");
+    let result = announce_sem_key_rotation(
+        &mut tx,
+        &ports,
+        AnnounceSemKeyRotationCommand {
+            old_key_id: "not-the-running-signer".into(),
+            new_key_id: "sem-identity-next1".into(),
+            new_public_key: [0x5B; 32],
+            operator: "ops-admin".into(),
+            ttl_seconds: None,
+        },
+    )
+    .await;
+    assert!(result.is_err(), "mismatched old_key_id must fail closed");
+    tx.rollback().await.expect("rollback");
+}
+
 /// Runner 认证一次并返回（assertion 结果, 通知若投递）。
 async fn authenticate(
     app: &axum::Router,
