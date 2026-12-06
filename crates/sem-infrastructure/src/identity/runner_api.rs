@@ -839,6 +839,12 @@ fn map_identity_error(err: IdentityError) -> Response {
             ProtocolErrorClass::Conflict,
             "SEM key rotation notice is closed".to_string(),
         ),
+        IdentityError::ServiceKeyMismatch => (
+            StatusCode::BAD_REQUEST,
+            error_codes::PAYLOAD_INVALID,
+            ProtocolErrorClass::Protocol,
+            "SEM service signer key id does not match the requested old key id".to_string(),
+        ),
         IdentityError::MetadataTooLarge => (
             StatusCode::BAD_REQUEST,
             error_codes::METADATA_TOO_LARGE,
