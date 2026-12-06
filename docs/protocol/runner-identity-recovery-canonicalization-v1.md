@@ -339,7 +339,14 @@ Top level:
 }
 ```
 
-Input tuple (present in every vector; every field always present — §8):
+Input tuple rules (the ten fields are defined by §3 and mandatory under §8):
+
+- Every positive vector and every differential vector's base input MUST supply all ten fields.
+- A negative vector MUST supply all ten fields except when it specifically tests `DIGEST_INPUT_MISSING`; that one negative vector MAY omit exactly one mandatory field. Every other field MUST remain present and valid.
+- An omitted property is the only representation of a missing field. JSON `null`, an empty string, zero, or a placeholder MUST NOT stand in for a missing field. JSON `null` remains a fixture-schema error.
+- Unknown-version negatives are not missing-field tests: they MUST include all ten fields, with only the version value deliberately unknown.
+
+Input fields:
 
 | Input field | JSON type | Notes |
 |---|---|---|
@@ -372,16 +379,16 @@ Positive:
 }
 ```
 
-Negative — rejection happens before a comparable digest exists, so no expected bytes/digest are present:
+Negative — rejection happens before a comparable digest exists, so no expected bytes/digest are present. Ordinary negative vectors include all ten fields with one deliberately invalid value. The sole exception is a `DIGEST_INPUT_MISSING` vector, which omits exactly one mandatory property and supplies all other nine fields validly:
 
 ```json
 {
   "id": "rec-canon-v1-neg-001",
   "kind": "negative",
-  "description": "uppercase UUID",
-  "rule_refs": ["§4"],
-  "input": { "...all ten fields, one deliberately invalid..." },
-  "expected_error": { "stage": "input_validation", "reason_code": "UUID_NOT_CANONICAL" }
+  "description": "one mandatory field is absent",
+  "rule_refs": ["§8", "§13.2"],
+  "input": { "...exactly nine valid fields; omit one mandatory property entirely..." },
+  "expected_error": { "stage": "input_validation", "reason_code": "DIGEST_INPUT_MISSING" }
 }
 ```
 
@@ -408,7 +415,8 @@ Some required coverage is relational ("this change must change the digest"). Dif
 
 Modifications used by this coverage class:
 
-- `{ "field": "reason" | "operator" | ..., "operation": "replace", "value": ... }` — single-field change; proves field coverage (design proposal §5.5 item (e)).
+- `{ "field": "<one of the nine non-version digest fields>", "operation": "replace", "value": ... }` — replace exactly one input field and reconstruct the stream through the normal V1 validation and encoding pipeline.
+- `{ "field": "canonicalization_version", "operation": "replace_encoded_bytes_for_hash_probe", "value_hex": "32" }` — the one-byte V1 version payload `0x31` is replaced with `0x32` in a copy of the already-constructed base stream, preserving its 8-byte length prefix, and SHA-256 is recomputed directly. This is a **stream-level hash-sensitivity probe only**: it bypasses version validation deliberately, does not define/register version `"2"`, and MUST NOT be treated as a valid V1 digest or accepted/persisted by any implementation. Normal input validation still rejects `"2"` as `UNKNOWN_CANONICALIZATION_VERSION` (§2.4, §13.2).
 - `{ "field": "operator_and_reason", "operation": "swap_values" }` — swapping the values of two length-prefixed fields; proves the fixed field order is felt in the digest (§3).
 - `{ "field": "domain_tag", "operation": "replace_bytes", "value_hex": "..." }` — rebuild the stream with a hypothetical different tag (explicitly non-normative, used only inside the probe); proves the domain tag participates (§2).
 
@@ -456,11 +464,20 @@ Every vector below is traceable to the cited rules. IDs are reserved now; values
 | `rec-canon-v1-neg-012` | negative | key version `-1` | §5.2 |
 | `rec-canon-v1-neg-013` | negative | unknown canonicalization version `"2"` | §2.4 |
 | `rec-canon-v1-neg-014` | negative | unknown version spelling `"01"` (leading zero) | §2.3/§2.4 |
-| `rec-canon-v1-neg-015` | negative | missing input field (`DIGEST_INPUT_MISSING`) | §8 |
+| `rec-canon-v1-neg-015` | negative | omit exactly one mandatory input property; all other nine fields are valid and present (`DIGEST_INPUT_MISSING`) | §8, §13.2 |
 | `rec-canon-v1-diff-001` | differential | single-field change ⇒ digest changes | §10, §14.4 |
 | `rec-canon-v1-diff-002` | differential | swapped operator/reason values ⇒ digest changes (field order is felt) | §3, §14.4 |
 | `rec-canon-v1-diff-003` | differential | replaced domain tag ⇒ digest changes (domain separation is felt) | §2, §14.4 |
-| `rec-canon-v1-diff-004` | differential | per-field coverage: one differential per digest field (7 string/fixed fields × replace) proving hash coverage | §5.5 item (e), §14.4 |
+| `rec-canon-v1-diff-004-01` | differential | `canonicalization_version`: stream-level hash-sensitivity probe only; not a valid V1 input | §2.3, §9, §10, §14.4 |
+| `rec-canon-v1-diff-004-02` | differential | `computer_id`: replace this field only | §3, §4, §10, §14.4 |
+| `rec-canon-v1-diff-004-03` | differential | `recovery_operation_id`: replace this field only | §3, §4, §10, §14.4 |
+| `rec-canon-v1-diff-004-04` | differential | `expected_runner_id`: replace this field only | §3, §4, §10, §14.4 |
+| `rec-canon-v1-diff-004-05` | differential | `expected_source_key_version`: replace this field only | §3, §5, §10, §14.4 |
+| `rec-canon-v1-diff-004-06` | differential | `public_key_fingerprint`: replace this field only | §3, §10, §14.4 |
+| `rec-canon-v1-diff-004-07` | differential | `operator`: replace this field only | §3, §6, §10, §14.4 |
+| `rec-canon-v1-diff-004-08` | differential | `reason`: replace this field only | §3, §6, §10, §14.4 |
+| `rec-canon-v1-diff-004-09` | differential | `process_isolation_evidence_ref`: replace this field only | §3, §6, §7, §10, §14.4 |
+| `rec-canon-v1-diff-004-10` | differential | `ledger_reconciliation_ref`: replace this field only | §3, §6, §7, §10, §14.4 |
 
 Length-prefix notes: the prefix is fixed-width u64 BE in every version, so "prefix width" boundaries beyond byte-count correctness are not constructible as test data; coverage therefore targets count correctness (bytes vs characters vs UTF-16 units) — pos-003/pos-005 — and the zero-length boundary — pos-004. A prefix count greater than 2^64−1 is unrepresentable by construction and requires no vector.
 
