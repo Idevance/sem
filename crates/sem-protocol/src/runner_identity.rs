@@ -25,6 +25,8 @@ pub const MT_ENROLLMENT_REDEEM: &str = "runner.enrollment.redeem";
 pub const MT_AUTH_CHALLENGE: &str = "runner.auth.challenge";
 pub const MT_AUTH_VERIFY: &str = "runner.auth.verify";
 pub const MT_KEY_ROTATION: &str = "runner.key.rotation";
+/// Runner 对 SEM Service Key 轮换通知的签名接受回执。
+pub const MT_SEM_KEY_ROTATION_ACK: &str = "runner.sem_key_rotation.ack";
 
 pub const AUTH_DOMAIN_PREFIX: &str = "SEM-RUNNER-HTTP-AUTH-V1\n";
 pub const ASSERTION_DOMAIN_PREFIX: &str = "SEM-RUNNER-ASSERTION-V1\n";
@@ -67,6 +69,10 @@ pub mod error_codes {
     pub const STALE_KEY_VERSION: &str = "STALE_KEY_VERSION";
     pub const PAYLOAD_CONFLICT: &str = "PAYLOAD_CONFLICT";
     pub const METADATA_TOO_LARGE: &str = "METADATA_TOO_LARGE";
+    /// SEM Service Key 轮换通知未知（未签发或已关闭）。
+    pub const SEM_ROTATION_UNKNOWN: &str = "SEM_ROTATION_UNKNOWN";
+    pub const SEM_ROTATION_EXPIRED: &str = "SEM_ROTATION_EXPIRED";
+    pub const SEM_ROTATION_CLOSED: &str = "SEM_ROTATION_CLOSED";
     pub const INTERNAL_STORAGE_FAILED: &str = "INTERNAL_STORAGE_FAILED";
 }
 
@@ -105,16 +111,28 @@ impl From<ChallengePurpose> for sem_domain::ChallengePurpose {
 // ---------------------------------------------------------------------------
 
 pub fn format_enrollment_code(computer_id: Uuid, random: &[u8; CODE_RANDOM_BYTES]) -> String {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use base64::Engine;
-    format!("{computer_id}.{}", URL_SAFE_NO_PAD.encode(random))
+    format_uuid_dot_random(computer_id, random)
 }
 
 pub fn parse_enrollment_code(code: &str) -> Result<(Uuid, [u8; CODE_RANDOM_BYTES]), IdentityError> {
+    parse_uuid_dot_random(code)
+}
+
+// ---------------------------------------------------------------------------
+// 一次性码格式：`<uuid>.<base64url 32B no pad>`（注册码）
+// ---------------------------------------------------------------------------
+
+fn format_uuid_dot_random(id: Uuid, random: &[u8; CODE_RANDOM_BYTES]) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    format!("{id}.{}", URL_SAFE_NO_PAD.encode(random))
+}
+
+fn parse_uuid_dot_random(code: &str) -> Result<(Uuid, [u8; CODE_RANDOM_BYTES]), IdentityError> {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
     let (id_part, random_part) = code.split_once('.').ok_or(IdentityError::CodeMalformed)?;
-    let computer_id = Uuid::parse_str(id_part).map_err(|_| IdentityError::CodeMalformed)?;
+    let id = Uuid::parse_str(id_part).map_err(|_| IdentityError::CodeMalformed)?;
     let mut random = [0u8; CODE_RANDOM_BYTES];
     let bytes = URL_SAFE_NO_PAD
         .decode(random_part)
@@ -123,7 +141,7 @@ pub fn parse_enrollment_code(code: &str) -> Result<(Uuid, [u8; CODE_RANDOM_BYTES
         return Err(IdentityError::CodeMalformed);
     }
     random.copy_from_slice(&bytes);
-    Ok((computer_id, random))
+    Ok((id, random))
 }
 
 // ---------------------------------------------------------------------------
@@ -228,6 +246,10 @@ pub struct AuthVerifyResult {
     pub authenticated_at: DateTime<Utc>,
     pub assertion_canonical: String,
     pub sem_service: ServiceSignature,
+    /// 待投递的 SEM Service Key 轮换通知（无通知时缺省/为 null）。
+    /// 旧客户端忽略即可；存在时 Runner 必须验签后才能暂存新公钥。
+    #[serde(default)]
+    pub sem_key_rotation: Option<SemKeyRotationNotice>,
 }
 
 // ---------------------------------------------------------------------------
@@ -254,6 +276,57 @@ pub struct KeyRotationResult {
     pub runner_id: Uuid,
     pub key_version: u64,
     pub rotated_at: DateTime<Utc>,
+    pub replay: bool,
+}
+
+// ---------------------------------------------------------------------------
+// SEM Service Key 轮换（SEM 主动换钥：pull 通知 + Runner 签名回执）
+// ---------------------------------------------------------------------------
+
+/// 随 `runner.auth.verify` 响应投递的 SEM Service Key 轮换通知（pull 投递，
+/// 无推送通道；见协议 §6b）。**签名者是旧 SEM Service Identity Key**；
+/// Runner 用已 pin 的旧公钥验签后才可暂存新公钥（pending trust），
+/// 不允许仅凭收到新公钥就信任。通知按 Runner 逐个实例化并签名：
+/// transcript 绑定 `computer_id` + `runner_id` + 一次性 `nonce`。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SemKeyRotationNotice {
+    pub notice_id: Uuid,
+    pub old_key_id: String,
+    pub new_key_id: String,
+    /// base64（std padded）32 字节新 SEM 公钥。
+    pub new_public_key: String,
+    /// SEM 侧单调递增的服务密钥版本（每次 announce +1）。
+    pub service_key_version: u64,
+    /// base64url 无 padding 32B 随机码（防重放；ack 时原样回显）。
+    pub nonce: String,
+    /// 本 Runner 通知实例化的 unix 秒。
+    pub issued_at: u64,
+    /// unix 秒。
+    pub expires_at: u64,
+    /// 旧 SEM Service Identity Key 签名（SEM-RUNNER-ASSERTION-V1 域）。
+    pub sem_service: ServiceSignature,
+}
+
+/// `runner.sem_key_rotation.ack` payload：Runner 用**当前 active 私钥**对
+/// ack transcript（SEM-RUNNER-HTTP-AUTH-V1 域）签名，确认已暂存新 SEM 公钥。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SemKeyRotationAckPayload {
+    pub notice_id: Uuid,
+    pub computer_id: Uuid,
+    pub runner_id: Uuid,
+    /// 通知 nonce 原样回显（base64url）。
+    pub nonce: String,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SemKeyRotationAckResult {
+    pub request_id: Uuid,
+    pub notice_id: Uuid,
+    pub runner_id: Uuid,
+    pub acked_at: DateTime<Utc>,
+    /// true = 该 Runner 已 ack 过（幂等重放）。
     pub replay: bool,
 }
 
@@ -350,6 +423,99 @@ pub fn identity_assertion_signed_bytes(
     let canonical = canonical_json(&identity_assertion_transcript(assertion))
         .map_err(|_| IdentityError::SignatureInvalid)?;
     let mut bytes = ASSERTION_DOMAIN_PREFIX.as_bytes().to_vec();
+    bytes.extend_from_slice(&canonical);
+    Ok(bytes)
+}
+
+// ---------------------------------------------------------------------------
+// SEM Service Key 轮换 transcript（kind 区分；域分离沿用既有双前缀）
+// ---------------------------------------------------------------------------
+
+/// SEM Service Key 轮换通知的签名字段（不含签名本身）。
+#[derive(Debug, Clone)]
+pub struct SemKeyRotationNoticeFields<'a> {
+    pub notice_id: Uuid,
+    pub computer_id: Uuid,
+    pub runner_id: Uuid,
+    pub old_key_id: &'a str,
+    pub new_key_id: &'a str,
+    /// base64（std padded）新公钥（与 wire DTO 字段一致）。
+    pub new_public_key: &'a str,
+    pub service_key_version: u64,
+    /// base64url 无 padding nonce。
+    pub nonce: &'a str,
+    pub issued_at: u64,
+    pub expires_at: u64,
+}
+
+/// SEM→Runner 轮换通知 transcript（kind = "sem_key_rotation_notice"，
+/// ASSERTION 域；签名者是**旧** SEM Service Identity Key）。
+pub fn sem_key_rotation_notice_transcript(
+    fields: &SemKeyRotationNoticeFields<'_>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "sem_key_rotation_notice",
+        "notice_id": fields.notice_id.to_string(),
+        "computer_id": fields.computer_id.to_string(),
+        "runner_id": fields.runner_id.to_string(),
+        "old_key_id": fields.old_key_id,
+        "new_key_id": fields.new_key_id,
+        "new_public_key": fields.new_public_key,
+        "service_key_version": fields.service_key_version,
+        "nonce": fields.nonce,
+        "issued_at": fields.issued_at,
+        "expires_at": fields.expires_at,
+    })
+}
+
+pub fn sem_key_rotation_notice_signed_bytes(
+    fields: &SemKeyRotationNoticeFields<'_>,
+) -> Result<Vec<u8>, IdentityError> {
+    let canonical = canonical_json(&sem_key_rotation_notice_transcript(fields))
+        .map_err(|_| IdentityError::SignatureInvalid)?;
+    let mut bytes = ASSERTION_DOMAIN_PREFIX.as_bytes().to_vec();
+    bytes.extend_from_slice(&canonical);
+    Ok(bytes)
+}
+
+/// Runner→SEM 轮换接受回执的签名字段。
+#[derive(Debug, Clone)]
+pub struct SemKeyRotationAckFields<'a> {
+    pub notice_id: Uuid,
+    pub computer_id: Uuid,
+    pub runner_id: Uuid,
+    pub old_key_id: &'a str,
+    pub new_key_id: &'a str,
+    pub service_key_version: u64,
+    /// base64url 无 padding nonce（原样回显）。
+    pub nonce: &'a str,
+    /// canonical authority（与其他 Runner→SEM 签名一致，绑定传输边界）。
+    pub authority: &'a str,
+}
+
+/// Runner ack transcript（kind = "sem_key_rotation_ack"，AUTH 域；
+/// 签名者是 Runner **当前 active** 私钥——SEM 用其保存的 active 公钥验签）。
+pub fn sem_key_rotation_ack_transcript(fields: &SemKeyRotationAckFields<'_>) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "sem_key_rotation_ack",
+        "audience": AUTH_AUDIENCE,
+        "authority": fields.authority,
+        "notice_id": fields.notice_id.to_string(),
+        "computer_id": fields.computer_id.to_string(),
+        "runner_id": fields.runner_id.to_string(),
+        "old_key_id": fields.old_key_id,
+        "new_key_id": fields.new_key_id,
+        "service_key_version": fields.service_key_version,
+        "nonce": fields.nonce,
+    })
+}
+
+pub fn sem_key_rotation_ack_signed_bytes(
+    fields: &SemKeyRotationAckFields<'_>,
+) -> Result<Vec<u8>, IdentityError> {
+    let canonical = canonical_json(&sem_key_rotation_ack_transcript(fields))
+        .map_err(|_| IdentityError::SignatureInvalid)?;
+    let mut bytes = AUTH_DOMAIN_PREFIX.as_bytes().to_vec();
     bytes.extend_from_slice(&canonical);
     Ok(bytes)
 }
@@ -627,6 +793,47 @@ mod tests {
             &assertion_bytes,
             &sem_public,
         );
+
+        // SEM Service Key 轮换通知：旧 SEM key 签名（ASSERTION 域）。
+        let notice_public_key = STANDARD.encode(runner_public);
+        let notice_fields = SemKeyRotationNoticeFields {
+            notice_id: Uuid::parse_str("0197aaaa-bbbb-7ccc-8ddd-eeeeffff0031").unwrap(),
+            computer_id: envelope.computer_id,
+            runner_id: envelope.runner_id,
+            old_key_id: "sem-identity-3e4d5f60",
+            new_key_id: "sem-identity-7a8b9c01",
+            new_public_key: &notice_public_key,
+            service_key_version: 2,
+            nonce: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+            issued_at: 1_795_608_000,
+            expires_at: 1_795_611_600,
+        };
+        let notice_bytes = sem_key_rotation_notice_signed_bytes(&notice_fields).unwrap();
+        assert_crypto_vector(
+            &vectors,
+            "sem_key_rotation_notice",
+            &notice_bytes,
+            &sem_public,
+        );
+
+        // Runner ack：当前 runner key 签名（AUTH 域）。
+        let ack_fields = SemKeyRotationAckFields {
+            notice_id: Uuid::parse_str("0197aaaa-bbbb-7ccc-8ddd-eeeeffff0031").unwrap(),
+            computer_id: envelope.computer_id,
+            runner_id: envelope.runner_id,
+            old_key_id: "sem-identity-3e4d5f60",
+            new_key_id: "sem-identity-7a8b9c01",
+            service_key_version: 2,
+            nonce: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+            authority,
+        };
+        let ack_bytes = sem_key_rotation_ack_signed_bytes(&ack_fields).unwrap();
+        assert_crypto_vector(
+            &vectors,
+            "runner_sem_key_rotation_ack",
+            &ack_bytes,
+            &runner_public,
+        );
     }
 
     /// Shape fixtures 与 Rust wire DTO / canonical transcript 的一致性：
@@ -655,7 +862,47 @@ mod tests {
         let rotation: RunnerRequestEnvelope<KeyRotationPayload> =
             serde_json::from_value(positive["rotation_request"].clone())
                 .expect("rotation_request 必须匹配 wire DTO");
-        assert_eq!(rotation.message_type, "runner.key.rotation");
+        assert_eq!(rotation.message_type, MT_KEY_ROTATION);
+
+        let verify_with_notice: AuthVerifyResult =
+            serde_json::from_value(positive["verify_result_with_sem_rotation_notice"].clone())
+                .expect("verify_result_with_sem_rotation_notice 必须匹配 wire DTO");
+        let notice = verify_with_notice
+            .sem_key_rotation
+            .expect("SEM 轮换通知必须被解析");
+        let notice_fields = SemKeyRotationNoticeFields {
+            notice_id: notice.notice_id,
+            computer_id: verify_with_notice.computer_id,
+            runner_id: verify_with_notice.runner_id,
+            old_key_id: &notice.old_key_id,
+            new_key_id: &notice.new_key_id,
+            new_public_key: &notice.new_public_key,
+            service_key_version: notice.service_key_version,
+            nonce: &notice.nonce,
+            issued_at: notice.issued_at,
+            expires_at: notice.expires_at,
+        };
+        let _ = sem_key_rotation_notice_signed_bytes(&notice_fields).expect("notice transcript");
+
+        let ack: RunnerRequestEnvelope<SemKeyRotationAckPayload> =
+            serde_json::from_value(positive["sem_rotation_ack_request"].clone())
+                .expect("sem_rotation_ack_request 必须匹配 wire DTO");
+        assert_eq!(ack.message_type, MT_SEM_KEY_ROTATION_ACK);
+        let ack_fields = SemKeyRotationAckFields {
+            notice_id: ack.payload.notice_id,
+            computer_id: ack.payload.computer_id,
+            runner_id: ack.payload.runner_id,
+            old_key_id: "sem-identity-shape",
+            new_key_id: "sem-identity-next1",
+            service_key_version: notice.service_key_version,
+            nonce: &ack.payload.nonce,
+            authority: "sem.internal:8080",
+        };
+        let _ = sem_key_rotation_ack_signed_bytes(&ack_fields).expect("ack transcript");
+        let ack_result: SemKeyRotationAckResult =
+            serde_json::from_value(positive["sem_rotation_ack_result"].clone())
+                .expect("sem_rotation_ack_result 必须匹配 wire DTO");
+        assert!(!ack_result.replay);
 
         let challenge: AuthChallengeResult =
             serde_json::from_value(positive["challenge_result"].clone())

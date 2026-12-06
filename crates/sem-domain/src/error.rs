@@ -53,6 +53,14 @@ pub enum IdentityError {
         seconds_ago_secs: i64,
         quiesce_secs: i64,
     },
+    #[error("SEM key rotation notice unknown to SEM")]
+    SemRotationUnknown,
+    #[error("SEM key rotation notice expired")]
+    SemRotationExpired,
+    #[error("SEM key rotation notice is closed")]
+    SemRotationClosed,
+    #[error("SEM service signer key id does not match the requested old key id")]
+    ServiceKeyMismatch,
     #[error("enrollment ttl out of configured bounds")]
     TtlOutOfBounds,
     #[error("runner metadata too large")]

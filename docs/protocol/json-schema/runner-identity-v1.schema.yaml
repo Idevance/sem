@@ -24,6 +24,7 @@ components:
             - runner.auth.challenge
             - runner.auth.verify
             - runner.key.rotation
+            - runner.sem_key_rotation.ack
         schema_version: { type: integer, const: 1 }
         request_id: { type: string, format: uuid }
       additionalProperties: false
@@ -136,6 +137,29 @@ components:
             key_id: { type: string }
             signature: { type: string, pattern: "^[A-Za-z0-9+/]{86}==$" }
           additionalProperties: false
+        # pull-delivered SEM service key rotation notice (§6b); absent/null when none
+        # is open. Inline schema (the contract validator checks subschemas in
+        # isolation, so cross-schema $refs are avoided in this document).
+        sem_key_rotation:
+          type: [object, "null"]
+          required: [notice_id, old_key_id, new_key_id, new_public_key, service_key_version, nonce, issued_at, expires_at, sem_service]
+          properties:
+            notice_id: { type: string, format: uuid }
+            old_key_id: { type: string }
+            new_key_id: { type: string }
+            new_public_key: { type: string, pattern: "^[A-Za-z0-9+/]{43}=$" }
+            service_key_version: { type: integer, minimum: 1 }
+            nonce: { type: string, pattern: "^[A-Za-z0-9_-]{43}$" }
+            issued_at: { type: integer, description: "unix seconds (per-Runner instantiation)" }
+            expires_at: { type: integer, description: "unix seconds" }
+            sem_service:
+              type: object
+              required: [key_id, signature]
+              properties:
+                key_id: { type: string, description: "MUST equal the Runner-pinned (old) SEM key_id" }
+                signature: { type: string, pattern: "^[A-Za-z0-9+/]{86}==$" }
+              additionalProperties: false
+          additionalProperties: false
       additionalProperties: false
 
     RotationRequest:
@@ -154,7 +178,7 @@ components:
             nonce: { type: string, pattern: "^[A-Za-z0-9_-]{43}$" }
             new_public_key: { type: string, pattern: "^[A-Za-z0-9+/]{43}=$" }
             new_key_version: { type: integer, minimum: 2 }
-            signature: { type: string, pattern: "^[A-Za-z0-9+/]{86}==$" }
+            signature: { type: string, pattern: "^[A-Za-z0-9+/]{86}==$", description: "old (current) key over the rotation transcript (§6.3)" }
           additionalProperties: false
 
     RotationResult:
@@ -166,6 +190,35 @@ components:
         runner_id: { type: string, format: uuid }
         key_version: { type: integer, minimum: 1 }
         rotated_at: { type: string, format: date-time }
+        replay: { type: boolean }
+      additionalProperties: false
+
+    SemRotationAckRequest:
+      type: object
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type: { const: runner.sem_key_rotation.ack }
+        schema_version: { const: 1 }
+        request_id: { type: string, format: uuid }
+        payload:
+          type: object
+          required: [notice_id, computer_id, runner_id, nonce, signature]
+          properties:
+            notice_id: { type: string, format: uuid }
+            computer_id: { type: string, format: uuid }
+            runner_id: { type: string, format: uuid }
+            nonce: { type: string, pattern: "^[A-Za-z0-9_-]{43}$", description: "notice nonce echoed verbatim" }
+            signature: { type: string, pattern: "^[A-Za-z0-9+/]{86}==$", description: "Runner current active key over the sem_key_rotation_ack transcript" }
+          additionalProperties: false
+
+    SemRotationAckResult:
+      type: object
+      required: [request_id, notice_id, runner_id, acked_at, replay]
+      properties:
+        request_id: { type: string, format: uuid }
+        notice_id: { type: string, format: uuid }
+        runner_id: { type: string, format: uuid }
+        acked_at: { type: string, format: date-time }
         replay: { type: boolean }
       additionalProperties: false
 

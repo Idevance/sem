@@ -1,347 +1,406 @@
 {
-  "profile": "runner-identity-v1-shape-fixtures",
-  "status": "IMPLEMENTED / tested by Rust integration tests; NOT independently security-reviewed",
-  "note": "SHAPE fixtures for the runner identity channel (request/response samples and negative error classes). Signature values in these files are structural placeholders (base64 of fixed byte patterns) and are NOT verifiable vectors: Ed25519/JCS transcript correctness is proven by the Rust unit and real-PostgreSQL integration tests (runner_identity_auth_rotation.rs), following the D-04 crypto-vectors pattern for cross-language verification.",
-  "domains": {
-    "runner_proof_prefix": "SEM-RUNNER-HTTP-AUTH-V1\n",
-    "sem_assertion_prefix": "SEM-RUNNER-ASSERTION-V1\n",
-    "audience": "sem-runner-channel-v1",
-    "canonicalization": "RFC 8785 JCS restricted to ASCII strings and integers <= 2^53-1"
-  },
-  "positive": {
-    "redeem_request": {
-      "message_type": "runner.enrollment.redeem",
-      "schema_version": 1,
-      "request_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0001",
-      "payload": {
-        "computer_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002",
-        "enrollment_code": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
-        "public_key": "qLOjAUKnuTCGyLp8X6MHQksLKoUqyseKuferQOnMb3o=",
-        "algorithm": "ed25519",
-        "runner_metadata": {
-          "runner_version": "0.1.0",
-          "os": "linux"
-        }
-      }
-    },
-    "redeem_result_201": {
-      "request_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0001",
-      "computer_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002",
-      "runner_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003",
-      "key_version": 1,
-      "enrolled_at": "2026-12-04T00:00:00Z",
-      "replay": false
-    },
-    "challenge_result": {
-      "envelope": {
-        "challenge_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0004",
-        "purpose": "authenticate",
-        "computer_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002",
-        "runner_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003",
-        "key_version": 1,
-        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
-        "issued_at": 1795608000,
-        "expires_at": 1795608060
-      },
-      "canonical_transcript": "{\"audience\":\"sem-runner-channel-v1\",\"authority\":\"sem.internal:8080\",\"challenge_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0004\",\"computer_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002\",\"expires_at\":1795608060,\"issued_at\":1795608000,\"key_version\":1,\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"purpose\":\"authenticate\",\"runner_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003\"}",
-      "sem_service": {
-        "key_id": "sem-identity-shape",
-        "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
-      }
-    },
-    "rotation_request": {
-      "message_type": "runner.key.rotation",
-      "schema_version": 1,
-      "request_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0005",
-      "payload": {
-        "computer_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002",
-        "challenge_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0004",
-        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
-        "new_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-        "new_key_version": 2,
-        "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
-      }
+ "profile": "runner-identity-v1-shape-fixtures",
+ "status": "IMPLEMENTED / tested by Rust integration tests; NOT independently security-reviewed",
+ "note": "SHAPE fixtures for the runner identity channel (request/response samples and negative error classes). Signature values in these files are structural placeholders (base64 of fixed byte patterns) and are NOT verifiable vectors: Ed25519/JCS transcript correctness is proven by the Rust unit and real-PostgreSQL integration tests (runner_identity_auth_rotation.rs), following the D-04 crypto-vectors pattern for cross-language verification.",
+ "domains": {
+  "runner_proof_prefix": "SEM-RUNNER-HTTP-AUTH-V1\n",
+  "sem_assertion_prefix": "SEM-RUNNER-ASSERTION-V1\n",
+  "audience": "sem-runner-channel-v1",
+  "canonicalization": "RFC 8785 JCS restricted to ASCII strings and integers <= 2^53-1"
+ },
+ "positive": {
+  "redeem_request": {
+   "message_type": "runner.enrollment.redeem",
+   "schema_version": 1,
+   "request_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0001",
+   "payload": {
+    "computer_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002",
+    "enrollment_code": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "public_key": "qLOjAUKnuTCGyLp8X6MHQksLKoUqyseKuferQOnMb3o=",
+    "algorithm": "ed25519",
+    "runner_metadata": {
+     "runner_version": "0.1.0",
+     "os": "linux"
     }
+   }
   },
-  "negative": [
-    {
-      "case": "expired code",
-      "expect_status": 410,
-      "expect_error_code": "CODE_EXPIRED"
-    },
-    {
-      "case": "revoked code",
-      "expect_status": 409,
-      "expect_error_code": "CODE_REVOKED"
-    },
-    {
-      "case": "already consumed code (second submission, new request_id)",
-      "expect_status": 409,
-      "expect_error_code": "CODE_ALREADY_CONSUMED"
-    },
-    {
-      "case": "code computer_id mismatch",
-      "expect_status": 400,
-      "expect_error_code": "CODE_MALFORMED"
-    },
-    {
-      "case": "malformed code (bad base64 / wrong length / bad uuid)",
-      "expect_status": 400,
-      "expect_error_code": "CODE_MALFORMED"
-    },
-    {
-      "case": "unknown code",
-      "expect_status": 404,
-      "expect_error_code": "CODE_UNKNOWN"
-    },
-    {
-      "case": "second active runner for one computer",
-      "expect_status": 409,
-      "expect_error_code": "COMPUTER_ALREADY_HAS_RUNNER"
-    },
-    {
-      "case": "invalid public key length",
-      "expect_status": 400,
-      "expect_error_code": "KEY_INVALID"
-    },
-    {
-      "case": "unsupported algorithm",
-      "expect_status": 400,
-      "expect_error_code": "ALGORITHM_UNSUPPORTED"
-    },
-    {
-      "case": "same request_id different payload (redeem or rotation)",
-      "expect_status": 409,
-      "expect_error_code": "PAYLOAD_CONFLICT"
-    },
-    {
-      "case": "proof signature invalid / nonce mismatch",
-      "expect_status": 401,
-      "expect_error_code": "SIGNATURE_INVALID"
-    },
-    {
-      "case": "nonce replay (challenge already consumed, incl. concurrent)",
-      "expect_status": 409,
-      "expect_error_code": "CHALLENGE_ALREADY_USED"
-    },
-    {
-      "case": "challenge expired",
-      "expect_status": 410,
-      "expect_error_code": "CHALLENGE_EXPIRED"
-    },
-    {
-      "case": "cross-purpose challenge reuse (authenticate vs key_rotation)",
-      "expect_status": 400,
-      "expect_error_code": "CHALLENGE_PURPOSE_MISMATCH"
-    },
-    {
-      "case": "concurrent rotation loser",
-      "expect_status": 412,
-      "expect_error_code": "STALE_KEY_VERSION"
-    },
-    {
-      "case": "channel disabled (default transport gate)",
-      "expect_status": 503,
-      "expect_error_code": "RUNNER_CHANNEL_DISABLED"
-    },
-    {
-      "case": "Host header missing, duplicated, or not byte-identical to the configured canonical authority (SEM_RUNNER_PUBLIC_AUTHORITY)",
-      "expect_status": 400,
-      "expect_error_code": "AUTHORITY_MISMATCH"
-    },
-    {
-      "case": "runner channel enabled without a configured canonical authority",
-      "expect_status": 503,
-      "expect_error_code": "AUTHORITY_NOT_CONFIGURED"
+  "redeem_result_201": {
+   "request_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0001",
+   "computer_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002",
+   "runner_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003",
+   "key_version": 1,
+   "enrolled_at": "2026-12-04T00:00:00Z",
+   "replay": false
+  },
+  "challenge_result": {
+   "envelope": {
+    "challenge_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0004",
+    "purpose": "authenticate",
+    "computer_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002",
+    "runner_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003",
+    "key_version": 1,
+    "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "issued_at": 1795608000,
+    "expires_at": 1795608060
+   },
+   "canonical_transcript": "{\"audience\":\"sem-runner-channel-v1\",\"authority\":\"sem.internal:8080\",\"challenge_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0004\",\"computer_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002\",\"expires_at\":1795608060,\"issued_at\":1795608000,\"key_version\":1,\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"purpose\":\"authenticate\",\"runner_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003\"}",
+   "sem_service": {
+    "key_id": "sem-identity-shape",
+    "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+   }
+  },
+  "rotation_request": {
+   "message_type": "runner.key.rotation",
+   "schema_version": 1,
+   "request_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0005",
+   "payload": {
+    "computer_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002",
+    "challenge_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0004",
+    "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "new_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "new_key_version": 2,
+    "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+   }
+  },
+  "verify_result_with_sem_rotation_notice": {
+   "computer_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002",
+   "runner_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003",
+   "key_version": 1,
+   "authenticated_at": "2026-12-04T00:00:00Z",
+   "assertion_canonical": "{\"audience\":\"sem-identity-assertion-v1\"}",
+   "sem_service": {
+    "key_id": "sem-identity-shape",
+    "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+   },
+   "sem_key_rotation": {
+    "notice_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0006",
+    "old_key_id": "sem-identity-shape",
+    "new_key_id": "sem-identity-next1",
+    "new_public_key": "qLOjAUKnuTCGyLp8X6MHQksLKoUqyseKuferQOnMb3o=",
+    "service_key_version": 2,
+    "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "issued_at": 1795608000,
+    "expires_at": 1795611600,
+    "sem_service": {
+     "key_id": "sem-identity-shape",
+     "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
     }
-  ],
-  "authority": {
-    "note": "Server-side canonical authority (SEM_RUNNER_PUBLIC_AUTHORITY). The server never normalizes the Host header: it must be byte-identical to the configured value, otherwise 400 AUTHORITY_MISMATCH. These vectors define the canonical-form grammar enforced at startup and are consumed by two independent implementations: the Rust unit test in crates/sem-protocol/src/authority.rs and scripts/validate_sem_runner_authority.py.",
-    "match_rule": "byte-identical",
-    "grammar": "canonical_authority = host [ \":\" port ] ; host = dns_name | ipv4_literal | \"[\" ipv6_literal \"]\" ; dns_name = lowercase A-labels, no trailing dot ; port = 1..=65535 without leading zeros, 80/443 omitted",
-    "valid": [
-      "sem.example.net",
-      "sem.example.net:8443",
-      "sem.example.net:65535",
-      "runner.corp.example:9443",
-      "sem-internal",
-      "sem.internal:8080",
-      "localhost:8080",
-      "127.0.0.1:8080",
-      "[::1]:8080",
-      "[2001:db8::1]",
-      "xn--bcher-kva.example",
-      "a-b1.c2-d3.example"
-    ],
-    "invalid": [
-      {
-        "value": "",
-        "reason": "empty"
-      },
-      {
-        "value": "SEM.Example.NET",
-        "reason": "uppercase is not canonical (lowercase A-labels only)"
-      },
-      {
-        "value": "sem.example.net.",
-        "reason": "trailing dot"
-      },
-      {
-        "value": "https://sem.example.net",
-        "reason": "scheme is not part of an authority"
-      },
-      {
-        "value": "sem.example.net/",
-        "reason": "path"
-      },
-      {
-        "value": "sem.example.net:8443/",
-        "reason": "path"
-      },
-      {
-        "value": "sem.example.net?x=1",
-        "reason": "query"
-      },
-      {
-        "value": "sem.example.net#f",
-        "reason": "fragment"
-      },
-      {
-        "value": "user@sem.example.net",
-        "reason": "userinfo"
-      },
-      {
-        "value": " sem.example.net",
-        "reason": "leading whitespace"
-      },
-      {
-        "value": "sem.example.net ",
-        "reason": "trailing whitespace"
-      },
-      {
-        "value": "sem example.net",
-        "reason": "embedded whitespace"
-      },
-      {
-        "value": "sem.example.net\u0001",
-        "reason": "control character"
-      },
-      {
-        "value": "sem.example.net:443",
-        "reason": "scheme default port must be omitted"
-      },
-      {
-        "value": "sem.example.net:80",
-        "reason": "scheme default port must be omitted"
-      },
-      {
-        "value": "sem.example.net:0",
-        "reason": "port out of range"
-      },
-      {
-        "value": "sem.example.net:65536",
-        "reason": "port out of range"
-      },
-      {
-        "value": "sem.example.net:08080",
-        "reason": "port with leading zero"
-      },
-      {
-        "value": "sem.example.net:065535",
-        "reason": "port with leading zero"
-      },
-      {
-        "value": "sem.example.net:",
-        "reason": "empty port"
-      },
-      {
-        "value": "sem.example.net:abc",
-        "reason": "non-numeric port"
-      },
-      {
-        "value": "sem.example.net:8443:1",
-        "reason": "multiple port separators"
-      },
-      {
-        "value": "-bad.example.net",
-        "reason": "label starts with hyphen"
-      },
-      {
-        "value": "bad-.example.net",
-        "reason": "label ends with hyphen"
-      },
-      {
-        "value": "sem..example.net",
-        "reason": "empty label"
-      },
-      {
-        "value": "sem_example.net",
-        "reason": "underscore is not a canonical hostname character"
-      },
-      {
-        "value": "bücher.example",
-        "reason": "non-ASCII (must be IDNA A-label)"
-      },
-      {
-        "value": "::1",
-        "reason": "IPv6 literal must be bracketed"
-      },
-      {
-        "value": "[::1",
-        "reason": "unterminated IPv6 bracket"
-      },
-      {
-        "value": "[::1]x",
-        "reason": "junk after bracketed IPv6 literal"
-      },
-      {
-        "value": "[0:0:0:0:0:0:0:1]",
-        "reason": "IPv6 literal not RFC 5952 canonical"
-      },
-      {
-        "value": "[FE80::1]",
-        "reason": "IPv6 literal not RFC 5952 canonical (uppercase hex)"
-      },
-      {
-        "value": "[2001:0db8::1]",
-        "reason": "IPv6 literal not RFC 5952 canonical (leading zero)"
-      },
-      {
-        "value": "[fe80::1%eth0]",
-        "reason": "IPv6 zone id is not allowed"
-      },
-      {
-        "value": "[::ffff:192.0.2.1]:8080",
-        "reason": "IPv4-mapped IPv6 literal is not allowed (use the IPv4 literal)"
-      },
-      {
-        "value": "[::192.0.2.1]",
-        "reason": "IPv4-compatible IPv6 literal is not allowed (use the IPv4 literal)"
-      },
-      {
-        "value": "127.0.0.001:8080",
-        "reason": "IPv4 literal with leading zeros"
-      },
-      {
-        "value": "123",
-        "reason": "numeric host must be canonical dotted-decimal IPv4"
-      },
-      {
-        "value": "192.168.1",
-        "reason": "numeric host must be canonical dotted-decimal IPv4"
-      },
-      {
-        "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "reason": "DNS label longer than 63 characters"
-      },
-      {
-        "value": "aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa",
-        "reason": "DNS name longer than 253 characters"
-      },
-      {
-        "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "reason": "authority longer than 255 characters"
-      }
-    ]
+   }
+  },
+  "sem_rotation_ack_request": {
+   "message_type": "runner.sem_key_rotation.ack",
+   "schema_version": 1,
+   "request_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0007",
+   "payload": {
+    "notice_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0006",
+    "computer_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002",
+    "runner_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003",
+    "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+   }
+  },
+  "sem_rotation_ack_result": {
+   "request_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0007",
+   "notice_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0006",
+   "runner_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003",
+   "acked_at": "2026-12-04T00:01:00Z",
+   "replay": false
   }
+ },
+ "negative": [
+  {
+   "case": "expired code",
+   "expect_status": 410,
+   "expect_error_code": "CODE_EXPIRED"
+  },
+  {
+   "case": "revoked code",
+   "expect_status": 409,
+   "expect_error_code": "CODE_REVOKED"
+  },
+  {
+   "case": "already consumed code (second submission, new request_id)",
+   "expect_status": 409,
+   "expect_error_code": "CODE_ALREADY_CONSUMED"
+  },
+  {
+   "case": "code computer_id mismatch",
+   "expect_status": 400,
+   "expect_error_code": "CODE_MALFORMED"
+  },
+  {
+   "case": "malformed code (bad base64 / wrong length / bad uuid)",
+   "expect_status": 400,
+   "expect_error_code": "CODE_MALFORMED"
+  },
+  {
+   "case": "unknown code",
+   "expect_status": 404,
+   "expect_error_code": "CODE_UNKNOWN"
+  },
+  {
+   "case": "second active runner for one computer",
+   "expect_status": 409,
+   "expect_error_code": "COMPUTER_ALREADY_HAS_RUNNER"
+  },
+  {
+   "case": "invalid public key length",
+   "expect_status": 400,
+   "expect_error_code": "KEY_INVALID"
+  },
+  {
+   "case": "unsupported algorithm",
+   "expect_status": 400,
+   "expect_error_code": "ALGORITHM_UNSUPPORTED"
+  },
+  {
+   "case": "same request_id different payload (redeem or rotation)",
+   "expect_status": 409,
+   "expect_error_code": "PAYLOAD_CONFLICT"
+  },
+  {
+   "case": "proof signature invalid / nonce mismatch",
+   "expect_status": 401,
+   "expect_error_code": "SIGNATURE_INVALID"
+  },
+  {
+   "case": "nonce replay (challenge already consumed, incl. concurrent)",
+   "expect_status": 409,
+   "expect_error_code": "CHALLENGE_ALREADY_USED"
+  },
+  {
+   "case": "challenge expired",
+   "expect_status": 410,
+   "expect_error_code": "CHALLENGE_EXPIRED"
+  },
+  {
+   "case": "cross-purpose challenge reuse (authenticate vs key_rotation)",
+   "expect_status": 400,
+   "expect_error_code": "CHALLENGE_PURPOSE_MISMATCH"
+  },
+  {
+   "case": "concurrent rotation loser",
+   "expect_status": 412,
+   "expect_error_code": "STALE_KEY_VERSION"
+  },
+  {
+   "case": "channel disabled (default transport gate)",
+   "expect_status": 503,
+   "expect_error_code": "RUNNER_CHANNEL_DISABLED"
+  },
+  {
+   "case": "Host header missing, duplicated, or not byte-identical to the configured canonical authority (SEM_RUNNER_PUBLIC_AUTHORITY)",
+   "expect_status": 400,
+   "expect_error_code": "AUTHORITY_MISMATCH"
+  },
+  {
+   "case": "runner channel enabled without a configured canonical authority",
+   "expect_status": 503,
+   "expect_error_code": "AUTHORITY_NOT_CONFIGURED"
+  },
+  {
+   "case": "SEM rotation notice unknown",
+   "expect_status": 404,
+   "expect_error_code": "SEM_ROTATION_UNKNOWN"
+  },
+  {
+   "case": "SEM rotation notice expired",
+   "expect_status": 410,
+   "expect_error_code": "SEM_ROTATION_EXPIRED"
+  },
+  {
+   "case": "SEM rotation notice closed by operator",
+   "expect_status": 409,
+   "expect_error_code": "SEM_ROTATION_CLOSED"
+  }
+ ],
+ "authority": {
+  "note": "Server-side canonical authority (SEM_RUNNER_PUBLIC_AUTHORITY). The server never normalizes the Host header: it must be byte-identical to the configured value, otherwise 400 AUTHORITY_MISMATCH. These vectors define the canonical-form grammar enforced at startup and are consumed by two independent implementations: the Rust unit test in crates/sem-protocol/src/authority.rs and scripts/validate_sem_runner_authority.py.",
+  "match_rule": "byte-identical",
+  "grammar": "canonical_authority = host [ \":\" port ] ; host = dns_name | ipv4_literal | \"[\" ipv6_literal \"]\" ; dns_name = lowercase A-labels, no trailing dot ; port = 1..=65535 without leading zeros, 80/443 omitted",
+  "valid": [
+   "sem.example.net",
+   "sem.example.net:8443",
+   "sem.example.net:65535",
+   "runner.corp.example:9443",
+   "sem-internal",
+   "sem.internal:8080",
+   "localhost:8080",
+   "127.0.0.1:8080",
+   "[::1]:8080",
+   "[2001:db8::1]",
+   "xn--bcher-kva.example",
+   "a-b1.c2-d3.example"
+  ],
+  "invalid": [
+   {
+    "value": "",
+    "reason": "empty"
+   },
+   {
+    "value": "SEM.Example.NET",
+    "reason": "uppercase is not canonical (lowercase A-labels only)"
+   },
+   {
+    "value": "sem.example.net.",
+    "reason": "trailing dot"
+   },
+   {
+    "value": "https://sem.example.net",
+    "reason": "scheme is not part of an authority"
+   },
+   {
+    "value": "sem.example.net/",
+    "reason": "path"
+   },
+   {
+    "value": "sem.example.net:8443/",
+    "reason": "path"
+   },
+   {
+    "value": "sem.example.net?x=1",
+    "reason": "query"
+   },
+   {
+    "value": "sem.example.net#f",
+    "reason": "fragment"
+   },
+   {
+    "value": "user@sem.example.net",
+    "reason": "userinfo"
+   },
+   {
+    "value": " sem.example.net",
+    "reason": "leading whitespace"
+   },
+   {
+    "value": "sem.example.net ",
+    "reason": "trailing whitespace"
+   },
+   {
+    "value": "sem example.net",
+    "reason": "embedded whitespace"
+   },
+   {
+    "value": "sem.example.net\u0001",
+    "reason": "control character"
+   },
+   {
+    "value": "sem.example.net:443",
+    "reason": "scheme default port must be omitted"
+   },
+   {
+    "value": "sem.example.net:80",
+    "reason": "scheme default port must be omitted"
+   },
+   {
+    "value": "sem.example.net:0",
+    "reason": "port out of range"
+   },
+   {
+    "value": "sem.example.net:65536",
+    "reason": "port out of range"
+   },
+   {
+    "value": "sem.example.net:08080",
+    "reason": "port with leading zero"
+   },
+   {
+    "value": "sem.example.net:065535",
+    "reason": "port with leading zero"
+   },
+   {
+    "value": "sem.example.net:",
+    "reason": "empty port"
+   },
+   {
+    "value": "sem.example.net:abc",
+    "reason": "non-numeric port"
+   },
+   {
+    "value": "sem.example.net:8443:1",
+    "reason": "multiple port separators"
+   },
+   {
+    "value": "-bad.example.net",
+    "reason": "label starts with hyphen"
+   },
+   {
+    "value": "bad-.example.net",
+    "reason": "label ends with hyphen"
+   },
+   {
+    "value": "sem..example.net",
+    "reason": "empty label"
+   },
+   {
+    "value": "sem_example.net",
+    "reason": "underscore is not a canonical hostname character"
+   },
+   {
+    "value": "bücher.example",
+    "reason": "non-ASCII (must be IDNA A-label)"
+   },
+   {
+    "value": "::1",
+    "reason": "IPv6 literal must be bracketed"
+   },
+   {
+    "value": "[::1",
+    "reason": "unterminated IPv6 bracket"
+   },
+   {
+    "value": "[::1]x",
+    "reason": "junk after bracketed IPv6 literal"
+   },
+   {
+    "value": "[0:0:0:0:0:0:0:1]",
+    "reason": "IPv6 literal not RFC 5952 canonical"
+   },
+   {
+    "value": "[FE80::1]",
+    "reason": "IPv6 literal not RFC 5952 canonical (uppercase hex)"
+   },
+   {
+    "value": "[2001:0db8::1]",
+    "reason": "IPv6 literal not RFC 5952 canonical (leading zero)"
+   },
+   {
+    "value": "[fe80::1%eth0]",
+    "reason": "IPv6 zone id is not allowed"
+   },
+   {
+    "value": "[::ffff:192.0.2.1]:8080",
+    "reason": "IPv4-mapped IPv6 literal is not allowed (use the IPv4 literal)"
+   },
+   {
+    "value": "[::192.0.2.1]",
+    "reason": "IPv4-compatible IPv6 literal is not allowed (use the IPv4 literal)"
+   },
+   {
+    "value": "127.0.0.001:8080",
+    "reason": "IPv4 literal with leading zeros"
+   },
+   {
+    "value": "123",
+    "reason": "numeric host must be canonical dotted-decimal IPv4"
+   },
+   {
+    "value": "192.168.1",
+    "reason": "numeric host must be canonical dotted-decimal IPv4"
+   },
+   {
+    "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "reason": "DNS label longer than 63 characters"
+   },
+   {
+    "value": "aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa.aaaa",
+    "reason": "DNS name longer than 253 characters"
+   },
+   {
+    "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "reason": "authority longer than 255 characters"
+   }
+  ]
+ }
 }

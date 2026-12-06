@@ -136,10 +136,14 @@ paths:
       description: >
         The current private key signs a rotation transcript binding request_id,
         nonce, current key_version, new public key and new_key_version
-        (must equal current+1). Switch is atomic: old version revoked, new
-        version active, ComputerId unchanged. Concurrent rotations serialize on
-        the runner row lock; the loser receives 412 STALE_KEY_VERSION.
-        Response loss is recovered by retrying the same request_id (idempotent).
+        (must equal current+1). SEM verifies the old-key signature against the
+        stored active public key together with the identity/key-version/
+        challenge/nonce bindings, then performs the atomic switch in a single
+        transaction: challenge consumed, old version revoked, new version
+        active, ComputerId unchanged, audit and idempotency recorded.
+        Concurrent rotations serialize on the runner row lock; the loser
+        receives 412 STALE_KEY_VERSION. Response loss is recovered by retrying
+        the same request_id (idempotent).
       requestBody:
         required: true
         content:
@@ -159,6 +163,41 @@ paths:
         "409": { $ref: "#/components/responses/ProtocolError" }
         "410": { $ref: "#/components/responses/ProtocolError" }
         "412": { $ref: "#/components/responses/ProtocolError" }
+        "4xx": { $ref: "#/components/responses/ProtocolError" }
+        "503": { $ref: "#/components/responses/ProtocolError" }
+  /keys/sem-rotation-acks:
+    post:
+      summary: Signed acceptance receipt for a SEM service key rotation notice
+      description: >
+        The Runner confirms it has verified the old-key-signed SEM rotation
+        notice (delivered inside the auth verify response, section 6b of the
+        protocol guide) and staged the new SEM public key as pending trust.
+        SEM verifies the signature with the Runner's CURRENT active public
+        key, binds the ack to (notice, runner) and records it idempotently.
+        One Runner's ack can never count for another Runner.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../json-schema/runner-identity-v1.schema.yaml#/components/schemas/SemRotationAckRequest"
+      responses:
+        "201":
+          description: Acceptance recorded
+          content:
+            application/json:
+              schema:
+                $ref: "../json-schema/runner-identity-v1.schema.yaml#/components/schemas/SemRotationAckResult"
+        "200":
+          description: Idempotent replay of a previously recorded acceptance
+          content:
+            application/json:
+              schema:
+                $ref: "../json-schema/runner-identity-v1.schema.yaml#/components/schemas/SemRotationAckResult"
+        "401": { $ref: "#/components/responses/ProtocolError" }
+        "404": { $ref: "#/components/responses/ProtocolError" }
+        "409": { $ref: "#/components/responses/ProtocolError" }
+        "410": { $ref: "#/components/responses/ProtocolError" }
         "4xx": { $ref: "#/components/responses/ProtocolError" }
         "503": { $ref: "#/components/responses/ProtocolError" }
 components:
@@ -188,7 +227,8 @@ components:
                       CHALLENGE_EXPIRED | CHALLENGE_ALREADY_USED | CHALLENGE_PURPOSE_MISMATCH |
                       SIGNATURE_INVALID | STALE_KEY_VERSION | PAYLOAD_CONFLICT |
                       METADATA_TOO_LARGE | INTERNAL_STORAGE_FAILED | TRUSTED_INGRESS_REQUIRED |
-                      AUTHORITY_MISMATCH | AUTHORITY_NOT_CONFIGURED
+                      AUTHORITY_MISMATCH | AUTHORITY_NOT_CONFIGURED |
+                      SEM_ROTATION_UNKNOWN | SEM_ROTATION_EXPIRED | SEM_ROTATION_CLOSED
                   class: { type: string, enum: [protocol, conflict, transient] }
                   retryable: { type: boolean }
                   retry_after_ms: { type: [integer, "null"] }

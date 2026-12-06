@@ -1,6 +1,9 @@
 //! Runner 通道 PoP 认证 / 在线轮换 / 丢钥恢复集成测试（真 PostgreSQL + 真 HTTP 路由）。
 //! 覆盖任务书 12.5/12.6/12.7：正误签名、nonce 重放/并发、轮换竞争与幂等、
 //! 重启后新钥有效、恢复不改 ComputerId 且不触碰 execution。
+//! 轮换为单因子授权（旧钥签名直换）：正常换钥、错误旧私钥/ComputerId、
+//! 旧 key_version、challenge 用途/过期/重复消费、request_id 重放与 payload
+//! 冲突、并发换钥、失败零副作用。
 
 use std::sync::Arc;
 
@@ -402,8 +405,8 @@ async fn rotation_swaps_keys_atomically(pool: PgPool) {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(err["error"]["code"], "SIGNATURE_INVALID");
 
-    // 只持有 K2 不能伪造旧 Key 授权的轮换（新 challenge 的 key_version=2，
-    // 若伪造 version 1 授权 → challenge.key_version 校验拒绝）。
+    // 旧钥 K1 不能授权任何轮换：新 challenge（version 2）上旧钥签名
+    // 直接被拒（单一授权因子=旧钥签名，401 且零副作用）。
     let (_, rot_challenge) = request_auth_challenge(&app, computer_id, "key_rotation").await;
     let rot_envelope = envelope_from(&rot_challenge);
     assert_eq!(rot_envelope.key_version, 2);
@@ -428,6 +431,190 @@ async fn rotation_swaps_keys_atomically(pool: PgPool) {
     let (status, err) = post_json(&app, "/internal/runner/v1/keys/rotations", forged_body).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "旧钥 K1 不能授权任何轮换");
     assert_eq!(err["error"]["code"], "SIGNATURE_INVALID");
+    let (active, rotations): (i64, i64) = sqlx::query_as(
+        "SELECT \
+         (SELECT count(*) FROM runner_public_key WHERE status = 'active'), \
+         (SELECT count(*) FROM runner_key_rotation)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((active, rotations), (1, 1), "被拒轮换零副作用");
+}
+
+/// 声明的 ComputerId 与 challenge 归属不一致：换到另一台已注册机器 →
+/// fail-closed 401（transcript 与声明身份不符）；未知机器 → 404。
+#[sqlx::test(migrations = "../../migrations")]
+async fn rotation_rejects_mismatched_computer_id(pool: PgPool) {
+    let key = service_key();
+    let app = runner_router_with_key(pool.clone(), key.clone());
+    let (computer_id, _runner_id, k1) = enroll_runner(&pool, &key).await;
+    let (foreign_computer, _foreign_runner, _k_foreign) = enroll_runner(&pool, &key).await;
+
+    let (_, challenge) = request_auth_challenge(&app, computer_id, "key_rotation").await;
+    let envelope = envelope_from(&challenge);
+    let request_id = uuid::Uuid::new_v4();
+    let rotation = RotationTranscriptFields {
+        request_id,
+        new_public_key: STANDARD.encode([0x66u8; 32]),
+        new_key_version: envelope.key_version + 1,
+    };
+    let signed = sign_rotation(&envelope, AUTHORITY, &rotation, &k1);
+    // 签名对原 challenge 有效，但 payload 声明了别的（已注册）ComputerId。
+    let body = json!({
+        "message_type": "runner.key.rotation",
+        "schema_version": 1,
+        "request_id": request_id,
+        "payload": {
+            "computer_id": foreign_computer,
+            "challenge_id": envelope.challenge_id,
+            "nonce": envelope.nonce,
+            "new_public_key": rotation.new_public_key,
+            "new_key_version": rotation.new_key_version,
+            "signature": signed
+        }
+    });
+    let (status, err) = post_json(&app, "/internal/runner/v1/keys/rotations", body).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{err}");
+    assert_eq!(err["error"]["code"], "SIGNATURE_INVALID");
+
+    // 未知 ComputerId 在绑定检查之前即被拒。
+    let unknown = json!({
+        "message_type": "runner.key.rotation",
+        "schema_version": 1,
+        "request_id": request_id,
+        "payload": {
+            "computer_id": uuid::Uuid::new_v4(),
+            "challenge_id": envelope.challenge_id,
+            "nonce": envelope.nonce,
+            "new_public_key": rotation.new_public_key,
+            "new_key_version": rotation.new_key_version,
+            "signature": signed
+        }
+    });
+    let (status, err) = post_json(&app, "/internal/runner/v1/keys/rotations", unknown).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{err}");
+    assert_eq!(err["error"]["code"], "COMPUTER_UNKNOWN");
+
+    // challenge 未被消费：同一 challenge + 正确 ComputerId 随后仍可完成换钥。
+    let good = json!({
+        "message_type": "runner.key.rotation",
+        "schema_version": 1,
+        "request_id": request_id,
+        "payload": {
+            "computer_id": computer_id,
+            "challenge_id": envelope.challenge_id,
+            "nonce": envelope.nonce,
+            "new_public_key": rotation.new_public_key,
+            "new_key_version": rotation.new_key_version,
+            "signature": signed
+        }
+    });
+    let (status, result) = post_json(&app, "/internal/runner/v1/keys/rotations", good).await;
+    assert_eq!(status, StatusCode::CREATED, "{result}");
+    assert_eq!(result["key_version"], envelope.key_version + 1);
+}
+
+/// challenge 过期 → 410；已消费的 challenge 换新 request_id 再用 → 409。
+#[sqlx::test(migrations = "../../migrations")]
+async fn rotation_rejects_expired_and_consumed_challenge(pool: PgPool) {
+    let key = service_key();
+    let app = runner_router_with_key(pool.clone(), key.clone());
+    let (computer_id, _runner_id, k1) = enroll_runner(&pool, &key).await;
+
+    // 过期：SQL 直改 expires_at → 410 CHALLENGE_EXPIRED，零副作用。
+    let (_, challenge) = request_auth_challenge(&app, computer_id, "key_rotation").await;
+    let envelope = envelope_from(&challenge);
+    sqlx::query(
+        "UPDATE runner_auth_challenge SET expires_at = now() - interval '1s' \
+         WHERE challenge_id = $1",
+    )
+    .bind(envelope.challenge_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let request_id = uuid::Uuid::new_v4();
+    let rotation = RotationTranscriptFields {
+        request_id,
+        new_public_key: STANDARD.encode([0x66u8; 32]),
+        new_key_version: 2,
+    };
+    let expired = json!({
+        "message_type": "runner.key.rotation",
+        "schema_version": 1,
+        "request_id": request_id,
+        "payload": {
+            "computer_id": computer_id,
+            "challenge_id": envelope.challenge_id,
+            "nonce": envelope.nonce,
+            "new_public_key": rotation.new_public_key,
+            "new_key_version": rotation.new_key_version,
+            "signature": sign_rotation(&envelope, AUTHORITY, &rotation, &k1)
+        }
+    });
+    let (status, err) = post_json(&app, "/internal/runner/v1/keys/rotations", expired).await;
+    assert_eq!(status, StatusCode::GONE, "{err}");
+    assert_eq!(err["error"]["code"], "CHALLENGE_EXPIRED");
+
+    // 重复消费：challenge A 完成第一次轮换后，用同一 challenge A +
+    // 不同 request_id 再换 → 409 CHALLENGE_ALREADY_USED（并发重放 fail-closed）。
+    let (_, challenge_a) = request_auth_challenge(&app, computer_id, "key_rotation").await;
+    let env_a = envelope_from(&challenge_a);
+    let first_request_id = uuid::Uuid::new_v4();
+    let first_rotation = RotationTranscriptFields {
+        request_id: first_request_id,
+        new_public_key: STANDARD.encode([0x66u8; 32]),
+        new_key_version: 2,
+    };
+    let first = json!({
+        "message_type": "runner.key.rotation",
+        "schema_version": 1,
+        "request_id": first_request_id,
+        "payload": {
+            "computer_id": computer_id,
+            "challenge_id": env_a.challenge_id,
+            "nonce": env_a.nonce,
+            "new_public_key": first_rotation.new_public_key,
+            "new_key_version": first_rotation.new_key_version,
+            "signature": sign_rotation(&env_a, AUTHORITY, &first_rotation, &k1)
+        }
+    });
+    let (status, result) = post_json(&app, "/internal/runner/v1/keys/rotations", first).await;
+    assert_eq!(status, StatusCode::CREATED, "{result}");
+
+    let second_request_id = uuid::Uuid::new_v4();
+    let second_rotation = RotationTranscriptFields {
+        request_id: second_request_id,
+        new_public_key: STANDARD.encode([0x77u8; 32]),
+        new_key_version: 3,
+    };
+    let second = json!({
+        "message_type": "runner.key.rotation",
+        "schema_version": 1,
+        "request_id": second_request_id,
+        "payload": {
+            "computer_id": computer_id,
+            "challenge_id": env_a.challenge_id,
+            "nonce": env_a.nonce,
+            "new_public_key": second_rotation.new_public_key,
+            "new_key_version": second_rotation.new_key_version,
+            "signature": sign_rotation(&env_a, AUTHORITY, &second_rotation, &k1)
+        }
+    });
+    let (status, err) = post_json(&app, "/internal/runner/v1/keys/rotations", second).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["error"]["code"], "CHALLENGE_ALREADY_USED");
+
+    // 全程只有一次真实切换。
+    let (active, rotations): (i64, i64) = sqlx::query_as(
+        "SELECT \
+         (SELECT count(*) FROM runner_public_key WHERE status = 'active'), \
+         (SELECT count(*) FROM runner_key_rotation)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((active, rotations), (1, 1));
 }
 
 #[sqlx::test(migrations = "../../migrations")]

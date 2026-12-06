@@ -99,6 +99,42 @@ pub struct IdempotentRotationRow {
     pub payload_hash: [u8; 32],
 }
 
+/// SEM Service Key 轮换的全局通知行（announce 落行；closed 后不可复活）。
+#[derive(Debug, Clone)]
+pub struct SemRotationNoticeRow {
+    pub notice_id: Uuid,
+    pub old_key_id: String,
+    pub new_key_id: String,
+    pub new_public_key: [u8; 32],
+    pub service_key_version: u64,
+    pub issued_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub closed_at: Option<DateTime<Utc>>,
+}
+
+/// SEM Service Key 轮换的 per-Runner 实例行（投递时实例化；nonce 明文保留
+/// 以重复投递同一签名通知，`nonce_hash` 用于 ack 回显核对）。
+#[derive(Debug, Clone)]
+pub struct SemRotationRunnerNoticeRow {
+    pub notice_id: Uuid,
+    pub runner_id: Uuid,
+    pub computer_id: Uuid,
+    pub nonce: [u8; 32],
+    pub nonce_hash: [u8; 32],
+    pub issued_at: DateTime<Utc>,
+    pub acked_at: Option<DateTime<Utc>>,
+    pub ack_key_version: Option<u64>,
+}
+
+/// 操作员状态视图行：每台 Computer 的 active Runner 在本次轮换中的状态。
+/// `notice = None` 是明确的"未完成更新"状态（从未投递），不得当作已接受。
+#[derive(Debug, Clone)]
+pub struct RunnerRotationStatusRow {
+    pub computer_id: Uuid,
+    pub runner_id: Uuid,
+    pub notice: Option<SemRotationRunnerNoticeRow>,
+}
+
 /// 追加式身份审计事件。
 #[derive(Debug, Clone)]
 pub struct AuditEventRow {
@@ -123,6 +159,14 @@ pub mod audit_actions {
     pub const RUNNER_AUTHENTICATED: &str = "runner.authenticated";
     pub const RUNNER_KEY_ROTATED: &str = "runner.key_rotated";
     pub const RUNNER_KEY_RECOVERED: &str = "runner.key_recovered";
+    /// SEM 发起换钥：管理员 announce 落全局通知行（此时尚未投递）。
+    pub const SEM_KEY_ROTATION_NOTICE_ISSUED: &str = "sem.key_rotation_notice_issued";
+    /// 轮换通知已发送：随某 Runner 的 verify 响应首次投递该 Runner 的通知实例。
+    pub const SEM_ROTATION_NOTICE_DELIVERED: &str = "sem.rotation_notice_delivered";
+    /// 对方已接受：Runner 用当前 active 私钥签名的 ack 验证通过并落账。
+    pub const SEM_ROTATION_NOTICE_ACCEPTED: &str = "sem.rotation_notice_accepted";
+    /// 轮换关闭：操作员裁决点（全员确认后切换完成 / 过期 / 中止）。
+    pub const SEM_KEY_ROTATION_NOTICE_CLOSED: &str = "sem.key_rotation_notice_closed";
 }
 
 // ---------------------------------------------------------------------------
@@ -289,6 +333,62 @@ pub trait IdentityTx: Send {
         &mut self,
         row: IdempotentRotationRow,
     ) -> Result<(), IdentityError>;
+
+    // -- SEM Service Key 轮换通知账本 -----------------------------------------
+
+    /// 当前开放（未关闭）的全局通知行；至多一个（数据库 partial unique 兜底）。
+    async fn sem_rotation_notice_get_open(
+        &mut self,
+    ) -> Result<Option<SemRotationNoticeRow>, IdentityError>;
+    async fn sem_rotation_notice_insert(
+        &mut self,
+        row: SemRotationNoticeRow,
+    ) -> Result<(), IdentityError>;
+    async fn sem_rotation_notice_get(
+        &mut self,
+        notice_id: Uuid,
+    ) -> Result<Option<SemRotationNoticeRow>, IdentityError>;
+    /// 历史最高 service_key_version（announce 单调递增的依据）；无行返回 0。
+    async fn sem_rotation_notice_max_version(&mut self) -> Result<u64, IdentityError>;
+    /// 条件关闭（`WHERE closed_at IS NULL`）；false = 已被并发关闭。
+    async fn sem_rotation_notice_close(
+        &mut self,
+        notice_id: Uuid,
+        operator: &str,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, IdentityError>;
+    /// 取（或惰性实例化）该 Runner 的通知实例。实例化时生成一次性 nonce
+    /// 并落 `issued_at = now`；已存在时原样返回（重复投递同一签名通知）。
+    async fn sem_rotation_runner_notice_get_or_create(
+        &mut self,
+        notice_id: Uuid,
+        runner_id: Uuid,
+        computer_id: Uuid,
+        nonce: [u8; 32],
+        nonce_hash: [u8; 32],
+        now: DateTime<Utc>,
+    ) -> Result<SemRotationRunnerNoticeRow, IdentityError>;
+    /// 条件落账 ack；false = 该 Runner 已 ack 过（幂等重放）。
+    async fn sem_rotation_runner_notice_ack(
+        &mut self,
+        notice_id: Uuid,
+        runner_id: Uuid,
+        ack_key_version: u64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, IdentityError>;
+    /// 已 ack 的原始时间（幂等回执用）。
+    async fn sem_rotation_runner_notice_get(
+        &mut self,
+        notice_id: Uuid,
+        runner_id: Uuid,
+    ) -> Result<Option<SemRotationRunnerNoticeRow>, IdentityError>;
+    /// 全部 active Runner 的通知/ack 状态一览（status 命令用）；
+    /// `notice = None` 表示该 Runner 尚未拉取到通知（未完成更新的明确状态）。
+    async fn sem_rotation_runner_notice_list(
+        &mut self,
+        notice_id: Uuid,
+    ) -> Result<Vec<RunnerRotationStatusRow>, IdentityError>;
 
     async fn audit_insert(&mut self, row: AuditEventRow) -> Result<(), IdentityError>;
 

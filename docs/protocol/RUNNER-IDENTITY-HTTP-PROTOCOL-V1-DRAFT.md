@@ -2,7 +2,7 @@
 
 - Status: **DRAFT — implementation contract proposal**
 - Version: `1.0-draft`
-- Date: 2026-12-04 (revised 2026-12-06, R6: generation-scoped revocation and stale enrollment-code invalidation — §4.4, §8, §10, §12)
+- Date: 2026-12-04 (revised 2026-12-06, R6: generation-scoped revocation and stale enrollment-code invalidation — §4.4, §8, §10, §12; revised 2026-12-06, Runner-initiated rotation simplified to single-factor old-key signing — the one-time rotation credential and `/keys/rotation-requests` are removed from this PR before release — §6, §8, §10)
 - Scope: Linux Runner and Windows Desktop Agent client interoperability with SEM Runner Identity API.
 - Server implementation reference: [smark-sem PR #10](https://github.com/luqizheng/smark-sem/pull/10) and the remediation stack on top of it (`fix/runner-identity-*`, `fix/sem-service-key-file-permissions`, `fix/identity-audit-append-only` branches; PRs #14–#18), all Draft.
 - Related artifacts on the implementation branch: [OpenAPI draft](https://github.com/luqizheng/smark-sem/blob/feat/computer-identity-enrollment-v1/docs/protocol/openapi/runner-identity-v1-draft.yaml), [JSON Schema](https://github.com/luqizheng/smark-sem/blob/feat/computer-identity-enrollment-v1/docs/protocol/json-schema/runner-identity-v1.schema.yaml), [Rust wire DTOs](https://github.com/luqizheng/smark-sem/blob/feat/computer-identity-enrollment-v1/crates/sem-protocol/src/runner_identity.rs).
@@ -399,9 +399,20 @@ UTF8("SEM-RUNNER-ASSERTION-V1\n") || UTF8(JCS(assertion_transcript))
 
 The Runner MUST verify the SEM signature, expected audience, identity tuple and expiry. The assertion lifetime is 300 seconds. It is an identity statement only; do not treat it as an access token, bearer credential, execution grant, or authorization to call AI-PM APIs. Do not forward it to arbitrary processes.
 
-## 6. Online Runner key rotation
+> **Verify response extension (§6b):** when a SEM service key rotation notice is open, the verify response additionally carries `sem_key_rotation` (the per-Runner signed notice). Old clients ignore it; clients that implement §6b must verify it exactly as specified there before staging any new SEM public key. Its presence never changes the meaning of the authentication result itself.
+
+## 6. Online Runner key rotation (Runner-initiated)
 
 Key rotation preserves ComputerId and RunnerId. It replaces the active Runner public key and increments key_version exactly by one. The old key is revoked immediately after the transaction commits; there is no overlap period.
+
+Runner-initiated rotation is authorized by a single factor: the old private key's signature over the complete rotation transcript (verified against the currently stored active public key). There is no second credential, ticket, or pre-authorization step; the public-key switch happens only in the `/keys/rotations` transaction, and there is no second switch mechanism.
+
+The full Runner-initiated flow:
+
+1. Generate the replacement key locally (§6.1).
+2. Obtain a `key_rotation` challenge (§6.2) and verify SEM's signature on it.
+3. `POST /keys/rotations` with the old-key-signed rotation transcript (§6.4). SEM verifies the signature together with the identity, key-version, challenge and nonce bindings, then performs the atomic switch.
+4. On confirmed success, promote the pending private key locally (§6.4).
 
 ### 6.1 Generate the replacement key
 
@@ -457,6 +468,8 @@ The top-level HTTP envelope `request_id` MUST equal the transcript's `rotation.r
 }
 ```
 
+SEM order of verification: computer/challenge ownership and purpose, challenge/nonce binding, old-key signature over the transcript (HTTP 401 on failure), key-version successor check (HTTP 412 on a stale contender), then the atomic switch in one transaction (challenge consumed, old key revoked, new key inserted, audit and idempotency recorded).
+
 Success is HTTP 201; an identical idempotent replay is HTTP 200. The response contains `request_id`, `computer_id`, `runner_id`, `key_version`, `rotated_at`, and `replay`.
 
 After confirmed success, atomically promote the pending private key to active local key and record the new key_version. Retain the previous key only as long as needed for safe local crash recovery, then securely retire it according to platform capabilities.
@@ -464,6 +477,27 @@ After confirmed success, atomically promote the pending private key to active lo
 **Unknown outcome:** retry the exact same rotation request with the same request_id and identical payload. Do not create a second rotation request while the first outcome is unknown. The server supports idempotent recovery for the same request ID and payload. If the response was lost after commit, the old key is already invalid for new challenges; the same request retry is the recovery path.
 
 Concurrent rotation from the same old key version is serialized by SEM. A stale contender receives HTTP 412 `STALE_KEY_VERSION`.
+
+## 6b. SEM Service Key rotation (SEM-initiated)
+
+SEM's service identity key (the Runner-pinned trust anchor) can be rotated without re-enrolling Runners and without changing any ComputerId/RunnerId. SEM signs the rotation notice with the OLD private key; a Runner only ever stages a new SEM public key that the old trusted key has authorized. There is no push channel in V1 (WSS is not implemented; execution/data channels are out of scope), so delivery reuses the existing Runner-to-SEM HTTP channel: an open notice is **pulled** by the Runner inside its next `auth/verifications` response.
+
+Lifecycle:
+
+1. **Stage.** `sem-server admin identity service-key generate --out <staged>` writes a new key file (already implemented; never overwrites an existing identity).
+2. **Announce.** `sem-server admin identity service-key-rotation announce --staged-key <staged> --operator <name>` records the notice (`notice_id`, old/new `key_id`, new public key, monotonic `service_key_version`, TTL; one open notice at a time). The server keeps signing everything with the old key; the old key file must not be removed or renamed at this stage.
+3. **Deliver (pull).** For each authenticated Runner, SEM instantiates a per-Runner notice — the transcript binds `kind=sem_key_rotation_notice`, `notice_id`, `computer_id`, `runner_id`, old/new `key_id`, `new_public_key`, `service_key_version`, a per-Runner one-time `nonce`, `issued_at`, `expires_at` — signs it with the old SEM key (`SEM-RUNNER-ASSERTION-V1` domain) and includes it as `sem_key_rotation` in the verify response (absent/null when no notice is open). Re-delivery repeats the byte-identical signed notice. SEM audits first delivery as "sent"; pull delivery cannot prove receipt, and that distinction is recorded honestly in the audit detail.
+4. **Accept.** The Runner MUST verify: pinned old key_id equality, the Ed25519 signature over the rebuilt transcript, `computer_id`/`runner_id` binding, `service_key_version` strictly greater than any stored/pending version (rollback protection), and `expires_at`. Only then may it atomically persist the new key as PENDING trust (never as active), mark the notice consumed locally, and send a signed ack.
+5. **Ack.** `POST /keys/sem-rotation-acks` (`runner.sem_key_rotation.ack`): the Runner signs an `sem_key_rotation_ack` transcript (`SEM-RUNNER-HTTP-AUTH-V1` domain; binds notice, identity, key ids, version, nonce echo, canonical authority) with its CURRENT active private key. SEM verifies against the Runner's stored active public key and records the ack idempotently per (notice, runner). Acks are per-Runner; one Runner's ack never counts for another.
+6. **Switch.** After the status command shows every active Runner ACKED (states are `NOT_DELIVERED` / `DELIVERED` / `ACKED` — the first two are explicitly NOT done), restart sem-server with `SEM_SERVICE_KEY_PATH` pointed at the staged file. Runners promote pending to active only when they observe a signature that verifies under the new key (challenge envelopes carry the signer `key_id`); they never promote on receipt alone.
+7. **Close.** `identity service-key-rotation close` archives the notice (audited). After close, delivery stops and acks are rejected with `SEM_ROTATION_CLOSED`.
+
+Security boundaries:
+
+- A notice is only trusted after old-key signature verification; a new key never self-certifies (no TOFO/TOFU).
+- `service_key_version` is strictly monotonic; stale or replayed notices from earlier rotations are rejected by version.
+- An Runner that never receives/accepts the notice stays explicitly pending on the SEM side (`NOT_DELIVERED`/`DELIVERED`); switching the server before every active Runner has acked locks such Runners out (fail-closed, operator-visible), which the status command exists to prevent.
+- If SEM restarts on the new key before a Runner accepted, that Runner rejects all newly signed SEM traffic while keeping its pinned key and pending material; recovery is operator-mediated (re-announce a fresh notice with a higher version), never automatic.
 
 ## 7. Canonicalization and cryptographic encoding
 
@@ -533,10 +567,13 @@ Clients MUST branch on HTTP status and `error.code`, not human-readable `detail`
 | 409 | `CODE_REVOKED`, `CODE_ALREADY_CONSUMED`, `COMPUTER_ALREADY_HAS_RUNNER`, `COMPUTER_RETIRED`, `RUNNER_NOT_ACTIVE`, `PAYLOAD_CONFLICT`, `CHALLENGE_ALREADY_USED` | Do not retry with a new identity automatically |
 | 410 | `CODE_EXPIRED`, `CHALLENGE_EXPIRED` | Enrollment requires a newly issued code; auth requires a fresh challenge |
 | 412 | `STALE_KEY_VERSION` | Reload current registration state and require controlled reconciliation |
+| 404 | `SEM_ROTATION_UNKNOWN` | Notice unknown or never delivered to this Runner; do not guess |
+| 410 | `SEM_ROTATION_EXPIRED` | Notice expired; await a fresh notice with a higher service_key_version |
+| 409 | `SEM_ROTATION_CLOSED` | Notice closed by the operator; no further acks are accepted |
 | 503 | `RUNNER_CHANNEL_DISABLED`, `AUTHORITY_NOT_CONFIGURED` | Back off; fail-closed channel/authority gate; do not downgrade to HTTP |
 | 500 | `INTERNAL_STORAGE_FAILED` | Treat outcome as potentially unknown for mutating requests; retry only with same idempotency anchor where defined |
 
-The exhaustive set is the 27 runner-channel codes in the Rust `error_codes` module; the
+The exhaustive set is the 30 runner-channel codes in the Rust `error_codes` module; the
 contract validator (`scripts/validate_sem_runner_authority.py`) cross-checks it against
 the OpenAPI `ProtocolError` list, the negative fixtures and this document, so the four
 artifacts cannot drift apart silently.
@@ -585,6 +622,10 @@ Both Linux and Windows implementations MUST preserve all of the following:
 11. Unknown outcomes are reconciled using the same idempotency anchor; do not create replacement identities speculatively.
 12. Loss or compromise of a private key is never repaired anonymously or automatically. The sole supported V1 identity-loss path is administrator-controlled SEM-side revocation followed by re-enrollment with a newly issued one-time code for the same ComputerId (§4.4). The pre-R6 `recover-key` command is deprecated and is not a supported V1 identity-loss path. Recommended: remove/disable it from the SEM CLI/application surface before `runner revoke` is enabled; this removal remains subject to owner decision in the lifecycle design's IDL-OD-08. If retained, it must receive a separate idempotency/locking design and independent review and must not be presented as a V1 fallback. The Runner never self-repairs, self-revokes, or re-enrolls on its own initiative, and no Runner-facing recovery/revocation HTTP endpoint exists.
 13. Identity recovery does not prove a previously running process has terminated or been isolated. The Runner must not infer execution release from identity/key recovery.
+14. Runner-initiated key rotation is authorized solely by the old key's signature over the complete transcript; the same signed request can never enroll a first key, authorize another Runner's rotation, or commit twice (idempotency is per request_id and payload).
+15. A new SEM service public key is trusted only after the OLD pinned SEM key signed its rotation notice; it is staged as pending and promoted only on a signature that verifies under the new key. Never trust a key merely because it was received.
+16. SEM rotation notices are per-Runner (bound to computer_id, runner_id and a per-Runner nonce), single-consumption on the client, and protected against rollback by the strictly monotonic service_key_version.
+17. A Runner that has not acked the open notice is explicitly in the not-updated state on the SEM side; SEM switching its signing key before all active Runners acked is an operator error the status command is required to expose.
 
 ## 11. Platform implementation guidance
 

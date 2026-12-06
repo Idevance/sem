@@ -36,16 +36,17 @@ use axum::routing::post;
 use axum::{Json, Router};
 use cognivance_sem_protocol::{ProtocolError, ProtocolErrorClass, ProtocolErrorEnvelope};
 use sem_application::identity::{
-    issue_challenge, redeem, rotate_key, verify_authentication, ChallengeCommand, RedeemCommand,
-    RotateCommand, VerifyCommand,
+    accept_sem_key_rotation, issue_challenge, redeem, rotate_key, verify_authentication,
+    AcceptSemKeyRotationCommand, ChallengeCommand, RedeemCommand, RotateCommand, VerifyCommand,
 };
 use sem_application::identity_ports::IdentityPorts;
 use sem_domain::IdentityError;
 use sem_protocol::{
     error_codes, AuthChallengePayload, AuthVerifyPayload, AuthVerifyResult, CanonicalAuthority,
     ChallengePurpose, EnrollmentRedeemPayload, EnrollmentRedeemResult, KeyRotationPayload,
-    KeyRotationResult, RunnerRequestEnvelope, MT_AUTH_CHALLENGE, MT_AUTH_VERIFY,
-    MT_ENROLLMENT_REDEEM, MT_KEY_ROTATION, RUNNER_SCHEMA_VERSION,
+    KeyRotationResult, RunnerRequestEnvelope, SemKeyRotationAckPayload, SemKeyRotationAckResult,
+    MT_AUTH_CHALLENGE, MT_AUTH_VERIFY, MT_ENROLLMENT_REDEEM, MT_KEY_ROTATION,
+    MT_SEM_KEY_ROTATION_ACK, RUNNER_SCHEMA_VERSION,
 };
 use serde::de::DeserializeOwned;
 use sqlx::PgPool;
@@ -134,6 +135,10 @@ pub fn router(state: Arc<RunnerChannelState>) -> Router {
         .route(
             &format!("{RUNNER_API_PREFIX}/keys/rotations"),
             post(rotation_endpoint),
+        )
+        .route(
+            &format!("{RUNNER_API_PREFIX}/keys/sem-rotation-acks"),
+            post(sem_rotation_ack_endpoint),
         )
         .layer(middleware::from_fn_with_state(state.clone(), gate))
         .with_state(state)
@@ -531,6 +536,68 @@ async fn rotation_endpoint(
 }
 
 // ---------------------------------------------------------------------------
+// POST /keys/sem-rotation-acks（SEM Service Key 轮换的 Runner 签名回执）
+// ---------------------------------------------------------------------------
+
+async fn sem_rotation_ack_endpoint(
+    State(state): State<Arc<RunnerChannelState>>,
+    Extension(verified_authority): Extension<VerifiedAuthority>,
+    body: Bytes,
+) -> Response {
+    let authority = verified_authority.authority().to_string();
+    let envelope = match parse_envelope::<SemKeyRotationAckPayload>(&body, MT_SEM_KEY_ROTATION_ACK)
+    {
+        Ok(envelope) => envelope,
+        Err(err) => return envelope_parse_error_response(err),
+    };
+    let signature = match decode_signature_64(&envelope.payload.signature) {
+        Ok(signature) => signature,
+        Err(err) => return map_identity_error(err),
+    };
+    let cmd = AcceptSemKeyRotationCommand {
+        request_id: envelope.request_id,
+        notice_id: envelope.payload.notice_id,
+        computer_id: envelope.payload.computer_id,
+        runner_id: envelope.payload.runner_id,
+        nonce: envelope.payload.nonce,
+        signature: signature.to_vec(),
+        authority,
+    };
+
+    let mut tx = match PgIdentityTx::begin(&state.pool).await {
+        Ok(tx) => tx,
+        Err(err) => return map_identity_error(err),
+    };
+    let outcome = match accept_sem_key_rotation(&mut tx, &state.ports, cmd).await {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            tx.rollback().await;
+            return map_identity_error(err);
+        }
+    };
+    if let Err(err) = tx.commit().await {
+        return map_identity_error(err);
+    }
+
+    let status = if outcome.replay {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    (
+        status,
+        Json(SemKeyRotationAckResult {
+            request_id: envelope.request_id,
+            notice_id: outcome.notice_id,
+            runner_id: outcome.runner_id,
+            acked_at: outcome.acked_at,
+            replay: outcome.replay,
+        }),
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
 // 错误映射（确定性、可识别；内部细节不外泄）
 // ---------------------------------------------------------------------------
 
@@ -650,6 +717,30 @@ fn map_identity_error(err: IdentityError) -> Response {
             error_codes::PAYLOAD_CONFLICT,
             ProtocolErrorClass::Conflict,
             "replayed request id carries a different payload".to_string(),
+        ),
+        IdentityError::SemRotationUnknown => (
+            StatusCode::NOT_FOUND,
+            error_codes::SEM_ROTATION_UNKNOWN,
+            ProtocolErrorClass::Protocol,
+            "SEM key rotation notice unknown to SEM".to_string(),
+        ),
+        IdentityError::SemRotationExpired => (
+            StatusCode::GONE,
+            error_codes::SEM_ROTATION_EXPIRED,
+            ProtocolErrorClass::Protocol,
+            "SEM key rotation notice expired".to_string(),
+        ),
+        IdentityError::SemRotationClosed => (
+            StatusCode::CONFLICT,
+            error_codes::SEM_ROTATION_CLOSED,
+            ProtocolErrorClass::Conflict,
+            "SEM key rotation notice is closed".to_string(),
+        ),
+        IdentityError::ServiceKeyMismatch => (
+            StatusCode::BAD_REQUEST,
+            error_codes::PAYLOAD_INVALID,
+            ProtocolErrorClass::Protocol,
+            "SEM service signer key id does not match the requested old key id".to_string(),
         ),
         IdentityError::MetadataTooLarge => (
             StatusCode::BAD_REQUEST,
