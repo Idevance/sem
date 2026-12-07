@@ -24,6 +24,8 @@ pub enum IdentityError {
     ComputerRetired,
     #[error("runner unknown")]
     RunnerUnknown,
+    #[error("active runner does not match the expected runner generation")]
+    RunnerIdMismatch,
     #[error("runner is not active")]
     RunnerNotActive,
     #[error("public key invalid")]
