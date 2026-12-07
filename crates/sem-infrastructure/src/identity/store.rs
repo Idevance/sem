@@ -823,12 +823,16 @@ impl IdentityTx for PgIdentityTx {
             computer_id: row.2,
             runner_id: row.3,
             enrollment_code_id: row.4,
-            key_version: row.5.map(|value| u64::try_from(value)
-                .map_err(|_| IdentityError::StoreFailure("negative audit key_version".into())))
+            key_version: row
+                .5
+                .map(|value| {
+                    u64::try_from(value).map_err(|_| {
+                        IdentityError::StoreFailure("negative audit key_version".into())
+                    })
+                })
                 .transpose()?,
             operator: row.6,
             detail: row.7,
         }))
     }
-
 }
