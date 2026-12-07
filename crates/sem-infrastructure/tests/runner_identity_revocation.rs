@@ -251,16 +251,14 @@ async fn revoke_invalidates_only_outstanding_codes_and_replays_exact_receipt(poo
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn b_same_reenrollment_uses_new_runner_and_old_receipt_does_not_touch_new_codes(pool: PgPool) {
+async fn b_same_reenrollment_uses_new_runner_and_old_receipt_does_not_touch_new_codes(
+    pool: PgPool,
+) {
     let seed = seed_runner(&pool).await;
     let ports = test_ports(service_key());
-    let revoked = attempt_revoke(
-        &pool,
-        &ports,
-        command(seed.computer_id, seed.runner_id),
-    )
-    .await
-    .expect("old generation revoke");
+    let revoked = attempt_revoke(&pool, &ports, command(seed.computer_id, seed.runner_id))
+        .await
+        .expect("old generation revoke");
 
     let redeem_random = [0x51u8; 32];
     let still_outstanding_random = [0x52u8; 32];
@@ -336,7 +334,10 @@ async fn b_same_reenrollment_uses_new_runner_and_old_receipt_does_not_touch_new_
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert!(!untouched_code_revoked, "old receipt replay must not revoke newer codes");
+    assert!(
+        !untouched_code_revoked,
+        "old receipt replay must not revoke newer codes"
+    );
 
     let active_runner_count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM runner WHERE computer_id = $1 AND status = 'active'",
