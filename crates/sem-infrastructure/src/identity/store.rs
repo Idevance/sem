@@ -111,6 +111,29 @@ impl IdentityTx for PgIdentityTx {
         }))
     }
 
+    async fn computer_lock_for_revoke(
+        &mut self,
+        computer_id: Uuid,
+    ) -> Result<Option<ComputerRow>, IdentityError> {
+        let row = sqlx::query_as::<_, (String, String, DateTime<Utc>, Option<DateTime<Utc>>)>(
+            "SELECT status, display_name, created_at, retired_at FROM computer WHERE computer_id = $1 FOR NO KEY UPDATE",
+        )
+        .bind(computer_id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(|e| map_err("computer_lock_for_revoke", e))?;
+        let Some((status, display_name, created_at, retired_at)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(ComputerRow {
+            computer_id,
+            status: status_to_computer(&status)?,
+            display_name,
+            created_at,
+            retired_at,
+        }))
+    }
+
     async fn computer_insert(&mut self, row: ComputerRow) -> Result<(), IdentityError> {
         sqlx::query(
             "INSERT INTO computer (computer_id, status, display_name, created_at, retired_at) \
@@ -206,6 +229,44 @@ impl IdentityTx for PgIdentityTx {
             consumed_at: row.6,
             revoked_at: row.7,
         }))
+    }
+
+    async fn enrollment_lock_outstanding_for_computer(
+        &mut self,
+        computer_id: Uuid,
+    ) -> Result<Vec<EnrollmentRow>, IdentityError> {
+        let rows = sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                Vec<u8>,
+                String,
+                DateTime<Utc>,
+                DateTime<Utc>,
+                Option<DateTime<Utc>>,
+                Option<DateTime<Utc>>,
+            ),
+        >(
+            "SELECT enrollment_code_id, random_code_hash, created_by, created_at, expires_at, consumed_at, revoked_at FROM computer_enrollment_code WHERE computer_id = $1 AND consumed_at IS NULL AND revoked_at IS NULL ORDER BY enrollment_code_id FOR UPDATE",
+        )
+        .bind(computer_id)
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(|e| map_err("enrollment_lock_outstanding_for_computer", e))?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(EnrollmentRow {
+                    enrollment_code_id: row.0,
+                    computer_id,
+                    random_code_hash: bytes32(row.1, "enrollment_lock_outstanding_for_computer")?,
+                    created_by: row.2,
+                    created_at: row.3,
+                    expires_at: row.4,
+                    consumed_at: row.5,
+                    revoked_at: row.6,
+                })
+            })
+            .collect()
     }
 
     async fn enrollment_get(
@@ -420,6 +481,21 @@ impl IdentityTx for PgIdentityTx {
             last_authenticated_at: row.4,
             metadata: row.5,
         }))
+    }
+
+    async fn runner_revoke(
+        &mut self,
+        runner_id: Uuid,
+        _now: DateTime<Utc>,
+    ) -> Result<bool, IdentityError> {
+        let revoked = sqlx::query_scalar::<_, Uuid>(
+            "UPDATE runner SET status = 'revoked' WHERE runner_id = $1 AND status = 'active' RETURNING runner_id",
+        )
+        .bind(runner_id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(|e| map_err("runner_revoke", e))?;
+        Ok(revoked.is_some())
     }
 
     async fn runner_get(&mut self, runner_id: Uuid) -> Result<Option<RunnerRow>, IdentityError> {
@@ -710,6 +786,49 @@ impl IdentityTx for PgIdentityTx {
         .await
         .map_err(|e| map_err("audit_insert", e))?;
         Ok(())
+    }
+
+    async fn audit_find_runner_revoked(
+        &mut self,
+        computer_id: Uuid,
+        runner_id: Uuid,
+    ) -> Result<Option<AuditEventRow>, IdentityError> {
+        let row = sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                DateTime<Utc>,
+                Option<Uuid>,
+                Option<Uuid>,
+                Option<Uuid>,
+                Option<i64>,
+                Option<String>,
+                serde_json::Value,
+            ),
+        >(
+            "SELECT event_id, occurred_at, computer_id, runner_id, enrollment_code_id, key_version, operator, detail FROM identity_audit_event WHERE action = 'runner.revoked' AND computer_id = $1 AND runner_id = $2 ORDER BY occurred_at, event_id LIMIT 1",
+        )
+        .bind(computer_id)
+        .bind(runner_id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(|e| map_err("audit_find_runner_revoked", e))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(AuditEventRow {
+            event_id: row.0,
+            occurred_at: row.1,
+            action: sem_application::identity_ports::audit_actions::RUNNER_REVOKED,
+            computer_id: row.2,
+            runner_id: row.3,
+            enrollment_code_id: row.4,
+            key_version: row.5.map(|value| u64::try_from(value)
+                .map_err(|_| IdentityError::StoreFailure("negative audit key_version".into())))
+                .transpose()?,
+            operator: row.6,
+            detail: row.7,
+        }))
     }
 
 }
