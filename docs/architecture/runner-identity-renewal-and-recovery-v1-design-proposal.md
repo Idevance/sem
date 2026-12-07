@@ -1,6 +1,6 @@
 # Runner Identity Renewal and Recovery Lifecycle V1 — Cross-Repository Design
 
-- Status: **DRAFT — owner-directed same-executor review; independent review waived by owner on 2026-12-08. This is not an independent security review or production approval.**
+- Status: **DRAFT — owner-directed same-executor design review completed 2026-12-08; separate independent review waived by owner. This is not an independent security review or production approval.**
 - Date: 2026-12-06
 - Scope: SEM + Linux Runner + Windows Runner identity lifecycle
 - Baseline: SEM `main` at `4c4bce7038d1d67b49fdea13e74bf94ce85810a9`
@@ -493,7 +493,7 @@ Tests in a library or mock HTTP harness are not evidence of real Desktop Agent/S
 - [x] **R5 revision (2026-12-06): owner directive adopts B-same; this revision deletes the F-01 machinery and the canonicalization spec (Appendix A) and designs `runner revoke` + B-same re-enrollment (§5).**
 
 - [x] **R6 documentation remediation completed (2026-12-06): generation-scoped replay before writes; invalidate pre-revocation codes; mandatory exact RunnerId; aligned HTTP Protocol and completion register; CI Run 47621771406 passed.**
-- [ ] Owner-directed same-executor review of R6, including the recorded IDL-OD-08 removal decision and its implementation boundary; record it as non-independent and do not infer security approval.
+- [x] Owner-directed same-executor review of R6 completed 2026-12-08. The review identified and corrected the Computer-row `FOR UPDATE` / redeem FK `FOR KEY SHARE` deadlock edge by specifying `FOR NO KEY UPDATE`; exact-head contract CI passed. This is not independent review and does not establish implementation or production security approval.
 - [ ] Owner decisions IDL-OD-02..07 recorded (IDL-OD-01 decided; IDL-OD-07 withdrawn; IDL-OD-08 decided).
 
 **R5 revision record (2026-12-06).** R5 adopted B-same and removed the withdrawn recovery-digest machinery. R6 is a corrective follow-up; its additional changes are recorded separately below.
@@ -551,4 +551,4 @@ Not deleted (verified unaffected): transcript-JCS challenge/assertion canonicali
 
 ---
 
-**DRAFT — owner-directed same-executor review. R6 documentation corrections are complete; the latest lock-order correction is awaiting exact-head CI. R4-X's CHANGES_REQUIRED verdict applies to R5. The owner waived a separate independent review on 2026-12-08; this review is not independent and is not a security or production approval. IDL-OD-08 is DECIDED: owner approved removal/disablement of the legacy `recover-key` CLI/application mutation path (2026-12-08). Do not merge or implement before remaining owner and implementation gates.**
+**DRAFT — owner-directed same-executor design review completed 2026-12-08. R6 documentation corrections and the FK-aware lock-order correction are complete; exact-head contract CI passed. R4-X's CHANGES_REQUIRED verdict applies to R5. The owner waived separate independent review; this review is not independent and is not a security or production approval. IDL-OD-08 is DECIDED: owner approved removal/disablement of the legacy `recover-key` CLI/application mutation path (2026-12-08). Do not merge or implement before remaining owner and implementation gates.**
