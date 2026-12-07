@@ -194,6 +194,18 @@ async fn revoke_invalidates_only_outstanding_codes_and_replays_exact_receipt(poo
         parent.1["invalidated_enrollment_codes"]["count"],
         serde_json::json!(2)
     );
+    assert_eq!(
+        parent.1["sem_observed"]["expected_runner_id_supplied"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        parent.1["revoke_scope"]["process_stop_claimed"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        parent.1["revoke_scope"]["execution_state_changed"],
+        serde_json::json!(false)
+    );
 
     let children: Vec<(Uuid, Option<Uuid>, serde_json::Value)> = sqlx::query_as(
         "SELECT enrollment_code_id, runner_id, detail FROM identity_audit_event WHERE action = 'enrollment.revoked' AND computer_id = $1 ORDER BY enrollment_code_id",
