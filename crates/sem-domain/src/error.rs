@@ -57,6 +57,8 @@ pub enum IdentityError {
     TtlOutOfBounds,
     #[error("runner metadata too large")]
     MetadataTooLarge,
+    #[error("data channel session unknown")]
+    DataSessionUnknown,
     #[error("storage conflict: {0}")]
     StoreConflict(String),
     #[error("storage failure: {0}")]

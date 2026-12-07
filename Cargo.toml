@@ -23,6 +23,9 @@ chrono = { version = "0.4", features = ["serde"] }
 async-trait = "0.1"
 thiserror = "2"
 url = "2"
+# dev-only（Phase-E live-socket 集成测试的真实回环 HTTP 客户端；无 TLS 面，
+# internal-http only）。
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-native-tls", "postgres", "migrate", "macros", "uuid", "chrono", "json"] }
 # Runner 身份通道的密码学原语（与 SDK signing 同源依赖，已在锁文件内）。
 ed25519-dalek = { version = "2", features = ["rand_core"] }

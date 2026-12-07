@@ -73,6 +73,7 @@ fn app(
             signer: Arc::new(ServiceKeySignerAdapter::new(key)),
         }),
         pool,
+        dispatch: Default::default(),
     };
     sem_infrastructure::identity::router(Arc::new(state))
 }
