@@ -314,5 +314,4 @@ pub trait IdentityTx: Send {
         computer_id: Uuid,
         runner_id: Uuid,
     ) -> Result<Option<AuditEventRow>, IdentityError>;
-
 }
