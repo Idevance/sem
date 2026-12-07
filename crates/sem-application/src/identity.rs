@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use sem_domain::{
     challenge_usable, clamp_enrollment_ttl, enrollment_redeemable, ChallengePurpose,
     ComputerStatus, EnrollmentFact, IdentityError, KeyStatus, KeyVersion, RunnerStatus,
-    RECOVERY_QUIESCE_SECONDS,
+    RUNNER_ACTIVITY_OBSERVATION_SECONDS,
 };
 use sem_protocol::canonical::canonical_json;
 use sem_protocol::{
