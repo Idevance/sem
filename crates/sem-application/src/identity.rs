@@ -386,6 +386,11 @@ pub async fn revoke_runner(
         .key_get_active(runner.runner_id)
         .await?
         .ok_or(IdentityError::RunnerUnknown)?;
+    if current_key.key_version != runner.current_key_version {
+        return Err(IdentityError::StoreConflict(
+            "active key version does not match runner.current_key_version".into(),
+        ));
+    }
     if !tx
         .key_revoke(runner.runner_id, current_key.key_version, now)
         .await?
