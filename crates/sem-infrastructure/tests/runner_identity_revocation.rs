@@ -589,61 +589,89 @@ async fn wait_for_enrollment_code_lock_wait(pool: &PgPool) {
     }
 }
 
+async fn wait_for_runner_insert_pg_sleep(pool: &PgPool) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let sleeping: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'PgSleep' AND query ILIKE 'INSERT INTO runner%')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if sleeping {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "redeem must reach Runner INSERT while holding its enrollment-code row lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 #[sqlx::test(migrations = "../../migrations")]
-async fn revoke_waiting_on_redeem_code_lock_completes_without_deadlock(pool: PgPool) {
+async fn redeem_holding_code_lock_and_revoke_waiting_completes_without_deadlock(pool: PgPool) {
     let seed = seed_runner(&pool).await;
     let ports = test_ports(service_key());
     let random = [0x61u8; 32];
-    // Sorts after the fixture's random IDs, so revoke reaches this row only after
-    // acquiring the other outstanding-code locks.
     let code_id = Uuid::from_u128(u128::MAX);
     insert_redeemable_code(&pool, seed.computer_id, code_id, random).await;
 
-    // Session A models redeem's first operation: lock the exact code row.
-    let mut redeem_session = pool.begin().await.unwrap();
+    // Hold the real redeem use case inside Runner INSERT, after it has locked the
+    // code row. The trigger is a deterministic concurrency barrier, not product logic.
     sqlx::query(
-        "SELECT enrollment_code_id FROM computer_enrollment_code WHERE enrollment_code_id = $1 FOR UPDATE",
+        "CREATE FUNCTION pause_runner_insert_for_race() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(1.5); RETURN NEW; END $$",
     )
-    .bind(code_id)
-    .fetch_one(&mut *redeem_session)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER pause_runner_insert_for_race BEFORE INSERT ON runner FOR EACH ROW EXECUTE FUNCTION pause_runner_insert_for_race()",
+    )
+    .execute(&pool)
     .await
     .unwrap();
 
-    // Session B executes the real revoke use case. It obtains the Computer
-    // NO KEY UPDATE anchor and then queues behind Session A on the code row.
+    let redeem_pool = pool.clone();
+    let redeem_ports = ports.clone();
+    let redeem_cmd = redeem_command(seed.computer_id, random);
+    let redeem_task = tokio::spawn(async move {
+        attempt_redeem(&redeem_pool, &redeem_ports, redeem_cmd).await
+    });
+    wait_for_runner_insert_pg_sleep(&pool).await;
+
+    // Revoke now acquires Computer FOR NO KEY UPDATE and queues behind the
+    // redeem-held enrollment row. The real redeem path can finish its INSERT
+    // attempt; the existing active Runner makes it fail with ComputerOccupied.
     let revoke_pool = pool.clone();
     let revoke_ports = ports.clone();
-    let revoke_command = command(seed.computer_id, seed.runner_id);
+    let revoke_cmd = command(seed.computer_id, seed.runner_id);
     let revoke_task = tokio::spawn(async move {
-        attempt_revoke(&revoke_pool, &revoke_ports, revoke_command).await
+        attempt_revoke(&revoke_pool, &revoke_ports, revoke_cmd).await
     });
     wait_for_enrollment_code_lock_wait(&pool).await;
 
-    // Continue the redeem critical section up to Runner INSERT. The existing
-    // active generation makes the partial unique index reject the new generation;
-    // importantly, the FK/Computer lock mode does not introduce a deadlock edge.
-    let insert_error = sqlx::query(
-        "INSERT INTO runner (runner_id, computer_id, status, current_key_version, metadata) VALUES ($1, $2, 'active', 1, '{}'::jsonb)",
-    )
-    .bind(Uuid::new_v4())
-    .bind(seed.computer_id)
-    .execute(&mut *redeem_session)
-    .await
-    .expect_err("an active Runner already occupies this Computer");
-    assert_eq!(
-        insert_error.as_database_error().and_then(|db| db.constraint()),
-        Some("uq_runner_active_per_computer")
-    );
+    let redeem_error = redeem_task
+        .await
+        .expect("redeem task must not panic")
+        .expect_err("the active Runner generation must reject a second active Runner");
+    assert_eq!(redeem_error, IdentityError::ComputerOccupied);
 
-    // Rolling back Session A releases the code row. Session B must finish and
-    // commit its revoke, rather than surfacing 40P01/deadlock_detected.
-    redeem_session.rollback().await.unwrap();
     let revoked = revoke_task
         .await
         .expect("revoke task must not panic")
         .expect("revoke must complete after redeem releases the code row");
     assert!(!revoked.replay);
     assert_eq!(revoked.invalidated_enrollment_codes, 3);
+
+    sqlx::query("DROP TRIGGER pause_runner_insert_for_race ON runner")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DROP FUNCTION pause_runner_insert_for_race()")
+        .execute(&pool)
+        .await
+        .unwrap();
 
     let runner_status: String =
         sqlx::query_scalar("SELECT status FROM runner WHERE runner_id = $1")
@@ -660,6 +688,15 @@ async fn revoke_waiting_on_redeem_code_lock_completes_without_deadlock(pool: PgP
     .await
     .unwrap();
     assert!(code_revoked);
+
+    let redeem_audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM identity_audit_event WHERE computer_id = $1 AND action IN ('runner.enrolled', 'enrollment.redeemed')",
+    )
+    .bind(seed.computer_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(redeem_audit_count, 0, "failed redeem must roll back all writes");
 }
 
 #[sqlx::test(migrations = "../../migrations")]
