@@ -200,6 +200,11 @@ pub trait IdentityTx: Send {
         &mut self,
         computer_id: Uuid,
     ) -> Result<Option<ComputerRow>, IdentityError>;
+    /// Revoke serialization anchor. PostgreSQL implementation MUST use FOR NO KEY UPDATE.
+    async fn computer_lock_for_revoke(
+        &mut self,
+        computer_id: Uuid,
+    ) -> Result<Option<ComputerRow>, IdentityError>;
     async fn computer_insert(&mut self, row: ComputerRow) -> Result<(), IdentityError>;
 
     async fn enrollment_find_by_code_hash(
@@ -212,6 +217,11 @@ pub trait IdentityTx: Send {
         &mut self,
         random_code_hash: [u8; 32],
     ) -> Result<Option<EnrollmentRow>, IdentityError>;
+    /// Lock all still-outstanding codes for a Computer in deterministic ID order.
+    async fn enrollment_lock_outstanding_for_computer(
+        &mut self,
+        computer_id: Uuid,
+    ) -> Result<Vec<EnrollmentRow>, IdentityError>;
     async fn enrollment_get(
         &mut self,
         enrollment_code_id: Uuid,
@@ -248,6 +258,12 @@ pub trait IdentityTx: Send {
         &mut self,
         computer_id: Uuid,
     ) -> Result<Option<RunnerRow>, IdentityError>;
+    /// Compare-and-set active -> revoked; false means the expected state was not present.
+    async fn runner_revoke(
+        &mut self,
+        runner_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool, IdentityError>;
     async fn runner_get(&mut self, runner_id: Uuid) -> Result<Option<RunnerRow>, IdentityError>;
     async fn runner_touch_authenticated(
         &mut self,
@@ -291,5 +307,11 @@ pub trait IdentityTx: Send {
     ) -> Result<(), IdentityError>;
 
     async fn audit_insert(&mut self, row: AuditEventRow) -> Result<(), IdentityError>;
+    /// Read the immutable receipt for one exact ComputerId/RunnerId generation.
+    async fn audit_find_runner_revoked(
+        &mut self,
+        computer_id: Uuid,
+        runner_id: Uuid,
+    ) -> Result<Option<AuditEventRow>, IdentityError>;
 
 }
