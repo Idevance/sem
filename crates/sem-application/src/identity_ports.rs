@@ -123,6 +123,7 @@ pub mod audit_actions {
     pub const RUNNER_AUTHENTICATED: &str = "runner.authenticated";
     pub const RUNNER_KEY_ROTATED: &str = "runner.key_rotated";
     pub const RUNNER_KEY_RECOVERED: &str = "runner.key_recovered";
+    pub const RUNNER_REVOKED: &str = "runner.revoked";
 }
 
 // ---------------------------------------------------------------------------
