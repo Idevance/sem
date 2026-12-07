@@ -672,9 +672,9 @@ fn map_identity_error(err: IdentityError) -> Response {
                 "internal storage failure".to_string(),
             )
         }
-        // Runner-generation mismatch and the legacy recovery gate are admin-only
-        // lifecycle guards; neither should reach the Runner HTTP API.
-        IdentityError::RunnerIdMismatch | IdentityError::RecoveryRunnerRecentlyActive { .. } => {
+        // Runner-generation mismatch is an admin-only lifecycle guard;
+        // it must never reach the Runner HTTP API.
+        IdentityError::RunnerIdMismatch => {
             tracing::error!(error = %err, "admin-only lifecycle guard reached runner HTTP API");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
