@@ -312,7 +312,6 @@ pub async fn revoke_enrollment(
     Ok(())
 }
 
-
 // Revoke exactly one Runner generation and invalidate all outstanding codes.
 // The caller owns the transaction; any error must roll back every mutation.
 pub async fn revoke_runner(
