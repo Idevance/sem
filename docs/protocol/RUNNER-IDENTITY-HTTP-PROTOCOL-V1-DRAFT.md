@@ -2,7 +2,7 @@
 
 - Status: **DRAFT — implementation contract proposal**
 - Version: `1.0-draft`
-- Date: 2026-12-04
+- Date: 2026-12-04 (revised 2026-12-06, R6 generation-scoped revocation; audit semantics refined 2026-12-08 — §4.4)
 - Scope: Linux Runner and Windows Desktop Agent client interoperability with SEM Runner Identity API.
 - Server implementation reference: [smark-sem PR #10](https://github.com/luqizheng/smark-sem/pull/10) and the remediation stack on top of it (`fix/runner-identity-*`, `fix/sem-service-key-file-permissions`, `fix/identity-audit-append-only` branches; PRs #14–#18), all Draft.
 - Related artifacts on the implementation branch: [OpenAPI draft](https://github.com/luqizheng/smark-sem/blob/feat/computer-identity-enrollment-v1/docs/protocol/openapi/runner-identity-v1-draft.yaml), [JSON Schema](https://github.com/luqizheng/smark-sem/blob/feat/computer-identity-enrollment-v1/docs/protocol/json-schema/runner-identity-v1.schema.yaml), [Rust wire DTOs](https://github.com/luqizheng/smark-sem/blob/feat/computer-identity-enrollment-v1/crates/sem-protocol/src/runner_identity.rs).
@@ -20,6 +20,7 @@ This protocol establishes a SEM-managed infrastructure identity for one installe
 - The Runner proves possession of that private key through a signed challenge.
 - The SEM Service Identity Key authenticates challenge envelopes and short-lived identity assertions.
 - A registered Runner can rotate its key by proving possession of the current key.
+- SEM can administratively revoke a Runner registration. A revoked registration can never authenticate again; the Computer then has no active Runner and can receive a new one-time enrollment code, producing a new RunnerId under the same ComputerId (§4.4).
 
 **A successful identity authentication is not business authorization.** It does not authorize a Task, Project, Run, execution, process launch, command, workspace, Git operation, or MCP call. AI-PM remains the business authority. This V1 protocol does not define dispatch, execution messages, heartbeats, process lifecycle, resource telemetry, result submission, or persistent WSS.
 
@@ -32,12 +33,13 @@ This protocol establishes a SEM-managed infrastructure identity for one installe
 | ComputerId | Immutable UUID assigned by SEM |
 | Runner | One active software agent registration bound to a Computer |
 | RunnerId | SEM-issued UUID for that registration |
+| Revoked Runner | A Runner registration whose SEM status is `revoked`; it can never authenticate again and is permanently distinct from any later registration on the same Computer |
 | Runner key | Ed25519 keypair generated and held by the Runner installation |
 | Service Identity Key | SEM-owned Ed25519 keypair used to sign challenge envelopes and identity assertions; distinct from D-04 response signing key |
 | Enrollment code | One-time secret `ComputerId.RandomCode`, shown to the administrator once |
 | Authority | The SEM-configured canonical authority (host and optional port) bound into signed transcripts; each request's `Host` header must equal it byte-for-byte (§3.1.1, §5.2) |
 
-V1 allows **one active Runner registration per Computer**. A ComputerId does not change during key rotation.
+V1 allows **one active Runner registration per Computer**. A ComputerId does not change during key rotation, and it also survives revocation + re-enrollment (§4.4): each re-enrollment creates a new RunnerId under the same ComputerId.
 
 ## 2. Protocol constants
 
@@ -208,6 +210,20 @@ Success response:
 On success, persist `computer_id`, `runner_id`, `key_version`, the private key, and the SEM trust configuration as one recoverable local registration record. Do not persist the enrollment code after success; erase in-memory copies as soon as practical.
 
 **Unknown outcome:** if the connection fails after the request may have reached SEM, retry with the same `request_id` and identical payload. A different payload with the same request ID is a conflict. Do not attempt to solve an unknown outcome by generating another key or requesting a second Computer code.
+
+### 4.4 Re-enrollment after revocation (design, 2026-12-06 — issuance command not yet implemented)
+
+A Runner registration can be invalidated administratively on the SEM host (`sem-server admin runner revoke`; mandatory ComputerId, exact `--expected-runner-id`, operator and reason; append-only audit receipt). The exact RunnerId is mandatory and generation-scoped: a retry for an already-revoked RunnerId replays that Runner's receipt even if a newer RunnerId is now active; it must never revoke whichever Runner is currently active. The revoke transaction also invalidates all outstanding enrollment codes for the Computer before releasing the active-Runner slot. For every code actually revoked, the same transaction appends one existing-action `enrollment.revoked` audit event with `computer_id` and `enrollment_code_id`, `operator`, a NULL `runner_id` (the code is the event subject), and detail containing `reason: "runner_revocation"`, `triggering_runner_id`, `triggering_runner_revocation_event_id`, and the operator reason. The child event links to the parent `runner.revoked` receipt using its exact persisted event ID; the parent receipt records the invalidated-code count. Events are appended in deterministic code-ID order. No event is emitted for a code not actually transitioned by this transaction. These per-code events are required audit evidence, not separate transactions, and roll back with the revocation if any audit append fails. Revocation is SEM-local: it is not an HTTP endpoint, and no anonymous re-enrollment exists. From the revocation commit onward, the revoked registration can never authenticate again — challenge issuance and proof verification fail closed with `404 RUNNER_UNKNOWN` / `409 RUNNER_NOT_ACTIVE` — and this does not depend on any replacement registration ever happening.
+
+After a revocation commits, SEM may issue a **fresh one-time enrollment code for the existing ComputerId** using the design-only `enrollment issue --computer-id` administrative variant (lifecycle design proposal §5.4.1; not yet implemented). The `runner revoke` transaction must first invalidate every outstanding, unconsumed enrollment code for that Computer, so a code issued before the revocation — including one left unconsumed after a failed `COMPUTER_ALREADY_HAS_RUNNER` attempt — can never become a stale credential for a later registration. The fresh code is issued only after revocation commits, under a transaction that locks and re-checks the Computer row and confirms there is no active Runner. Redeeming it uses the unchanged §4.3 endpoint and rules and produces a **new RunnerId** at `key_version 1` under the same ComputerId. The old RunnerId is never reused or reactivated; the old registration's audit history is preserved and linked to the new registration in the append-only identity audit.
+
+Client rules:
+
+- A client must never treat revocation, replacement, or re-enrollment as something it can perform or detect by itself. If a persisted, previously-working identity receives `404 RUNNER_UNKNOWN`, `409 RUNNER_NOT_ACTIVE`, or `409 COMPUTER_RETIRED` on the authentication path, it must fail closed into an operator-visible blocked state, preserve all local key material, and not attempt automatic re-enrollment or key regeneration (§9).
+- Redeeming while the Computer still has an active registration fails with `409 COMPUTER_ALREADY_HAS_RUNNER`; the failed attempt commits nothing and does **not** consume the code. However, when that active registration is later revoked, all pre-existing unconsumed codes for the Computer are revoked in the same transaction. A fresh re-enrollment code must then be issued after revocation; an old failed-attempt code is not eligible for reuse. The Runner must receive the newly issued code and create a new enrollment request with a new request_id and fresh keypair.
+- The new registration starts with no execution rights of any kind; it inherits nothing from the revoked registration.
+
+Revocation does not terminate processes, does not terminate tasks, and does not prove host isolation; those remain execution-layer and operator concerns (lifecycle design proposal §5.5/§5.6). Revocation and re-enrollment are two separate transactions with an operator-mediated gap between them — they are never one atomic operation.
 
 ## 5. Challenge and proof-of-possession authentication
 
@@ -527,6 +543,7 @@ artifacts cannot drift apart silently.
 
 Idempotency rules:
 - Enrollment redeem: same `request_id` + same semantic payload returns original outcome; same ID + different payload is `409 PAYLOAD_CONFLICT`.
+- Enrollment redeem failure with `COMPUTER_ALREADY_HAS_RUNNER` is a deterministic constraint failure: nothing commits and the code is not consumed. A later revocation invalidates all then-outstanding codes for that Computer; re-enrollment requires a fresh code issued after revocation and a new enrollment request ID/keypair. The failed old request is not repurposed.
 - Key rotation: same `request_id` + same semantic payload returns original outcome; same ID + different payload is `409 PAYLOAD_CONFLICT`.
 - Challenge issuance: no client idempotency guarantee; request a new challenge if response is lost.
 - Proof verification: challenge is single-use; on unknown outcome request a new challenge.
@@ -549,6 +566,8 @@ Do not store enrollment codes after successful redemption. Do not store challeng
 
 On startup, the Runner should load its local identity and perform challenge-response authentication before declaring itself authenticated to any future SEM execution channel. V1 does not define the execution channel itself.
 
+A registration that SEM reports as not active — `404 RUNNER_UNKNOWN` or `409 RUNNER_NOT_ACTIVE` for the persisted identity on the authentication path, or `409 COMPUTER_RETIRED` — must move the client into a fail-closed blocked state: stop identity-dependent operation, preserve all local key material (never self-destruct, never regenerate), surface an operator-visible status, and require operator intervention. Do not attempt automatic re-enrollment, automatic identity reset, or key regeneration in response; re-enrollment after revocation is always operator-mediated (§4.4). Transport failures and disconnects never imply revocation; only the server-reported codes above do.
+
 ## 10. Security invariants
 
 Both Linux and Windows implementations MUST preserve all of the following:
@@ -564,7 +583,7 @@ Both Linux and Windows implementations MUST preserve all of the following:
 9. Key rotation is authorized by the old key and increments the key version by exactly one.
 10. ComputerId and RunnerId remain stable across key rotation.
 11. Unknown outcomes are reconciled using the same idempotency anchor; do not create replacement identities speculatively.
-12. Loss of a private key is not repaired by anonymous re-enrollment. Recovery is an administrator-controlled SEM-side procedure and is outside this Runner HTTP API.
+12. Loss or compromise of a private key is never repaired anonymously or automatically. The sole supported V1 identity-loss path is administrator-controlled SEM-side revocation followed by re-enrollment with a newly issued one-time code for the same ComputerId (§4.4). The pre-R6 `recover-key` command is not a supported V1 identity-loss path. Owner decision IDL-OD-08 (approved 2026-12-08) requires removal/disablement of its SEM CLI/application mutation surface before `runner revoke` is enabled. No fallback or parallel identity-loss mutation path is permitted; implementation and verification remain pending. The Runner never self-repairs, self-revokes, or re-enrolls on its own initiative, and no Runner-facing recovery/revocation HTTP endpoint exists.
 13. Identity recovery does not prove a previously running process has terminated or been isolated. The Runner must not infer execution release from identity/key recovery.
 
 ## 11. Platform implementation guidance
@@ -608,6 +627,9 @@ Linux and Windows clients must share the same protocol conformance suite. At min
 - [ ] Both clients rotate key K1→K2, restart, and authenticate using K2; K1 is rejected.
 - [ ] Both clients resolve lost enrollment/rotation responses using the same request ID and exact payload.
 - [ ] Both clients preserve registration identity when switching automatic/manual supervision modes.
+- [ ] After SEM-side revocation, both clients fail closed on authentication attempts (`RUNNER_UNKNOWN`/`RUNNER_NOT_ACTIVE`), preserve local key material, surface an operator-visible blocked state, and do not auto re-enroll (§4.4, §9).
+- [ ] Both clients complete a revocation → invalidation of all pre-existing unconsumed codes → fresh post-revocation code → redeem cycle on the same ComputerId and end with a new RunnerId at `key_version 1`; the old RunnerId can no longer authenticate; stale pre-revocation codes cannot enroll; no execution state changes anywhere in the cycle.
+- [ ] SEM CLI revoke requires the exact expected RunnerId; a lost-output retry after a later re-enrollment replays the original receipt and cannot revoke the newer RunnerId.
 
 ### Cryptography and canonicalization
 - [ ] Shared fixture proves byte-identical JCS output in Rust and C#.
@@ -649,7 +671,7 @@ The protocol has undergone an initial repository-level consistency and security 
 - [Security review and remediation plan](review/RUNNER-IDENTITY-SECURITY-REVIEW.md)
 - [Cross-platform conformance test plan](review/RUNNER-IDENTITY-CONFORMANCE-TEST-PLAN.md)
 
-**Review decision: not approved for protocol freeze.** P1 findings include exact replay timestamps, TLS ingress bypass controls, recovery isolation evidence, and authenticated SEM Service Identity key provisioning. The misleading Rust DTO comment was corrected in PR #10 commit `1ea052f9c2f742eeb53263876680ee8b745d7088`; CI for that updated branch is pending. P2 findings include challenge abuse/retention controls, canonical authority policy, service-key file permissions/ACLs, complete rotation idempotency fingerprinting, audit immutability, and enrollment-body secret redaction.
+**Review decision: not approved for protocol freeze.** P1 findings include exact replay timestamps, TLS ingress bypass controls, process/host isolation evidence for execution recovery (which identity revocation does not provide), and authenticated SEM Service Identity key provisioning. The misleading Rust DTO comment was corrected in PR #10 commit `1ea052f9c2f742eeb53263876680ee8b745d7088`; CI for that updated branch is pending. P2 findings include challenge abuse/retention controls, canonical authority policy, service-key file permissions/ACLs, complete rotation idempotency fingerprinting, audit immutability, and enrollment-body secret redaction.
 
 The initial review also found one invalid proposed signature in the PR #12 key-rotation challenge vector. The fixture signature was corrected in PR #12 commit `774413d3561dd14a93514c7f5dabc5bb75da1563` and independently verified against its fixed TEST-ONLY key and canonical transcript. SEM CI and Rust conformance test confirmation are still required.
 
