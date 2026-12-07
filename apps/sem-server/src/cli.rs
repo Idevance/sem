@@ -5,16 +5,14 @@
 //!   永不进 tracing/日志/错误信息；
 //! - admin 命令不做远程认证——同机执行即受信操作员，操作者身份以
 //!   `--operator` 显式记录进审计；
-//! - 丢钥恢复走本 CLI，不提供任何匿名 HTTP 恢复端点；
+//! - 身份丢失统一走 Runner revoke + 新注册码重新注册；不提供旧密钥原位恢复入口；
 //! - `identity service-key show|generate` 是信任锚的本地管理面：只输出公钥
 //!   材料（key_id / 公钥 / SHA-256 指纹），私钥永不离开密钥文件；`show`
 //!   只加载、绝不生成；`generate` 只写全新路径、绝不覆盖既有身份。
 
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine;
 use sem_application::identity::{
-    issue_enrollment, recover_key, revoke_enrollment, IssueEnrollmentCommand, RecoverKeyCommand,
-    RevokeEnrollmentCommand,
+    issue_enrollment, revoke_enrollment, revoke_runner, IssueEnrollmentCommand,
+    RevokeEnrollmentCommand, RevokeRunnerCommand,
 };
 use sem_application::identity_ports::{IdentityPorts, RunnerKeyVerifier, ServiceKeySigner};
 use sem_domain::IdentityError;
@@ -327,47 +325,37 @@ pub async fn run_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             println!("enrollment {code_id} revoked (audited)");
             Ok(())
         }
-        ("runner", Some("recover-key")) => {
+        ("runner", Some("revoke")) => {
             let flags =
                 Flags::parse(&args[2..]).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
             let computer_id: Uuid = flags.required("computer-id")?.parse().map_err(
                 |e| -> Box<dyn std::error::Error> { format!("--computer-id: {e}").into() },
             )?;
-            let public_key = read_public_key_file(&flags.required("public-key-file")?)?;
-            let cmd = RecoverKeyCommand {
+            let expected_runner_id: Uuid = flags.required("expected-runner-id")?.parse().map_err(
+                |e| -> Box<dyn std::error::Error> { format!("--expected-runner-id: {e}").into() },
+            )?;
+            let cmd = RevokeRunnerCommand {
                 computer_id,
-                new_public_key: public_key,
+                expected_runner_id,
                 operator: flags.required("operator")?,
                 reason: flags.required("reason")?,
-                process_isolation_evidence_ref: flags.required("process-isolation-evidence-ref")?,
-                execution_ledger_reconciliation_ref: flags.required("ledger-reconciliation-ref")?,
             };
-            let outcome = in_tx!(&pool, tx, recover_key(&mut tx, &ports, cmd))
+            let outcome = in_tx!(&pool, tx, revoke_runner(&mut tx, &ports, cmd))
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-            // 输出如实区分：这是身份密钥恢复，不是执行恢复。SEM 没有验证
-            // 操作员提供的证据引用，也没有建立任何进程隔离。
             println!(
-                "runner {} identity key replaced: new key_version {} (ComputerId and RunnerId unchanged)",
-                outcome.runner_id, outcome.new_key_version
+                "runner {} revoked for computer {} (receipt {})",
+                outcome.runner_id, outcome.computer_id, outcome.revocation_event_id
             );
-            println!("the OLD key is revoked immediately and can no longer authenticate;");
             println!(
-                "  install the new private key on the host and authenticate with key_version {}.",
-                outcome.new_key_version
+                "invalidated enrollment codes: {}{}",
+                outcome.invalidated_enrollment_codes,
+                if outcome.replay {
+                    " (replayed receipt)"
+                } else {
+                    ""
+                }
             );
-            println!();
-            println!("THIS IS IDENTITY RECOVERY ONLY. It does NOT:");
-            println!("  - release, reassign or authorize any execution slot (no execution state changed);");
-            println!("  - prove the old Runner process exited, the old host was isolated,");
-            println!("    or a partitioned old Runner lost its execution capability;");
-            println!("  - perform or replace execution-ledger reconciliation.");
-            println!("The 900s quiescence gate only shows no successful authentication within the");
-            println!("window; it is an activity observation, not process-isolation evidence.");
-            println!("The evidence references were recorded as UNVERIFIED operator references:");
-            println!("SEM cannot validate them. Execution release stays quarantined until the");
-            println!(
-                "execution-control layer independently confirms isolation and reconciliation."
-            );
+            println!("This revokes identity only; it does not stop processes or release execution slots.");
             Ok(())
         }
         ("identity", Some("audit")) => {
@@ -383,28 +371,12 @@ pub async fn run_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         ("identity", Some("runtime-role")) => run_runtime_role_command(&args[2..], &pool).await,
         (other, _) => Err(format!(
             "unknown admin subcommand {other:?}; expected: computer create-enrollment | \
-             computer list | enrollment revoke | runner recover-key | identity audit | \
+             computer list | enrollment revoke | runner revoke | identity audit | \
              identity service-key show | identity service-key generate | \
              identity runtime-role verify"
         )
         .into()),
     }
-}
-
-fn read_public_key_file(path: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let raw =
-        std::fs::read_to_string(path).map_err(|e| format!("read public key file {path}: {e}"))?;
-    let bytes = STANDARD
-        .decode(raw.trim())
-        .map_err(|e| format!("public key file {path} is not base64: {e}"))?;
-    if bytes.len() != 32 {
-        return Err(format!(
-            "public key file {path} must hold a 32-byte Ed25519 public key (got {} bytes)",
-            bytes.len()
-        )
-        .into());
-    }
-    Ok(bytes)
 }
 
 async fn list_computers(pool: &PgPool) -> Result<(), sqlx::Error> {

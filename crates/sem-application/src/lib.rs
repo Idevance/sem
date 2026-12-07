@@ -6,7 +6,7 @@
 //! persistence crates.
 //!
 //! `identity` / `identity_ports`：Computer 身份、一次性注册码、Runner
-//! proof-of-possession、密钥轮换与丢钥恢复的 use cases 与 ports（事务边界
+//! proof-of-possession、密钥轮换、Runner 撤销与重新注册的 use cases 与 ports（事务边界
 //! 由 adapter 持有）。
 
 pub mod identity;

@@ -793,11 +793,11 @@ async fn restart_preserves_rotated_identity(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn recovery_via_admin_service_preserves_computer_and_executions(pool: PgPool) {
+async fn runner_revoke_via_admin_service_preserves_computer_and_executions(pool: PgPool) {
     let key = service_key();
     let (computer_id, runner_id, _k1) = enroll_runner(&pool, &key).await;
 
-    // 预置一行 execution（恢复不得触碰执行面）。
+    // 预置一行 execution；身份撤销不得触碰执行面。
     let execution_id = uuid::Uuid::new_v4();
     sqlx::query(
         "INSERT INTO execution (execution_id, infrastructure_state, prompt_content_type, \
@@ -809,46 +809,44 @@ async fn recovery_via_admin_service_preserves_computer_and_executions(pool: PgPo
     .await
     .unwrap();
 
-    // 未授权/未持钥者无法通过普通轮换接管（这里已由其他用例覆盖签名拒绝）。
-    // 管理员恢复：走 admin 服务路径（PgIdentityTx + use case）。
     let ports = Arc::new(test_ports(Arc::clone(&key)));
-    let new_public = [0xAB_u8; 32];
     let mut tx = PgIdentityTx::begin(&pool).await.unwrap();
-    let outcome = sem_application::identity::recover_key(
+    let outcome = sem_application::identity::revoke_runner(
         &mut tx,
         &ports,
-        sem_application::identity::RecoverKeyCommand {
+        sem_application::identity::RevokeRunnerCommand {
             computer_id,
-            new_public_key: new_public.to_vec(),
+            expected_runner_id: runner_id,
             operator: "ops-admin".into(),
             reason: "private key lost on host".into(),
-            process_isolation_evidence_ref: "incident/INC-204/host-isolation".into(),
-            execution_ledger_reconciliation_ref: "incident/INC-204/ledger-reconciliation".into(),
         },
     )
     .await
-    .expect("recover");
+    .expect("runner revoke");
     tx.commit().await.unwrap();
 
-    // ComputerId 不变；版本单调递增；旧钥失效。
     assert_eq!(outcome.computer_id, computer_id);
     assert_eq!(outcome.runner_id, runner_id);
-    assert_eq!(outcome.new_key_version, 2);
-    let (v1, v2, current): (String, String, i64) = sqlx::query_as(
-        "SELECT \
-         (SELECT status FROM runner_public_key WHERE key_version=1), \
-         (SELECT status FROM runner_public_key WHERE key_version=2), \
-         (SELECT current_key_version FROM runner)",
+    assert_eq!(outcome.invalidated_enrollment_codes, 0);
+
+    let runner: (uuid::Uuid, String, i64) = sqlx::query_as(
+        "SELECT computer_id, status, current_key_version FROM runner WHERE runner_id = $1",
     )
+    .bind(runner_id)
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(
-        (v1.as_str(), v2.as_str(), current),
-        ("revoked", "active", 2)
-    );
+    assert_eq!(runner, (computer_id, "revoked".into(), 1));
+    let key_status: String = sqlx::query_scalar(
+        "SELECT status FROM runner_public_key WHERE runner_id = $1 AND key_version = 1",
+    )
+    .bind(runner_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(key_status, "revoked");
 
-    // execution 行逐字段不变（未释放任何 reservation/未伪造 evidence）。
+    // execution 行逐字段不变（未释放任何 reservation / 未伪造 evidence）。
     let exec: (uuid::Uuid, String, String) = sqlx::query_as(
         "SELECT execution_id, infrastructure_state, prompt_body FROM execution WHERE execution_id = $1",
     )
@@ -860,27 +858,18 @@ async fn recovery_via_admin_service_preserves_computer_and_executions(pool: PgPo
     assert_eq!(exec.1, "accepted");
     assert_eq!(exec.2, "opaque");
 
-    // 审计可追溯。
-    let audit_actions: Vec<String> = sqlx::query_scalar(
-        "SELECT action FROM identity_audit_event WHERE computer_id = $1 ORDER BY occurred_at",
+    let audit: (String, serde_json::Value) = sqlx::query_as(
+        "SELECT operator, detail FROM identity_audit_event WHERE action = 'runner.revoked' AND computer_id = $1 AND runner_id = $2",
     )
     .bind(computer_id)
-    .fetch_all(&pool)
+    .bind(runner_id)
+    .fetch_one(&pool)
     .await
     .unwrap();
-    assert!(audit_actions.contains(&"runner.key_recovered".to_string()));
-    let recovered: Option<(String, serde_json::Value)> = sqlx::query_as(
-        "SELECT operator, detail FROM identity_audit_event WHERE action = 'runner.key_recovered' AND computer_id = $1",
-    )
-    .bind(computer_id)
-    .fetch_optional(&pool)
-    .await
-    .unwrap();
-    let (operator, detail) = recovered.expect("recovery audit");
-    assert_eq!(operator, "ops-admin");
-    assert_eq!(detail["reason"], "private key lost on host");
-    assert_eq!(detail["from_key_version"], 1);
-    assert_eq!(detail["to_key_version"], 2);
+    assert_eq!(audit.0, "ops-admin");
+    assert_eq!(audit.1["reason"], "private key lost on host");
+    assert_eq!(audit.1["invalidated_enrollment_codes"]["count"], 0);
+    assert_eq!(audit.1["revoke_scope"]["execution_state_changed"], false);
 }
 
 #[sqlx::test(migrations = "../../migrations")]

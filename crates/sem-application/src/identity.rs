@@ -1,4 +1,4 @@
-//! Identity use cases：注册码签发/撤销/兑换、challenge 认证、在线轮换、丢钥恢复。
+//! Identity use cases：注册码签发/撤销/兑换、Runner 生命周期、challenge 认证与在线轮换。
 //!
 //! 事务边界由 adapter 持有（`&mut dyn IdentityTx`）；本模块只做裁决与编排，
 //! 所有状态竞争错误都是确定性的（见 [`sem_domain::IdentityError`]）。
@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use sem_domain::{
     challenge_usable, clamp_enrollment_ttl, enrollment_redeemable, ChallengePurpose,
     ComputerStatus, EnrollmentFact, IdentityError, KeyStatus, KeyVersion, RunnerStatus,
-    RECOVERY_QUIESCE_SECONDS,
+    RUNNER_ACTIVITY_OBSERVATION_SECONDS,
 };
 use sem_protocol::canonical::canonical_json;
 use sem_protocol::{
@@ -112,26 +112,20 @@ pub struct RotateOutcome {
 }
 
 #[derive(Debug, Clone)]
-pub struct RecoverKeyCommand {
+pub struct RevokeRunnerCommand {
     pub computer_id: Uuid,
-    pub new_public_key: Vec<u8>,
+    pub expected_runner_id: Uuid,
     pub operator: String,
     pub reason: String,
-    /// 操作员提供的「主机/进程隔离证据」引用。**SEM 不验证该引用**：
-    /// V1 没有独立的进程隔离证据来源，此字段只是强制的审批留痕，在审计中
-    /// 以 `operator_evidence`（未验证）归档，与 `sem_observed`（SEM 自身
-    /// 观测）分开。传入非空字符串不代表隔离已成立。
-    pub process_isolation_evidence_ref: String,
-    /// 操作员提供的「执行台账对账记录」引用。同样是**未验证**的留痕；
-    /// 身份恢复不释放任何执行槽位，对账结论由执行控制层负责。
-    pub execution_ledger_reconciliation_ref: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct RecoverOutcome {
+pub struct RevokeRunnerOutcome {
     pub computer_id: Uuid,
     pub runner_id: Uuid,
-    pub new_key_version: u64,
+    pub revocation_event_id: Uuid,
+    pub invalidated_enrollment_codes: u64,
+    pub replay: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -316,6 +310,167 @@ pub async fn revoke_enrollment(
     ))
     .await?;
     Ok(())
+}
+
+// Revoke exactly one Runner generation and invalidate all outstanding codes.
+// The caller owns the transaction; any error must roll back every mutation.
+pub async fn revoke_runner(
+    tx: &mut dyn IdentityTx,
+    ports: &IdentityPorts,
+    cmd: RevokeRunnerCommand,
+) -> Result<RevokeRunnerOutcome, IdentityError> {
+    let now = ports.db_now();
+    if cmd.reason.trim().is_empty() {
+        return Err(IdentityError::StoreConflict("reason required".into()));
+    }
+    if cmd.operator.trim().is_empty() {
+        return Err(IdentityError::StoreConflict("operator required".into()));
+    }
+
+    // Computer is the serialization anchor. NO KEY UPDATE remains compatible
+    // with the FK KEY SHARE acquired by redeem's Runner insert.
+    let computer = tx
+        .computer_lock_for_revoke(cmd.computer_id)
+        .await?
+        .ok_or(IdentityError::ComputerUnknown)?;
+    if computer.status != ComputerStatus::Active {
+        return Err(IdentityError::ComputerRetired);
+    }
+
+    // Generation-scoped replay MUST precede every write, including code invalidation.
+    if let Some(receipt) = tx
+        .audit_find_runner_revoked(cmd.computer_id, cmd.expected_runner_id)
+        .await?
+    {
+        let count = receipt.detail["invalidated_enrollment_codes"]["count"]
+            .as_u64()
+            .ok_or_else(|| IdentityError::StoreFailure("invalid revoke receipt count".into()))?;
+        return Ok(RevokeRunnerOutcome {
+            computer_id: cmd.computer_id,
+            runner_id: cmd.expected_runner_id,
+            revocation_event_id: receipt.event_id,
+            invalidated_enrollment_codes: count,
+            replay: true,
+        });
+    }
+
+    // Redeem locks the code first, then inserts Runner. Keep this before Runner lock.
+    let outstanding = tx
+        .enrollment_lock_outstanding_for_computer(cmd.computer_id)
+        .await?;
+    let mut invalidated = Vec::new();
+    for code in outstanding {
+        if tx
+            .enrollment_revoke(
+                code.enrollment_code_id,
+                &cmd.operator,
+                Some(&cmd.reason),
+                now,
+            )
+            .await?
+        {
+            invalidated.push(code.enrollment_code_id);
+        }
+    }
+    invalidated.sort_unstable();
+
+    let runner = tx
+        .runner_lock_active_by_computer(cmd.computer_id)
+        .await?
+        .ok_or(IdentityError::RunnerUnknown)?;
+    if runner.runner_id != cmd.expected_runner_id {
+        return Err(IdentityError::RunnerIdMismatch);
+    }
+
+    let current_key = tx
+        .key_get_active(runner.runner_id)
+        .await?
+        .ok_or(IdentityError::RunnerUnknown)?;
+    if current_key.key_version != runner.current_key_version {
+        return Err(IdentityError::StoreConflict(
+            "active key version does not match runner.current_key_version".into(),
+        ));
+    }
+    if !tx
+        .key_revoke(runner.runner_id, current_key.key_version, now)
+        .await?
+    {
+        return Err(IdentityError::StoreConflict(
+            "expected exactly one active runner key to revoke".into(),
+        ));
+    }
+    if !tx.runner_revoke(runner.runner_id, now).await? {
+        return Err(IdentityError::StoreConflict(
+            "expected exactly one active runner generation to revoke".into(),
+        ));
+    }
+
+    let quiesce_observation = match runner.last_authenticated_at {
+        None => "never_authenticated",
+        Some(last) if (now - last).num_seconds() < RUNNER_ACTIVITY_OBSERVATION_SECONDS => {
+            "recently_authenticated"
+        }
+        Some(_) => "no_successful_authentication_within_window",
+    };
+    let parent = audit(
+        ports.ids.as_ref(),
+        now,
+        audit_actions::RUNNER_REVOKED,
+        Some(cmd.computer_id),
+        Some(runner.runner_id),
+        None,
+        Some(current_key.key_version),
+        Some(&cmd.operator),
+        serde_json::json!({
+            "reason": cmd.reason,
+            "revoked_key_version": current_key.key_version,
+            "invalidated_enrollment_codes": {
+                "count": invalidated.len(),
+                "audit_events": "one enrollment.revoked event per code actually revoked in this transaction"
+            },
+            "sem_observed": {
+                "last_authenticated_at": runner.last_authenticated_at,
+                "quiesce_observation": quiesce_observation,
+                "expected_runner_id_supplied": true
+            },
+            "revoke_scope": {
+                "kind": "identity_runner_revocation_only",
+                "execution_slots_released": 0,
+                "execution_state_changed": false,
+                "process_stop_claimed": false
+            }
+        }),
+    );
+    let parent_event_id = parent.event_id;
+    tx.audit_insert(parent).await?;
+
+    for enrollment_code_id in &invalidated {
+        tx.audit_insert(audit(
+            ports.ids.as_ref(),
+            now,
+            audit_actions::ENROLLMENT_REVOKED,
+            Some(cmd.computer_id),
+            None,
+            Some(*enrollment_code_id),
+            None,
+            Some(&cmd.operator),
+            serde_json::json!({
+                "reason": "runner_revocation",
+                "triggering_runner_id": runner.runner_id.to_string(),
+                "triggering_runner_revocation_event_id": parent_event_id.to_string(),
+                "operator_reason": cmd.reason
+            }),
+        ))
+        .await?;
+    }
+
+    Ok(RevokeRunnerOutcome {
+        computer_id: cmd.computer_id,
+        runner_id: runner.runner_id,
+        revocation_event_id: parent_event_id,
+        invalidated_enrollment_codes: invalidated.len() as u64,
+        replay: false,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -924,148 +1079,6 @@ pub async fn rotate_key(
 }
 
 // ---------------------------------------------------------------------------
-// 丢钥恢复（管理员授权，仅 admin CLI）
-// ---------------------------------------------------------------------------
-
-pub async fn recover_key(
-    tx: &mut dyn IdentityTx,
-    ports: &IdentityPorts,
-    cmd: RecoverKeyCommand,
-) -> Result<RecoverOutcome, IdentityError> {
-    let now = ports.db_now();
-    let new_public_key = validate_public_key(ALGORITHM_ED25519, &cmd.new_public_key)?;
-    if cmd.reason.trim().is_empty() {
-        return Err(IdentityError::StoreConflict("reason required".into()));
-    }
-    if cmd.process_isolation_evidence_ref.trim().is_empty() {
-        return Err(IdentityError::StoreConflict(
-            "process isolation evidence reference required".into(),
-        ));
-    }
-    if cmd.execution_ledger_reconciliation_ref.trim().is_empty() {
-        return Err(IdentityError::StoreConflict(
-            "execution ledger reconciliation reference required".into(),
-        ));
-    }
-
-    let computer = tx
-        .computer_get(cmd.computer_id)
-        .await?
-        .ok_or(IdentityError::ComputerUnknown)?;
-    if computer.status != ComputerStatus::Active {
-        return Err(IdentityError::ComputerRetired);
-    }
-    let runner = tx
-        .runner_lock_active_by_computer(cmd.computer_id)
-        .await?
-        .ok_or(IdentityError::RunnerUnknown)?;
-    let current_key = tx
-        .key_get_active(runner.runner_id)
-        .await?
-        .ok_or(IdentityError::RunnerUnknown)?;
-    let next_version = KeyVersion(current_key.key_version).next()?;
-
-    // 活跃度静默门（fail-closed，只依赖 SEM 自身的认证账本，不依赖操作员
-    // 字符串）：窗口内有过成功认证 → 旧密钥仍在被使用，此时换钥会产生
-    // 新旧持钥者并存的不确定状态，拒绝恢复。丢钥场景下旧 runner 无法再
-    // 认证，窗口会自然过期。不提供绕过开关。
-    //
-    // 如实边界：静默满窗口 **不等于** 旧进程已退出或旧主机已被隔离——旧
-    // 进程可以存活但静默（被防火墙丢弃、网络分区、或只是暂时没有请求）。
-    // 本门只排除"仍在成功认证"这一种可观测情形，不是隔离证明，也不能被
-    // 当作隔离证明引用；真正的隔离证据在 V1 没有系统内来源。
-    if let Some(last_authenticated_at) = runner.last_authenticated_at {
-        let since = now - last_authenticated_at;
-        if since.num_seconds() < RECOVERY_QUIESCE_SECONDS {
-            return Err(IdentityError::RecoveryRunnerRecentlyActive {
-                seconds_ago_secs: since.num_seconds().max(0),
-                quiesce_secs: RECOVERY_QUIESCE_SECONDS,
-            });
-        }
-    }
-    let quiesce_observation = if runner.last_authenticated_at.is_some() {
-        "no_successful_authentication_within_window"
-    } else {
-        "never_authenticated"
-    };
-
-    // SEM 自身账本快照：恢复绝不释放执行槽位（release 是唯一合法路径），
-    // 这里只读取 pending 数量供审计比对操作员的对账证据。V1 没有
-    // execution ↔ runner 绑定，该计数是全库范围、无法归属到本 runner，
-    // 审计中必须如实标注作用域（见 identity_ports 的端口说明）。
-    let pending_executions = tx.accepted_executions_pending_release().await?;
-
-    // 恢复同样先撤旧再插新（partial unique 语句级约束；同事务回滚安全）。
-    tx.key_revoke(runner.runner_id, current_key.key_version, now)
-        .await?;
-    tx.key_insert_active(KeyRow {
-        runner_id: runner.runner_id,
-        key_version: next_version.0,
-        algorithm: ALGORITHM_ED25519.to_string(),
-        public_key: new_public_key,
-        status: KeyStatus::Active,
-        created_at: now,
-        activated_at: now,
-        revoked_at: None,
-    })
-    .await?;
-    tx.runner_set_key_version(runner.runner_id, next_version.0)
-        .await?;
-
-    tx.audit_insert(audit(
-        ports.ids.as_ref(),
-        now,
-        audit_actions::RUNNER_KEY_RECOVERED,
-        Some(cmd.computer_id),
-        Some(runner.runner_id),
-        None,
-        Some(next_version.0),
-        Some(&cmd.operator),
-        serde_json::json!({
-            "reason": cmd.reason,
-            "from_key_version": current_key.key_version,
-            "to_key_version": next_version.0,
-            // 本次操作只是身份密钥恢复（Identity Recovery）；它与执行恢复
-            // （Execution Recovery）是两个独立状态转换——这里不释放任何
-            // 执行槽位、不改任何执行状态，也不授权第二个执行者。
-            "recovery_scope": {
-                "kind": "identity_key_recovery_only",
-                "runner_id": runner.runner_id.to_string(),
-                "execution_slots_released": 0,
-                "execution_state_changed": false,
-            },
-            // SEM 自身账本观测的事实（可信来源：本库）。静默窗口只是
-            // "窗口内无成功认证"，不是进程隔离证明。
-            "sem_observed": {
-                "last_authenticated_at": runner.last_authenticated_at,
-                "quiesce_window_seconds": RECOVERY_QUIESCE_SECONDS,
-                "quiesce_observation": quiesce_observation,
-                // 身份恢复在定义上不建立进程隔离，恒为 false。
-                "process_isolation_established": false,
-                "accepted_executions_pending_release": pending_executions,
-                "accepted_executions_scope": "database_wide_unscoped",
-                "runner_execution_binding_available": false,
-                // SEM 无法独立验证外部提供的证据字符串，如实标注。
-                "operator_evidence_independently_verified": false,
-            },
-            // 操作员提供的外部证据（SEM 未验证，仅归档可追溯）。
-            "operator_evidence": {
-                "process_isolation_evidence_ref": cmd.process_isolation_evidence_ref,
-                "execution_ledger_reconciliation_ref": cmd.execution_ledger_reconciliation_ref,
-                "verification": "unverified_operator_reference",
-            },
-        }),
-    ))
-    .await?;
-
-    Ok(RecoverOutcome {
-        computer_id: cmd.computer_id,
-        runner_id: runner.runner_id,
-        new_key_version: next_version.0,
-    })
-}
-
-// ---------------------------------------------------------------------------
 // 应用层单测：内存 tx + 决定性假密码学
 // ---------------------------------------------------------------------------
 
@@ -1185,8 +1198,6 @@ mod tests {
         challenges: HashMap<Uuid, ChallengeRow>,
         rotations: HashMap<Uuid, IdempotentRotationRow>,
         audit: Vec<AuditEventRow>,
-        /// 模拟 platform 通道的 accepted 执行槽位数（恢复快照用）。
-        accepted_executions: u64,
     }
 
     fn key_conflict() -> IdentityError {
@@ -1196,6 +1207,12 @@ mod tests {
     #[async_trait::async_trait]
     impl IdentityTx for MemTx {
         async fn computer_get(&mut self, id: Uuid) -> Result<Option<ComputerRow>, IdentityError> {
+            Ok(self.computers.get(&id).cloned())
+        }
+        async fn computer_lock_for_revoke(
+            &mut self,
+            id: Uuid,
+        ) -> Result<Option<ComputerRow>, IdentityError> {
             Ok(self.computers.get(&id).cloned())
         }
         async fn computer_insert(&mut self, row: ComputerRow) -> Result<(), IdentityError> {
@@ -1230,6 +1247,23 @@ mod tests {
                 .get(&hash)
                 .and_then(|id| self.enrollments.get(id))
                 .cloned())
+        }
+        async fn enrollment_lock_outstanding_for_computer(
+            &mut self,
+            computer_id: Uuid,
+        ) -> Result<Vec<EnrollmentRow>, IdentityError> {
+            let mut rows: Vec<_> = self
+                .enrollments
+                .values()
+                .filter(|row| {
+                    row.computer_id == computer_id
+                        && row.consumed_at.is_none()
+                        && row.revoked_at.is_none()
+                })
+                .cloned()
+                .collect();
+            rows.sort_by_key(|row| row.enrollment_code_id);
+            Ok(rows)
         }
         async fn enrollment_insert(&mut self, row: EnrollmentRow) -> Result<(), IdentityError> {
             if self.enrollments.contains_key(&row.enrollment_code_id) {
@@ -1309,6 +1343,19 @@ mod tests {
                 .values()
                 .find(|r| r.computer_id == computer_id && r.status == RunnerStatus::Active)
                 .cloned())
+        }
+        async fn runner_revoke(
+            &mut self,
+            runner_id: Uuid,
+            _now: DateTime<Utc>,
+        ) -> Result<bool, IdentityError> {
+            match self.runners.get_mut(&runner_id) {
+                Some(runner) if runner.status == RunnerStatus::Active => {
+                    runner.status = RunnerStatus::Revoked;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
         }
         async fn runner_get(&mut self, id: Uuid) -> Result<Option<RunnerRow>, IdentityError> {
             Ok(self.runners.get(&id).cloned())
@@ -1412,8 +1459,20 @@ mod tests {
             self.audit.push(row);
             Ok(())
         }
-        async fn accepted_executions_pending_release(&mut self) -> Result<u64, IdentityError> {
-            Ok(self.accepted_executions)
+        async fn audit_find_runner_revoked(
+            &mut self,
+            computer_id: Uuid,
+            runner_id: Uuid,
+        ) -> Result<Option<AuditEventRow>, IdentityError> {
+            Ok(self
+                .audit
+                .iter()
+                .find(|row| {
+                    row.action == audit_actions::RUNNER_REVOKED
+                        && row.computer_id == Some(computer_id)
+                        && row.runner_id == Some(runner_id)
+                })
+                .cloned())
         }
     }
 
@@ -2001,282 +2060,109 @@ mod tests {
     }
 
     #[test]
-    fn recovery_preserves_computer_and_advances_version_with_audit() {
+    fn runner_revoke_invalidates_codes_and_appends_parent_child_audit() {
         let now = Utc::now();
         let p = ports(now);
         let mut tx = MemTx::default();
         let computer_id = Uuid::new_v4();
         let runner_id = seed_runner(&mut tx, &p, computer_id, 0x11);
+        let code_random = [0x77; 32];
+        let code_id = p.ids.new_id();
+        futures_block(tx.enrollment_insert(EnrollmentRow {
+            enrollment_code_id: code_id,
+            computer_id,
+            random_code_hash: test_hash(&code_random),
+            created_by: "op".into(),
+            created_at: now,
+            expires_at: now + chrono::Duration::seconds(600),
+            consumed_at: None,
+            revoked_at: None,
+        }))
+        .unwrap();
 
-        let out = futures_block(recover_key(
+        let out = futures_block(revoke_runner(
             &mut tx,
             &p,
-            RecoverKeyCommand {
+            RevokeRunnerCommand {
                 computer_id,
-                new_public_key: vec![0x55; 32],
+                expected_runner_id: runner_id,
                 operator: "admin-1".into(),
-                reason: "private key lost".into(),
-                process_isolation_evidence_ref: "incident/INC-104/host-isolation".into(),
-                execution_ledger_reconciliation_ref: "incident/INC-104/ledger-reconciliation"
-                    .into(),
+                reason: "host identity lost".into(),
             },
         ))
-        .expect("recover");
-        assert_eq!(out.computer_id, computer_id, "ComputerId 不变");
-        assert_eq!(out.runner_id, runner_id);
-        assert_eq!(out.new_key_version, 2);
-        assert!(tx.keys.get(&(runner_id, 1)).unwrap().status == KeyStatus::Revoked);
-        assert!(tx.keys.get(&(runner_id, 2)).unwrap().status == KeyStatus::Active);
-        assert!(
+        .expect("revoke");
+        assert!(!out.replay);
+        assert_eq!(out.invalidated_enrollment_codes, 1);
+        assert_eq!(tx.runners[&runner_id].status, RunnerStatus::Revoked);
+        assert_eq!(tx.keys[&(runner_id, 1)].status, KeyStatus::Revoked);
+        assert!(tx.enrollments[&code_id].revoked_at.is_some());
+        assert_eq!(
             tx.audit
                 .iter()
-                .any(|a| a.action == audit_actions::RUNNER_KEY_RECOVERED
-                    && a.operator.as_deref() == Some("admin-1")),
-            "恢复必须带审计"
+                .filter(|e| e.action == audit_actions::RUNNER_REVOKED)
+                .count(),
+            1
+        );
+        let child = tx
+            .audit
+            .iter()
+            .find(|e| e.enrollment_code_id == Some(code_id))
+            .unwrap();
+        assert_eq!(child.action, audit_actions::ENROLLMENT_REVOKED);
+        assert_eq!(child.runner_id, None);
+        assert_eq!(child.detail["reason"], "runner_revocation");
+        assert_eq!(
+            child.detail["triggering_runner_revocation_event_id"],
+            out.revocation_event_id.to_string()
         );
 
-        // 空原因拒绝。
-        assert!(futures_block(recover_key(
+        let replay = futures_block(revoke_runner(
             &mut tx,
             &p,
-            RecoverKeyCommand {
+            RevokeRunnerCommand {
                 computer_id,
-                new_public_key: vec![0x66; 32],
+                expected_runner_id: runner_id,
                 operator: "admin-1".into(),
-                reason: "  ".into(),
-                process_isolation_evidence_ref: "incident/INC-104/host-isolation".into(),
-                execution_ledger_reconciliation_ref: "incident/INC-104/ledger-reconciliation"
-                    .into(),
+                reason: "delayed retry".into(),
             },
         ))
-        .is_err());
-
-        // 证据引用缺失时必须 fail-closed。注意：这里只校验"引用非空"，
-        // 是审批留痕的完整性检查——SEM 不验证引用内容，非空也不代表隔离成立。
-        let missing_evidence = RecoverKeyCommand {
-            computer_id,
-            new_public_key: vec![0x66; 32],
-            operator: "admin-1".into(),
-            reason: "lost key".into(),
-            process_isolation_evidence_ref: "  ".into(),
-            execution_ledger_reconciliation_ref: "incident/INC-104/ledger-reconciliation".into(),
-        };
-        assert!(futures_block(recover_key(&mut tx, &p, missing_evidence)).is_err());
-    }
-
-    #[test]
-    fn recovery_fails_closed_while_runner_recently_authenticated() {
-        let now = Utc::now();
-        let p = ports(now);
-        let mut tx = MemTx::default();
-        let computer_id = Uuid::new_v4();
-        let runner_id = seed_runner(&mut tx, &p, computer_id, 0x11);
-        tx.runners
-            .get_mut(&runner_id)
-            .unwrap()
-            .last_authenticated_at = Some(now - chrono::TimeDelta::seconds(60));
-
-        let err = futures_block(recover_key(
-            &mut tx,
-            &p,
-            RecoverKeyCommand {
-                computer_id,
-                new_public_key: vec![0x55; 32],
-                operator: "admin-1".into(),
-                reason: "private key lost".into(),
-                process_isolation_evidence_ref: "incident/INC-104/host-isolation".into(),
-                execution_ledger_reconciliation_ref: "incident/INC-104/ledger-reconciliation"
-                    .into(),
-            },
-        ))
-        .expect_err("静默窗口内必须 fail-closed");
-        assert!(
-            matches!(
-                err,
-                IdentityError::RecoveryRunnerRecentlyActive { quiesce_secs, .. }
-                    if quiesce_secs == RECOVERY_QUIESCE_SECONDS
-            ),
-            "必须是静默窗口拒绝：{err}"
-        );
-        // 拒绝路径不得有任何密钥状态变化。
-        assert!(tx.keys.get(&(runner_id, 1)).unwrap().status == KeyStatus::Active);
-        assert!(!tx.keys.contains_key(&(runner_id, 2)));
-        assert!(
-            !tx.audit
+        .expect("receipt replay");
+        assert!(replay.replay);
+        assert_eq!(replay.revocation_event_id, out.revocation_event_id);
+        assert_eq!(
+            tx.audit
                 .iter()
-                .any(|a| a.action == audit_actions::RUNNER_KEY_RECOVERED),
-            "被拒绝的恢复不得写审计成功事件"
+                .filter(|e| e.action == audit_actions::RUNNER_REVOKED)
+                .count(),
+            1
+        );
+        assert_eq!(
+            tx.audit
+                .iter()
+                .filter(|e| e.action == audit_actions::ENROLLMENT_REVOKED)
+                .count(),
+            1
         );
     }
 
     #[test]
-    fn recovery_proceeds_after_quiesce_window() {
+    fn runner_revoke_rejects_wrong_generation() {
         let now = Utc::now();
         let p = ports(now);
         let mut tx = MemTx::default();
         let computer_id = Uuid::new_v4();
-        let runner_id = seed_runner(&mut tx, &p, computer_id, 0x11);
-        tx.runners
-            .get_mut(&runner_id)
-            .unwrap()
-            .last_authenticated_at =
-            Some(now - chrono::TimeDelta::seconds(RECOVERY_QUIESCE_SECONDS + 60));
-
-        let out = futures_block(recover_key(
+        seed_runner(&mut tx, &p, computer_id, 0x11);
+        let result = futures_block(revoke_runner(
             &mut tx,
             &p,
-            RecoverKeyCommand {
+            RevokeRunnerCommand {
                 computer_id,
-                new_public_key: vec![0x55; 32],
+                expected_runner_id: Uuid::new_v4(),
                 operator: "admin-1".into(),
-                reason: "private key lost".into(),
-                process_isolation_evidence_ref: "incident/INC-104/host-isolation".into(),
-                execution_ledger_reconciliation_ref: "incident/INC-104/ledger-reconciliation"
-                    .into(),
+                reason: "wrong generation".into(),
             },
-        ))
-        .expect("静默窗口外恢复必须成功");
-        assert_eq!(out.new_key_version, 2);
-    }
-
-    #[test]
-    fn recovery_audit_separates_sem_observed_from_operator_evidence() {
-        let now = Utc::now();
-        let p = ports(now);
-        let mut tx = MemTx::default();
-        let computer_id = Uuid::new_v4();
-        let runner_id = seed_runner(&mut tx, &p, computer_id, 0x11);
-        tx.runners
-            .get_mut(&runner_id)
-            .unwrap()
-            .last_authenticated_at =
-            Some(now - chrono::TimeDelta::seconds(RECOVERY_QUIESCE_SECONDS + 120));
-        tx.accepted_executions = 3;
-
-        futures_block(recover_key(
-            &mut tx,
-            &p,
-            RecoverKeyCommand {
-                computer_id,
-                new_public_key: vec![0x55; 32],
-                operator: "admin-1".into(),
-                reason: "private key lost".into(),
-                process_isolation_evidence_ref: "incident/INC-104/host-isolation".into(),
-                execution_ledger_reconciliation_ref: "incident/INC-104/ledger-reconciliation"
-                    .into(),
-            },
-        ))
-        .expect("recover");
-
-        let detail = &tx
-            .audit
-            .iter()
-            .find(|a| a.action == audit_actions::RUNNER_KEY_RECOVERED)
-            .expect("恢复必须带审计")
-            .detail;
-        // SEM 自身观测的事实。
-        assert_eq!(
-            detail["sem_observed"]["accepted_executions_pending_release"],
-            serde_json::json!(3),
-            "账本快照必须来自 SEM 自身观测"
-        );
-        assert_eq!(
-            detail["sem_observed"]["operator_evidence_independently_verified"],
-            serde_json::json!(false),
-            "SEM 无法独立验证外部证据，必须如实标注"
-        );
-        assert!(detail["sem_observed"]["last_authenticated_at"].is_string());
-        // 静默窗口只是活跃度观测，不是隔离证明：审计必须如实标注。
-        assert_eq!(
-            detail["sem_observed"]["process_isolation_established"],
-            serde_json::json!(false),
-            "身份恢复不建立进程隔离"
-        );
-        assert_eq!(
-            detail["sem_observed"]["quiesce_observation"],
-            serde_json::json!("no_successful_authentication_within_window")
-        );
-        assert_eq!(
-            detail["sem_observed"]["accepted_executions_scope"],
-            serde_json::json!("database_wide_unscoped"),
-            "V1 无 execution↔runner 绑定，账本快照是全库范围"
-        );
-        assert_eq!(
-            detail["sem_observed"]["runner_execution_binding_available"],
-            serde_json::json!(false)
-        );
-        // 操作员证据单独归档，与 SEM 观测分离，并显式标注为未验证。
-        assert_eq!(
-            detail["operator_evidence"]["process_isolation_evidence_ref"],
-            serde_json::json!("incident/INC-104/host-isolation")
-        );
-        assert_eq!(
-            detail["operator_evidence"]["execution_ledger_reconciliation_ref"],
-            serde_json::json!("incident/INC-104/ledger-reconciliation")
-        );
-        assert_eq!(
-            detail["operator_evidence"]["verification"],
-            serde_json::json!("unverified_operator_reference"),
-            "操作员字符串不是独立验证证据"
-        );
-        // 身份恢复 ≠ 执行恢复：不释放执行槽位。
-        assert_eq!(
-            detail["recovery_scope"]["execution_slots_released"],
-            serde_json::json!(0)
-        );
-        assert_eq!(
-            detail["recovery_scope"]["execution_state_changed"],
-            serde_json::json!(false)
-        );
-        // 恢复绝不释放执行槽位。
-        assert_eq!(tx.accepted_executions, 3);
-    }
-
-    #[test]
-    fn recovery_audit_marks_never_authenticated_runner() {
-        let now = Utc::now();
-        let p = ports(now);
-        let mut tx = MemTx::default();
-        let computer_id = Uuid::new_v4();
-        let runner_id = seed_runner(&mut tx, &p, computer_id, 0x11);
-        assert!(
-            tx.runners[&runner_id].last_authenticated_at.is_none(),
-            "从未认证的 runner 无静默窗口可等待"
-        );
-
-        futures_block(recover_key(
-            &mut tx,
-            &p,
-            RecoverKeyCommand {
-                computer_id,
-                new_public_key: vec![0x55; 32],
-                operator: "admin-1".into(),
-                reason: "private key lost".into(),
-                process_isolation_evidence_ref: "incident/INC-105/first-use-loss".into(),
-                execution_ledger_reconciliation_ref: "incident/INC-105/ledger".into(),
-            },
-        ))
-        .expect("recover");
-
-        let detail = &tx
-            .audit
-            .iter()
-            .find(|a| a.action == audit_actions::RUNNER_KEY_RECOVERED)
-            .expect("恢复必须带审计")
-            .detail;
-        assert_eq!(
-            detail["sem_observed"]["last_authenticated_at"],
-            serde_json::Value::Null
-        );
-        assert_eq!(
-            detail["sem_observed"]["quiesce_observation"],
-            serde_json::json!("never_authenticated")
-        );
-        assert_eq!(
-            detail["sem_observed"]["process_isolation_established"],
-            serde_json::json!(false),
-            "从未认证同样不是隔离证明"
-        );
+        ));
+        assert_eq!(result, Err(IdentityError::RunnerIdMismatch));
     }
 
     #[test]

@@ -672,10 +672,10 @@ fn map_identity_error(err: IdentityError) -> Response {
                 "internal storage failure".to_string(),
             )
         }
-        // 管理员恢复的静默窗口拒绝只在 admin CLI 路径出现；runner HTTP
-        // 通道不应到达这里。防御性映射为内部错误并记录完整错误。
-        IdentityError::RecoveryRunnerRecentlyActive { .. } => {
-            tracing::error!(error = %err, "admin-only recovery gate reached runner HTTP API");
+        // Runner-generation mismatch is an admin-only lifecycle guard;
+        // it must never reach the Runner HTTP API.
+        IdentityError::RunnerIdMismatch => {
+            tracing::error!(error = %err, "admin-only lifecycle guard reached runner HTTP API");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 error_codes::INTERNAL_STORAGE_FAILED,

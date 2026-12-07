@@ -133,32 +133,28 @@ transcript = {
 - 不需要注册码；ComputerId 不变。
 - 数据库提交失败 → 整体回滚，无半提交。
 
-## 7. 丢钥恢复（管理员授权）
+## 7. Runner 身份丢失处理（Revoke + B-same Re-enrollment）
 
-> **身份恢复 ≠ 执行恢复。** 本节描述的是 *Identity Recovery*（替换 Runner 身份密钥）。
-> 它不建立、不证明、也不替代 *Execution Recovery*（执行槽位的隔离与释放）——后者是
-> 执行控制层的独立状态转换，在 V1 中没有实现（派发/绑定通道延期 SEM 2.0）。
+> **Owner decision IDL-OD-08（2026-12-08）：** 移除/禁用旧 `recover-key` CLI/application mutation path。
+> 不保留兼容回退或第二套身份恢复路径。身份丢失统一通过撤销旧 Runner generation，
+> 再为同一 Computer 签发新注册码并重新注册。
 
-- 无远程管理员认证体系（现状事实）→ 恢复只提供 SEM 主机本地 CLI，不新增匿名 HTTP 恢复端点。
-- `sem-server admin runner recover-key --computer-id <uuid> --public-key-file <path> --operator <id> --reason <text> --process-isolation-evidence-ref <ref> --ledger-reconciliation-ref <ref>`：
-  - 两个证据引用均为必填：旧主机/进程隔离证据，以及执行台账核对记录。缺失或空白时 fail-closed。
-    **必填只是审批留痕的完整性检查**：SEM 不解析、不验证引用内容，非空字符串不代表隔离或对账已成立。
-  - **活跃度静默门（fail-closed，无绕过开关）**：runner 最近一次**成功认证**必须早于 `RECOVERY_QUIESCE_SECONDS`（900 秒）静默窗口，否则拒绝恢复（`RecoveryRunnerRecentlyActive`）。窗口内有认证 = 旧密钥仍在被使用；丢钥场景下旧 runner 无法再认证，窗口自然过期。该条件来自 SEM 自身的认证账本，不依赖操作员字符串。
-  - **900 秒静默窗口的如实边界——它是活跃度观测，不是进程隔离证明**：
-    - 能证明：窗口内没有旧密钥成功通过认证（排除了"旧持钥者仍在正常发请求"这一种可观测情形）。
-    - **不能**证明：旧 Runner 进程已退出；旧主机已被隔离；网络分区中的旧 Runner 已失去执行能力；正在运行的执行已停止；执行账本已完成可信对账。
-    - 旧进程完全可以存活但静默（被防火墙丢弃、分区、或只是暂时没有请求）。因此静默窗口**不得**被引用为隔离证据，也不得被描述为"独立进程隔离"。
-  - **证据归因分离**：审计事件的 `sem_observed`（SEM 自身事实）与 `operator_evidence`（操作员提供、SEM 未验证）分开记录，杜绝把操作员声明伪装成 SEM 验证结果：
-    - `sem_observed`：`last_authenticated_at`、`quiesce_window_seconds`、`quiesce_observation`（`never_authenticated` / `no_successful_authentication_within_window`）、`process_isolation_established`（恒 `false`）、`accepted_executions_pending_release`、`accepted_executions_scope`（恒 `database_wide_unscoped`）、`runner_execution_binding_available`（恒 `false`）、`operator_evidence_independently_verified`（恒 `false`）。
-    - `operator_evidence`：两个外部引用字符串 + `verification: "unverified_operator_reference"`。
-    - `recovery_scope`：`kind: "identity_key_recovery_only"`、`execution_slots_released: 0`、`execution_state_changed: false`。
-  - 引用和 operator/reason 一并写入身份审计，便于追溯；不能将普通文字引用等同于 SEM 已验证的进程退出证明。
-  - 单事务：锁 computer + active runner；`new_version = current+1`；旧 active key → revoked；新公钥 → active；审计含 operator、reason、证据引用、时间戳、新旧 key_version。事务后段失败（如审计写入失败）整体回滚，不产生部分密钥更新。
-  - ComputerId / RunnerId 不变；key_version 单调继续；**旧密钥立即失效**（恢复前签发的 challenge 提交 → `STALE_KEY_VERSION`；恢复后新 challenge 用旧钥签名 → `SIGNATURE_INVALID`）。
-  - 并发：认证与恢复都锁 runner 行，线性化后恰有一个成功——认证先提交则静默门拒绝恢复；恢复先提交则旧钥认证得到 `STALE_KEY_VERSION` 且 challenge 未被消费。
-- **不触碰 execution/inbox/release_log**：身份恢复不释放 active/uncertain reservation，不转移任何执行的绑定，不伪造 process-exit evidence（集成测试用数据库绊线触发器证明恢复路径对这些表零写入）。恢复通过 `IdentityTx::accepted_executions_pending_release` 只读快照 pending 槽位数写入审计，供事后比对操作员的对账证据；**该计数是全库范围**——V1 的 `execution.runner_id` / `binding_epoch` 尚未写入，无法归属到被恢复的 runner，因此不能据此判定该 runner 是否仍持有执行槽位。release 只能走 release 通道。证据引用只是强制运维审批记录；独立验证 host/process isolation 和 ledger reconciliation 的执行控制层仍是生产启用前置条件。
-- **未关闭缺口（RIV1-P1-03，P1）**：SEM V1 没有独立的进程/主机隔离证据来源。关闭它需要：(1) Runner 侧上报经签名、防重放的进程退出/主机隔离证据（绑定 `runner_id` + `key_version` + `binding_epoch` + `boot_id`/`supervisor_instance_id`）；(2) SEM 执行状态机接收并裁决该证据，与账本对账一起驱动执行槽位的隔离/释放；(3) 身份恢复只在执行面完成独立裁决后才允许解锁执行。这三部分都依赖执行通道（WSS/派发），随 SEM 2.0 交付；在此之前，密钥恢复后旧执行必须保持隔离/不确定状态，不得因换钥而释放。
-- 普通在线轮换无法绕过旧钥证明（signature verify 用当前 active 公钥）；未持钥者只能走本 CLI（有审计）。
+- 管理命令：
+  `sem-server admin runner revoke --computer-id <uuid> --expected-runner-id <uuid> --operator <id> --reason <text>`。
+  ComputerId 与 expected RunnerId 均必填；不得只凭 ComputerId 撤销“当前活跃 Runner”。
+- 单事务顺序：
+  1. Computer 行 `FOR NO KEY UPDATE`，作为同一 Computer 的 revoke 串行化锚点。该锁与 redeem 插入 Runner 时 FK 隐式取得的 `FOR KEY SHARE` 兼容，避免 Computer→code / code→Computer 死锁边。
+  2. 只读查询精确 `(computer_id, expected_runner_id)` 的 `runner.revoked` receipt；存在则原样 replay，不写入任何状态。
+  3. 按 enrollment-code ID 确定性顺序锁定并撤销所有未消费、未撤销的注册码。
+  4. 锁定 Computer 当前 active Runner 并校验其 RunnerId 必须等于 expected RunnerId；不匹配则失败并整体回滚。
+  5. 撤销唯一 active key，CAS Runner 状态 `active → revoked`。
+  6. 追加父 `runner.revoked` receipt，再为本事务实际撤销的每个注册码追加一个既有 action `enrollment.revoked` 子事件。子事件的 `runner_id = NULL`，并精确关联父事件 ID。父 count 必须等于子事件数；任一审计 append 失败则整个事务回滚。
+- 已消费、已撤销或未发生状态转换的注册码不追加子事件。下一张用于重新注册的注册码必须在 revoke 事务提交后签发。
+- **B-same 重新注册**：保留同一 ComputerId；旧 RunnerId 永久保持 revoked；签发新注册码后，Runner 使用新密钥对与新的 request_id 调用既有 `POST /internal/runner/v1/enrollments/redeem`，得到全新 RunnerId，key_version 从 1 开始。不继承旧 Runner 的执行授权、绑定或预留。
+- `last_authenticated_at` 只作为审计观察值；900 秒观察窗口不再是 revoke 门禁，也不代表进程退出或主机隔离。
+- **身份撤销 ≠ 执行隔离**：revoke 不终止进程、不关闭 WSS、不释放执行槽位、不修改 execution/inbox/release_log、不 retire Computer。旧执行是否安全隔离仍由执行控制层独立裁决。
+- 历史 `runner.key_recovered` 审计 action 保留以兼容既有审计数据；不再提供写入该 action 的新 mutation path。
+- 正常持有旧私钥的计划内密钥轮换仍走 `POST /internal/runner/v1/keys/rotations`，不受本决策影响。
 
 ## 8. 管理员 CLI（受保护签发面）
 
@@ -168,9 +164,9 @@ transcript = {
 |---|---|
 | `admin computer create-enrollment --display-name N --operator ID [--ttl-seconds S]` | 建 computer + 注册码；**明文注册码只输出一次**（stdout，带安全提示）；不入日志 |
 | `admin enrollment revoke --enrollment-code-id U --operator ID [--reason S]` | 未消费码撤销 |
-| `admin runner recover-key …` | §7 |
+| `admin runner revoke --computer-id C --expected-runner-id R --operator ID --reason S` | §7 |
 | `admin computer list` | 列 computer + 有效 runner + key_version |
-| `admin identity audit --computer-id U` | 追加式审计时间线（恢复可追溯） |
+| `admin identity audit --computer-id U` | 追加式审计时间线（Runner revoke / enrollment invalidation 可追溯） |
 
 参数解析手工实现（不引入 clap），错误 fail-closed。注册码永不进入 tracing（CLI 与服务端共用 redaction 纪律）。
 

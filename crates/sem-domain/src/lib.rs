@@ -11,7 +11,7 @@ pub use error::IdentityError;
 pub use identity::{
     challenge_usable, clamp_enrollment_ttl, enrollment_redeemable, ChallengeFact, ChallengePurpose,
     ComputerId, ComputerStatus, EnrollmentFact, KeyStatus, KeyVersion, RunnerStatus,
-    RECOVERY_QUIESCE_SECONDS,
+    RUNNER_ACTIVITY_OBSERVATION_SECONDS,
 };
 
 use serde::{Deserialize, Serialize};
