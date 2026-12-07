@@ -313,8 +313,8 @@ pub async fn revoke_enrollment(
 }
 
 
- // Revoke exactly one Runner generation and invalidate all outstanding codes.
- // The caller owns the transaction; any error must roll back every mutation.
+// Revoke exactly one Runner generation and invalidate all outstanding codes.
+// The caller owns the transaction; any error must roll back every mutation.
 pub async fn revoke_runner(
     tx: &mut dyn IdentityTx,
     ports: &IdentityPorts,
@@ -362,7 +362,12 @@ pub async fn revoke_runner(
     let mut invalidated = Vec::new();
     for code in outstanding {
         if tx
-            .enrollment_revoke(code.enrollment_code_id, &cmd.operator, Some(&cmd.reason), now)
+            .enrollment_revoke(
+                code.enrollment_code_id,
+                &cmd.operator,
+                Some(&cmd.reason),
+                now,
+            )
             .await?
         {
             invalidated.push(code.enrollment_code_id);
@@ -1200,7 +1205,10 @@ mod tests {
         async fn computer_get(&mut self, id: Uuid) -> Result<Option<ComputerRow>, IdentityError> {
             Ok(self.computers.get(&id).cloned())
         }
-        async fn computer_lock_for_revoke(&mut self, id: Uuid) -> Result<Option<ComputerRow>, IdentityError> {
+        async fn computer_lock_for_revoke(
+            &mut self,
+            id: Uuid,
+        ) -> Result<Option<ComputerRow>, IdentityError> {
             Ok(self.computers.get(&id).cloned())
         }
         async fn computer_insert(&mut self, row: ComputerRow) -> Result<(), IdentityError> {
@@ -1236,10 +1244,20 @@ mod tests {
                 .and_then(|id| self.enrollments.get(id))
                 .cloned())
         }
-        async fn enrollment_lock_outstanding_for_computer(&mut self, computer_id: Uuid) -> Result<Vec<EnrollmentRow>, IdentityError> {
-            let mut rows: Vec<_> = self.enrollments.values()
-                .filter(|row| row.computer_id == computer_id && row.consumed_at.is_none() && row.revoked_at.is_none())
-                .cloned().collect();
+        async fn enrollment_lock_outstanding_for_computer(
+            &mut self,
+            computer_id: Uuid,
+        ) -> Result<Vec<EnrollmentRow>, IdentityError> {
+            let mut rows: Vec<_> = self
+                .enrollments
+                .values()
+                .filter(|row| {
+                    row.computer_id == computer_id
+                        && row.consumed_at.is_none()
+                        && row.revoked_at.is_none()
+                })
+                .cloned()
+                .collect();
             rows.sort_by_key(|row| row.enrollment_code_id);
             Ok(rows)
         }
@@ -1322,7 +1340,11 @@ mod tests {
                 .find(|r| r.computer_id == computer_id && r.status == RunnerStatus::Active)
                 .cloned())
         }
-        async fn runner_revoke(&mut self, runner_id: Uuid, _now: DateTime<Utc>) -> Result<bool, IdentityError> {
+        async fn runner_revoke(
+            &mut self,
+            runner_id: Uuid,
+            _now: DateTime<Utc>,
+        ) -> Result<bool, IdentityError> {
             match self.runners.get_mut(&runner_id) {
                 Some(runner) if runner.status == RunnerStatus::Active => {
                     runner.status = RunnerStatus::Revoked;
@@ -1433,11 +1455,19 @@ mod tests {
             self.audit.push(row);
             Ok(())
         }
-        async fn audit_find_runner_revoked(&mut self, computer_id: Uuid, runner_id: Uuid) -> Result<Option<AuditEventRow>, IdentityError> {
-            Ok(self.audit.iter()
-                .find(|row| row.action == audit_actions::RUNNER_REVOKED
-                    && row.computer_id == Some(computer_id)
-                    && row.runner_id == Some(runner_id))
+        async fn audit_find_runner_revoked(
+            &mut self,
+            computer_id: Uuid,
+            runner_id: Uuid,
+        ) -> Result<Option<AuditEventRow>, IdentityError> {
+            Ok(self
+                .audit
+                .iter()
+                .find(|row| {
+                    row.action == audit_actions::RUNNER_REVOKED
+                        && row.computer_id == Some(computer_id)
+                        && row.runner_id == Some(runner_id)
+                })
                 .cloned())
         }
     }
@@ -2043,36 +2073,72 @@ mod tests {
             expires_at: now + chrono::Duration::seconds(600),
             consumed_at: None,
             revoked_at: None,
-        })).unwrap();
+        }))
+        .unwrap();
 
-        let out = futures_block(revoke_runner(&mut tx, &p, RevokeRunnerCommand {
-            computer_id,
-            expected_runner_id: runner_id,
-            operator: "admin-1".into(),
-            reason: "host identity lost".into(),
-        })).expect("revoke");
+        let out = futures_block(revoke_runner(
+            &mut tx,
+            &p,
+            RevokeRunnerCommand {
+                computer_id,
+                expected_runner_id: runner_id,
+                operator: "admin-1".into(),
+                reason: "host identity lost".into(),
+            },
+        ))
+        .expect("revoke");
         assert!(!out.replay);
         assert_eq!(out.invalidated_enrollment_codes, 1);
         assert_eq!(tx.runners[&runner_id].status, RunnerStatus::Revoked);
         assert_eq!(tx.keys[&(runner_id, 1)].status, KeyStatus::Revoked);
         assert!(tx.enrollments[&code_id].revoked_at.is_some());
-        assert_eq!(tx.audit.iter().filter(|e| e.action == audit_actions::RUNNER_REVOKED).count(), 1);
-        let child = tx.audit.iter().find(|e| e.enrollment_code_id == Some(code_id)).unwrap();
+        assert_eq!(
+            tx.audit
+                .iter()
+                .filter(|e| e.action == audit_actions::RUNNER_REVOKED)
+                .count(),
+            1
+        );
+        let child = tx
+            .audit
+            .iter()
+            .find(|e| e.enrollment_code_id == Some(code_id))
+            .unwrap();
         assert_eq!(child.action, audit_actions::ENROLLMENT_REVOKED);
         assert_eq!(child.runner_id, None);
         assert_eq!(child.detail["reason"], "runner_revocation");
-        assert_eq!(child.detail["triggering_runner_revocation_event_id"], out.revocation_event_id.to_string());
+        assert_eq!(
+            child.detail["triggering_runner_revocation_event_id"],
+            out.revocation_event_id.to_string()
+        );
 
-        let replay = futures_block(revoke_runner(&mut tx, &p, RevokeRunnerCommand {
-            computer_id,
-            expected_runner_id: runner_id,
-            operator: "admin-1".into(),
-            reason: "delayed retry".into(),
-        })).expect("receipt replay");
+        let replay = futures_block(revoke_runner(
+            &mut tx,
+            &p,
+            RevokeRunnerCommand {
+                computer_id,
+                expected_runner_id: runner_id,
+                operator: "admin-1".into(),
+                reason: "delayed retry".into(),
+            },
+        ))
+        .expect("receipt replay");
         assert!(replay.replay);
         assert_eq!(replay.revocation_event_id, out.revocation_event_id);
-        assert_eq!(tx.audit.iter().filter(|e| e.action == audit_actions::RUNNER_REVOKED).count(), 1);
-        assert_eq!(tx.audit.iter().filter(|e| e.action == audit_actions::ENROLLMENT_REVOKED).count(), 1);
+        assert_eq!(
+            tx.audit
+                .iter()
+                .filter(|e| e.action == audit_actions::RUNNER_REVOKED)
+                .count(),
+            1
+        );
+        assert_eq!(
+            tx.audit
+                .iter()
+                .filter(|e| e.action == audit_actions::ENROLLMENT_REVOKED)
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -2082,12 +2148,16 @@ mod tests {
         let mut tx = MemTx::default();
         let computer_id = Uuid::new_v4();
         seed_runner(&mut tx, &p, computer_id, 0x11);
-        let result = futures_block(revoke_runner(&mut tx, &p, RevokeRunnerCommand {
-            computer_id,
-            expected_runner_id: Uuid::new_v4(),
-            operator: "admin-1".into(),
-            reason: "wrong generation".into(),
-        }));
+        let result = futures_block(revoke_runner(
+            &mut tx,
+            &p,
+            RevokeRunnerCommand {
+                computer_id,
+                expected_runner_id: Uuid::new_v4(),
+                operator: "admin-1".into(),
+                reason: "wrong generation".into(),
+            },
+        ));
         assert_eq!(result, Err(IdentityError::RunnerIdMismatch));
     }
 
