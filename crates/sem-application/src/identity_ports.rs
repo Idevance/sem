@@ -191,7 +191,9 @@ impl IdentityPorts {
 // ---------------------------------------------------------------------------
 
 /// 单个身份事务内的存储操作面。实现方（PostgreSQL）必须保证：
-/// - `*_lock` 带 `FOR UPDATE` 语义（并发串行化锚点）；
+/// - 每个 lock 方法严格采用其方法注释指定的 PostgreSQL 行锁模式；
+/// - redeem/rotation 的实体锁使用 `FOR UPDATE`，revoke 的 Computer 锚点使用
+///   `FOR NO KEY UPDATE`，以兼容 Runner 插入时 FK 隐式取得的 `FOR KEY SHARE`；
 /// - 唯一约束冲突映射为 [`IdentityError::StoreConflict`] 或
 ///   [`IdentityError::ComputerOccupied`]；
 /// - 其余 SQL 失败映射为 [`IdentityError::StoreFailure`]，不泄漏 SQL 细节。
