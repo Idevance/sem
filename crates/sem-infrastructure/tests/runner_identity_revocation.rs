@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sem_application::identity::{revoke_runner, RevokeRunnerCommand};
+use sem_application::identity::{redeem, revoke_runner, RedeemCommand, RevokeRunnerCommand};
 use sem_application::identity_ports::IdentityPorts;
 use sem_domain::IdentityError;
 use sem_infrastructure::identity::crypto::ServiceKeySignerAdapter;
@@ -16,6 +16,8 @@ use sem_infrastructure::identity::crypto::{
 };
 use sem_infrastructure::identity::service_key::ServiceIdentityKey;
 use sem_infrastructure::identity::store::PgIdentityTx;
+use sem_protocol::format_enrollment_code;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -246,6 +248,103 @@ async fn revoke_invalidates_only_outstanding_codes_and_replays_exact_receipt(poo
         audit_count, 3,
         "receipt replay must not append duplicate events"
     );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn b_same_reenrollment_uses_new_runner_and_old_receipt_does_not_touch_new_codes(pool: PgPool) {
+    let seed = seed_runner(&pool).await;
+    let ports = test_ports(service_key());
+    let revoked = attempt_revoke(
+        &pool,
+        &ports,
+        command(seed.computer_id, seed.runner_id),
+    )
+    .await
+    .expect("old generation revoke");
+
+    let redeem_random = [0x51u8; 32];
+    let still_outstanding_random = [0x52u8; 32];
+    let redeem_code_id = Uuid::new_v4();
+    let still_outstanding_code_id = Uuid::new_v4();
+    for (code_id, random) in [
+        (redeem_code_id, redeem_random),
+        (still_outstanding_code_id, still_outstanding_random),
+    ] {
+        sqlx::query(
+            "INSERT INTO computer_enrollment_code (enrollment_code_id, computer_id, random_code_hash, created_by, expires_at) VALUES ($1, $2, $3, 'post-revoke-operator', now() + interval '10 minutes')",
+        )
+        .bind(code_id)
+        .bind(seed.computer_id)
+        .bind(Sha256::digest(random).as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let new_key = ed25519_dalek::SigningKey::from_bytes(&[0x66; 32]);
+    let code = format_enrollment_code(seed.computer_id, &redeem_random);
+    let mut tx = PgIdentityTx::begin(&pool).await.unwrap();
+    let enrolled = redeem(
+        &mut tx,
+        &ports,
+        RedeemCommand {
+            request_id: Uuid::new_v4(),
+            computer_id: seed.computer_id,
+            enrollment_code: code,
+            public_key: new_key.verifying_key().to_bytes().to_vec(),
+            algorithm: "ed25519".into(),
+            runner_metadata: serde_json::json!({"runner_version":"integration-test"}),
+            transport: "test".into(),
+        },
+    )
+    .await
+    .expect("B-same re-enrollment");
+    tx.commit().await.unwrap();
+
+    assert_eq!(enrolled.computer_id, seed.computer_id);
+    assert_ne!(enrolled.runner_id, seed.runner_id);
+    assert_eq!(enrolled.key_version, 1);
+
+    // A delayed retry for the old generation must replay its exact receipt and
+    // must not invalidate credentials issued after that original revoke.
+    let replay = attempt_revoke(
+        &pool,
+        &ports,
+        RevokeRunnerCommand {
+            reason: "delayed retry for old generation".into(),
+            ..command(seed.computer_id, seed.runner_id)
+        },
+    )
+    .await
+    .expect("old generation receipt replay");
+    assert!(replay.replay);
+    assert_eq!(replay.revocation_event_id, revoked.revocation_event_id);
+
+    let new_runner_status: String =
+        sqlx::query_scalar("SELECT status FROM runner WHERE runner_id = $1")
+            .bind(enrolled.runner_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(new_runner_status, "active");
+
+    let untouched_code_revoked: bool = sqlx::query_scalar(
+        "SELECT revoked_at IS NOT NULL FROM computer_enrollment_code WHERE enrollment_code_id = $1",
+    )
+    .bind(still_outstanding_code_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!untouched_code_revoked, "old receipt replay must not revoke newer codes");
+
+    let active_runner_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM runner WHERE computer_id = $1 AND status = 'active'",
+    )
+    .bind(seed.computer_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(active_runner_count, 1);
 }
 
 #[sqlx::test(migrations = "../../migrations")]
