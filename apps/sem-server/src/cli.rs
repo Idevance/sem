@@ -349,7 +349,11 @@ pub async fn run_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             println!(
                 "invalidated enrollment codes: {}{}",
                 outcome.invalidated_enrollment_codes,
-                if outcome.replay { " (replayed receipt)" } else { "" }
+                if outcome.replay {
+                    " (replayed receipt)"
+                } else {
+                    ""
+                }
             );
             println!("This revokes identity only; it does not stop processes or release execution slots.");
             Ok(())
