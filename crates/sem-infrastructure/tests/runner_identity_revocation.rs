@@ -693,7 +693,10 @@ async fn redeem_holding_code_lock_and_revoke_waiting_completes_without_deadlock(
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(redeem_audit_count, 0, "failed redeem must roll back all writes");
+    assert_eq!(
+        redeem_audit_count, 0,
+        "failed redeem must roll back all writes"
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -720,9 +723,8 @@ async fn redeem_waiting_on_revoke_code_lock_observes_revoked_code(pool: PgPool) 
     let redeem_pool = pool.clone();
     let redeem_ports = ports.clone();
     let redeem_cmd = redeem_command(seed.computer_id, random);
-    let redeem_task = tokio::spawn(async move {
-        attempt_redeem(&redeem_pool, &redeem_ports, redeem_cmd).await
-    });
+    let redeem_task =
+        tokio::spawn(async move { attempt_redeem(&redeem_pool, &redeem_ports, redeem_cmd).await });
     wait_for_enrollment_code_lock_wait(&pool).await;
 
     revoke_tx.commit().await.unwrap();
