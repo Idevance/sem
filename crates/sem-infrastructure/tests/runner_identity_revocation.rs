@@ -521,7 +521,6 @@ async fn computer_no_key_update_is_compatible_with_redeem_fk_key_share(pool: PgP
     revoke_session.commit().await.unwrap();
 }
 
-
 async fn insert_redeemable_code(
     pool: &PgPool,
     computer_id: Uuid,
@@ -635,9 +634,8 @@ async fn redeem_holding_code_lock_and_revoke_waiting_completes_without_deadlock(
     let redeem_pool = pool.clone();
     let redeem_ports = ports.clone();
     let redeem_cmd = redeem_command(seed.computer_id, random);
-    let redeem_task = tokio::spawn(async move {
-        attempt_redeem(&redeem_pool, &redeem_ports, redeem_cmd).await
-    });
+    let redeem_task =
+        tokio::spawn(async move { attempt_redeem(&redeem_pool, &redeem_ports, redeem_cmd).await });
     wait_for_runner_insert_pg_sleep(&pool).await;
 
     // Revoke now acquires Computer FOR NO KEY UPDATE and queues behind the
@@ -646,9 +644,8 @@ async fn redeem_holding_code_lock_and_revoke_waiting_completes_without_deadlock(
     let revoke_pool = pool.clone();
     let revoke_ports = ports.clone();
     let revoke_cmd = command(seed.computer_id, seed.runner_id);
-    let revoke_task = tokio::spawn(async move {
-        attempt_revoke(&revoke_pool, &revoke_ports, revoke_cmd).await
-    });
+    let revoke_task =
+        tokio::spawn(async move { attempt_revoke(&revoke_pool, &revoke_ports, revoke_cmd).await });
     wait_for_enrollment_code_lock_wait(&pool).await;
 
     let redeem_error = redeem_task
@@ -729,9 +726,7 @@ async fn redeem_waiting_on_revoke_code_lock_observes_revoked_code(pool: PgPool) 
     wait_for_enrollment_code_lock_wait(&pool).await;
 
     revoke_tx.commit().await.unwrap();
-    let redeem_result = redeem_task
-        .await
-        .expect("redeem task must not panic");
+    let redeem_result = redeem_task.await.expect("redeem task must not panic");
     assert_eq!(
         redeem_result.expect_err("revoked enrollment code must not redeem"),
         IdentityError::CodeRevoked
