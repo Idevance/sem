@@ -11,7 +11,8 @@
 //!   只加载、绝不生成；`generate` 只写全新路径、绝不覆盖既有身份。
 
 use sem_application::identity::{
-    issue_enrollment, revoke_enrollment, IssueEnrollmentCommand, RevokeEnrollmentCommand,
+    issue_enrollment, revoke_enrollment, revoke_runner, IssueEnrollmentCommand,
+    RevokeEnrollmentCommand, RevokeRunnerCommand,
 };
 use sem_application::identity_ports::{IdentityPorts, RunnerKeyVerifier, ServiceKeySigner};
 use sem_domain::IdentityError;
@@ -324,6 +325,35 @@ pub async fn run_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             println!("enrollment {code_id} revoked (audited)");
             Ok(())
         }
+        ("runner", Some("revoke")) => {
+            let flags =
+                Flags::parse(&args[2..]).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            let computer_id: Uuid = flags.required("computer-id")?.parse().map_err(
+                |e| -> Box<dyn std::error::Error> { format!("--computer-id: {e}").into() },
+            )?;
+            let expected_runner_id: Uuid = flags.required("expected-runner-id")?.parse().map_err(
+                |e| -> Box<dyn std::error::Error> { format!("--expected-runner-id: {e}").into() },
+            )?;
+            let cmd = RevokeRunnerCommand {
+                computer_id,
+                expected_runner_id,
+                operator: flags.required("operator")?,
+                reason: flags.required("reason")?,
+            };
+            let outcome = in_tx!(&pool, tx, revoke_runner(&mut tx, &ports, cmd))
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            println!(
+                "runner {} revoked for computer {} (receipt {})",
+                outcome.runner_id, outcome.computer_id, outcome.revocation_event_id
+            );
+            println!(
+                "invalidated enrollment codes: {}{}",
+                outcome.invalidated_enrollment_codes,
+                if outcome.replay { " (replayed receipt)" } else { "" }
+            );
+            println!("This revokes identity only; it does not stop processes or release execution slots.");
+            Ok(())
+        }
         ("identity", Some("audit")) => {
             let flags =
                 Flags::parse(&args[2..]).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
@@ -337,7 +367,7 @@ pub async fn run_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         ("identity", Some("runtime-role")) => run_runtime_role_command(&args[2..], &pool).await,
         (other, _) => Err(format!(
             "unknown admin subcommand {other:?}; expected: computer create-enrollment | \
-             computer list | enrollment revoke | identity audit | \
+             computer list | enrollment revoke | runner revoke | identity audit | \
              identity service-key show | identity service-key generate | \
              identity runtime-role verify"
         )
