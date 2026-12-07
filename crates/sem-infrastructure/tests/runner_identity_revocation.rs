@@ -135,13 +135,9 @@ async fn revoke_invalidates_only_outstanding_codes_and_replays_exact_receipt(poo
     let seed = seed_runner(&pool).await;
     let ports = test_ports(service_key());
 
-    let outcome = attempt_revoke(
-        &pool,
-        &ports,
-        command(seed.computer_id, seed.runner_id),
-    )
-    .await
-    .expect("revoke");
+    let outcome = attempt_revoke(&pool, &ports, command(seed.computer_id, seed.runner_id))
+        .await
+        .expect("revoke");
     assert!(!outcome.replay);
     assert_eq!(outcome.invalidated_enrollment_codes, 2);
 
@@ -169,7 +165,10 @@ async fn revoke_invalidates_only_outstanding_codes_and_replays_exact_receipt(poo
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(revoked_count, 2, "only the two outstanding codes are revoked");
+    assert_eq!(
+        revoked_count, 2,
+        "only the two outstanding codes are revoked"
+    );
 
     let consumed_revoked: bool = sqlx::query_scalar(
         "SELECT revoked_at IS NOT NULL FROM computer_enrollment_code WHERE enrollment_code_id = $1",
@@ -204,9 +203,15 @@ async fn revoke_invalidates_only_outstanding_codes_and_replays_exact_receipt(poo
     let mut expected = seed.outstanding_codes.clone();
     expected.sort_unstable();
     assert_eq!(children.len(), 2);
-    assert_eq!(children.iter().map(|row| row.0).collect::<Vec<_>>(), expected);
+    assert_eq!(
+        children.iter().map(|row| row.0).collect::<Vec<_>>(),
+        expected
+    );
     for (code_id, runner_id, detail) in children {
-        assert_eq!(runner_id, None, "child event subject is the enrollment code");
+        assert_eq!(
+            runner_id, None,
+            "child event subject is the enrollment code"
+        );
         assert_eq!(detail["reason"], "runner_revocation");
         assert_eq!(detail["triggering_runner_id"], seed.runner_id.to_string());
         assert_eq!(
@@ -237,20 +242,19 @@ async fn revoke_invalidates_only_outstanding_codes_and_replays_exact_receipt(poo
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(audit_count, 3, "receipt replay must not append duplicate events");
+    assert_eq!(
+        audit_count, 3,
+        "receipt replay must not append duplicate events"
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn wrong_runner_generation_rolls_back_code_invalidation(pool: PgPool) {
     let seed = seed_runner(&pool).await;
     let ports = test_ports(service_key());
-    let err = attempt_revoke(
-        &pool,
-        &ports,
-        command(seed.computer_id, Uuid::new_v4()),
-    )
-    .await
-    .expect_err("wrong generation must fail closed");
+    let err = attempt_revoke(&pool, &ports, command(seed.computer_id, Uuid::new_v4()))
+        .await
+        .expect_err("wrong generation must fail closed");
     assert_eq!(err, IdentityError::RunnerIdMismatch);
 
     let runner_status: String =
@@ -267,7 +271,10 @@ async fn wrong_runner_generation_rolls_back_code_invalidation(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(revoked_count, 0, "transaction rollback must restore code state");
+    assert_eq!(
+        revoked_count, 0,
+        "transaction rollback must restore code state"
+    );
     let audit_count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM identity_audit_event WHERE computer_id = $1 AND action = 'runner.revoked'",
     )
@@ -295,13 +302,9 @@ async fn child_audit_failure_rolls_back_parent_and_identity_mutations(pool: PgPo
     .await
     .unwrap();
 
-    let err = attempt_revoke(
-        &pool,
-        &ports,
-        command(seed.computer_id, seed.runner_id),
-    )
-    .await
-    .expect_err("child audit failure must abort revoke");
+    let err = attempt_revoke(&pool, &ports, command(seed.computer_id, seed.runner_id))
+        .await
+        .expect_err("child audit failure must abort revoke");
     assert!(matches!(err, IdentityError::StoreFailure(_)));
 
     sqlx::query("DROP TRIGGER reject_runner_revoke_child ON identity_audit_event")
@@ -343,22 +346,40 @@ async fn child_audit_failure_rolls_back_parent_and_identity_mutations(pool: PgPo
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(audit_count, 0, "parent receipt must roll back with failed child");
+    assert_eq!(
+        audit_count, 0,
+        "parent receipt must roll back with failed child"
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn computer_no_key_update_is_compatible_with_redeem_fk_key_share(pool: PgPool) {
-    let seed = seed_runner(&pool).await;
+    let computer_id = Uuid::new_v4();
+    let enrollment_code_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO computer (computer_id, status, display_name) VALUES ($1, 'active', 'fk-lock-test')")
+        .bind(computer_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO computer_enrollment_code (enrollment_code_id, computer_id, random_code_hash, created_by, expires_at) VALUES ($1, $2, $3, 'test', now() + interval '10 minutes')",
+    )
+    .bind(enrollment_code_id)
+    .bind(computer_id)
+    .bind([0x44u8; 32].as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
 
-    // Session A models the revoke serialization anchor.
+    // Session A models revoke's Computer serialization anchor.
     let mut revoke_session = pool.begin().await.unwrap();
     sqlx::query("SELECT computer_id FROM computer WHERE computer_id = $1 FOR NO KEY UPDATE")
-        .bind(seed.computer_id)
+        .bind(computer_id)
         .fetch_one(&mut *revoke_session)
         .await
         .unwrap();
 
-    // Session B follows redeem's lock order: code row first, then Runner INSERT.
+    // Session B follows redeem's order: enrollment-code row first, then Runner INSERT.
     let mut redeem_session = pool.begin().await.unwrap();
     sqlx::query("SET LOCAL lock_timeout = '500ms'")
         .execute(&mut *redeem_session)
@@ -367,29 +388,21 @@ async fn computer_no_key_update_is_compatible_with_redeem_fk_key_share(pool: PgP
     sqlx::query(
         "SELECT enrollment_code_id FROM computer_enrollment_code WHERE enrollment_code_id = $1 FOR UPDATE",
     )
-    .bind(seed.outstanding_codes[0])
+    .bind(enrollment_code_id)
     .fetch_one(&mut *redeem_session)
     .await
     .unwrap();
 
-    let insert_error = sqlx::query(
+    // With no active generation yet, this INSERT reaches the FK check. Its implicit
+    // FOR KEY SHARE must be compatible with Session A's FOR NO KEY UPDATE.
+    sqlx::query(
         "INSERT INTO runner (runner_id, computer_id, status, current_key_version, metadata) VALUES ($1, $2, 'active', 1, '{}'::jsonb)",
     )
     .bind(Uuid::new_v4())
-    .bind(seed.computer_id)
+    .bind(computer_id)
     .execute(&mut *redeem_session)
     .await
-    .expect_err("existing active Runner must win the unique constraint");
-    let database_error = insert_error.as_database_error().expect("database error");
-    assert_eq!(
-        database_error.code().as_deref(),
-        Some("23505"),
-        "FK KEY SHARE must not wait behind the revoke Computer lock; got {insert_error}"
-    );
-    assert_eq!(
-        database_error.constraint(),
-        Some("uq_runner_active_per_computer")
-    );
+    .expect("FK KEY SHARE must not wait behind Computer FOR NO KEY UPDATE");
 
     redeem_session.rollback().await.unwrap();
     revoke_session.commit().await.unwrap();
