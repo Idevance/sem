@@ -520,3 +520,201 @@ async fn computer_no_key_update_is_compatible_with_redeem_fk_key_share(pool: PgP
     redeem_session.rollback().await.unwrap();
     revoke_session.commit().await.unwrap();
 }
+
+
+async fn insert_redeemable_code(
+    pool: &PgPool,
+    computer_id: Uuid,
+    enrollment_code_id: Uuid,
+    random: [u8; 32],
+) {
+    let hash = Sha256::digest(random);
+    sqlx::query(
+        "INSERT INTO computer_enrollment_code (enrollment_code_id, computer_id, random_code_hash, created_by, expires_at) VALUES ($1, $2, $3, 'race-test-operator', now() + interval '10 minutes')",
+    )
+    .bind(enrollment_code_id)
+    .bind(computer_id)
+    .bind(hash.as_slice())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn redeem_command(computer_id: Uuid, random: [u8; 32]) -> RedeemCommand {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
+    RedeemCommand {
+        request_id: Uuid::new_v4(),
+        computer_id,
+        enrollment_code: format_enrollment_code(computer_id, &random),
+        public_key: key.verifying_key().to_bytes().to_vec(),
+        algorithm: "ed25519".into(),
+        runner_metadata: serde_json::json!({"runner_version":"redeem-revoke-race-test"}),
+        transport: "test".into(),
+    }
+}
+
+async fn attempt_redeem(
+    pool: &PgPool,
+    ports: &IdentityPorts,
+    cmd: RedeemCommand,
+) -> Result<sem_application::identity::RedeemOutcome, IdentityError> {
+    let mut tx = PgIdentityTx::begin(pool).await.unwrap();
+    let result = redeem(&mut tx, ports, cmd).await;
+    match &result {
+        Ok(_) => tx.commit().await.unwrap(),
+        Err(_) => tx.rollback().await,
+    }
+    result
+}
+
+/// Wait until another PostgreSQL backend is genuinely queued on an enrollment-code
+/// row lock. This avoids treating task start order as evidence of transaction order.
+async fn wait_for_enrollment_code_lock_wait(pool: &PgPool) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE '%computer_enrollment_code%FOR UPDATE%')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected a PostgreSQL backend to wait on an enrollment-code FOR UPDATE lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn revoke_waiting_on_redeem_code_lock_completes_without_deadlock(pool: PgPool) {
+    let seed = seed_runner(&pool).await;
+    let ports = test_ports(service_key());
+    let random = [0x61u8; 32];
+    // Sorts after the fixture's random IDs, so revoke reaches this row only after
+    // acquiring the other outstanding-code locks.
+    let code_id = Uuid::from_u128(u128::MAX);
+    insert_redeemable_code(&pool, seed.computer_id, code_id, random).await;
+
+    // Session A models redeem's first operation: lock the exact code row.
+    let mut redeem_session = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT enrollment_code_id FROM computer_enrollment_code WHERE enrollment_code_id = $1 FOR UPDATE",
+    )
+    .bind(code_id)
+    .fetch_one(&mut *redeem_session)
+    .await
+    .unwrap();
+
+    // Session B executes the real revoke use case. It obtains the Computer
+    // NO KEY UPDATE anchor and then queues behind Session A on the code row.
+    let revoke_pool = pool.clone();
+    let revoke_ports = ports.clone();
+    let revoke_command = command(seed.computer_id, seed.runner_id);
+    let revoke_task = tokio::spawn(async move {
+        attempt_revoke(&revoke_pool, &revoke_ports, revoke_command).await
+    });
+    wait_for_enrollment_code_lock_wait(&pool).await;
+
+    // Continue the redeem critical section up to Runner INSERT. The existing
+    // active generation makes the partial unique index reject the new generation;
+    // importantly, the FK/Computer lock mode does not introduce a deadlock edge.
+    let insert_error = sqlx::query(
+        "INSERT INTO runner (runner_id, computer_id, status, current_key_version, metadata) VALUES ($1, $2, 'active', 1, '{}'::jsonb)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(seed.computer_id)
+    .execute(&mut *redeem_session)
+    .await
+    .expect_err("an active Runner already occupies this Computer");
+    assert_eq!(
+        insert_error.as_database_error().and_then(|db| db.constraint()),
+        Some("uq_runner_active_per_computer")
+    );
+
+    // Rolling back Session A releases the code row. Session B must finish and
+    // commit its revoke, rather than surfacing 40P01/deadlock_detected.
+    redeem_session.rollback().await.unwrap();
+    let revoked = revoke_task
+        .await
+        .expect("revoke task must not panic")
+        .expect("revoke must complete after redeem releases the code row");
+    assert!(!revoked.replay);
+    assert_eq!(revoked.invalidated_enrollment_codes, 3);
+
+    let runner_status: String =
+        sqlx::query_scalar("SELECT status FROM runner WHERE runner_id = $1")
+            .bind(seed.runner_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(runner_status, "revoked");
+    let code_revoked: bool = sqlx::query_scalar(
+        "SELECT revoked_at IS NOT NULL FROM computer_enrollment_code WHERE enrollment_code_id = $1",
+    )
+    .bind(code_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(code_revoked);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn redeem_waiting_on_revoke_code_lock_observes_revoked_code(pool: PgPool) {
+    let seed = seed_runner(&pool).await;
+    let ports = test_ports(service_key());
+    let random = [0x62u8; 32];
+    let code_id = Uuid::new_v4();
+    insert_redeemable_code(&pool, seed.computer_id, code_id, random).await;
+
+    // Session A executes the real revoke use case but deliberately keeps its
+    // transaction open after all Computer/code/Runner/key/audit writes.
+    let mut revoke_tx = PgIdentityTx::begin(&pool).await.unwrap();
+    let revoked = revoke_runner(
+        &mut revoke_tx,
+        &ports,
+        command(seed.computer_id, seed.runner_id),
+    )
+    .await
+    .expect("revoke use case");
+    assert_eq!(revoked.invalidated_enrollment_codes, 3);
+
+    // Session B executes the real redeem use case and must queue on the code row.
+    let redeem_pool = pool.clone();
+    let redeem_ports = ports.clone();
+    let redeem_cmd = redeem_command(seed.computer_id, random);
+    let redeem_task = tokio::spawn(async move {
+        attempt_redeem(&redeem_pool, &redeem_ports, redeem_cmd).await
+    });
+    wait_for_enrollment_code_lock_wait(&pool).await;
+
+    revoke_tx.commit().await.unwrap();
+    let redeem_result = redeem_task
+        .await
+        .expect("redeem task must not panic");
+    assert_eq!(
+        redeem_result.expect_err("revoked enrollment code must not redeem"),
+        IdentityError::CodeRevoked
+    );
+
+    let active_runner_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM runner WHERE computer_id = $1 AND status = 'active'",
+    )
+    .bind(seed.computer_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(active_runner_count, 0);
+
+    let event_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM identity_audit_event WHERE computer_id = $1 AND action IN ('runner.revoked', 'enrollment.revoked')",
+    )
+    .bind(seed.computer_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(event_count, 4, "one parent plus three code-child receipts");
+}
