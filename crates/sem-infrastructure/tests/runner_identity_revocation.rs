@@ -270,12 +270,13 @@ async fn b_same_reenrollment_uses_new_runner_and_old_receipt_does_not_touch_new_
         (redeem_code_id, redeem_random),
         (still_outstanding_code_id, still_outstanding_random),
     ] {
+        let code_hash = Sha256::digest(random);
         sqlx::query(
             "INSERT INTO computer_enrollment_code (enrollment_code_id, computer_id, random_code_hash, created_by, expires_at) VALUES ($1, $2, $3, 'post-revoke-operator', now() + interval '10 minutes')",
         )
         .bind(code_id)
         .bind(seed.computer_id)
-        .bind(Sha256::digest(random).as_slice())
+        .bind(code_hash.as_slice())
         .execute(&pool)
         .await
         .unwrap();
