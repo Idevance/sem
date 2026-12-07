@@ -732,3 +732,321 @@ async fn open_data_session(
     assert_eq!(status, axum::http::StatusCode::CREATED, "session: {body}");
     body["session_id"].as_str().unwrap().to_owned()
 }
+
+// ---------------------------------------------------------------------------
+// R3-01：Claim×Release 行锁全局序——claim 先赢镜像场景（真 PostgreSQL）
+// ---------------------------------------------------------------------------
+
+/// 确定性锁屏障：等待某个后端事务被 `blocker_pid` 阻塞（以
+/// pg_stat_activity/pg_blocking_pids 的真实数据库状态为同步点，
+/// 不靠 sleep 猜测时序），返回被阻塞的 pid。
+async fn wait_for_blocked_by(pool: &PgPool, blocker_pid: i32, timeout: std::time::Duration) -> i32 {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let blocked: Option<i32> = sqlx::query_scalar(
+            "SELECT pid FROM pg_stat_activity \
+             WHERE pid <> pg_backend_pid() AND $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+        )
+        .bind(blocker_pid)
+        .fetch_optional(pool)
+        .await
+        .expect("pg_stat_activity query");
+        if let Some(pid) = blocked {
+            return pid;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no backend became blocked by pid {blocker_pid} within {timeout:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// R3-01 镜像场景（claim 先赢）：屏障事务 T2 先持有 delivery 行锁；claim
+/// 依修复后的锁序先锁 execution 行、再停泊在 delivery 行 UPDATE 上——此时
+/// 它持有 execution 行锁（NOWAIT 探针报 55P03 即运行时锁序判据；修复前的
+/// delivery→execution 顺序下 claim 会经 SKIP LOCKED 跳过被锁行直接返回，
+/// execution 行不会被锁住）。随后真实签名 release 进入，其第一条语句
+/// （execution FOR UPDATE）停泊在 claim 持有的 execution 行锁上，阻塞者
+/// 必为 claim 事务而非测试屏障事务。屏障提交后 claim 完成绑定与交付，
+/// release 按栅栏受理（bound、epoch 对齐），下一次 poll 恰一次拿到
+/// release 交接——全链无死锁，最终状态为合法串行化结果。
+#[sqlx::test(migrations = "../../migrations")]
+async fn release_blocks_on_claim_execution_lock_not_delivery(pool: PgPool) {
+    let pool1 = pool.clone();
+    let base = spawn_server(pool1).await;
+    let platform = client(&base);
+
+    // Runner 通道 router（与 claim_binds_execution_and_release_fencing_reaches_runner 同一形态）。
+    let service_key = runner_service_key();
+    let sem_public: VerifyingKey = service_key.signing().verifying_key();
+    let runner_app = {
+        use sem_application::identity_ports::IdentityPorts;
+        use sem_infrastructure::identity::crypto::{
+            Ed25519RunnerKeyVerifier, OsIdGenerator, OsRandomSource, ServiceKeySignerAdapter,
+            Sha256CodeHasher, SystemClock,
+        };
+        use sem_infrastructure::identity::{CanonicalAuthority, ChannelMode, RunnerChannelState};
+        let ports = IdentityPorts {
+            clock: std::sync::Arc::new(SystemClock),
+            ids: std::sync::Arc::new(OsIdGenerator),
+            random: std::sync::Arc::new(OsRandomSource),
+            hasher: std::sync::Arc::new(Sha256CodeHasher),
+            verifier: std::sync::Arc::new(Ed25519RunnerKeyVerifier),
+            signer: std::sync::Arc::new(ServiceKeySignerAdapter::new(service_key)),
+        };
+        let state = RunnerChannelState {
+            mode: ChannelMode::InternalHttp,
+            trusted_ingress_token: Some(RUNNER_INGRESS_TOKEN.into()),
+            authority: Some(CanonicalAuthority::parse(RUNNER_AUTHORITY).unwrap()),
+            ports: std::sync::Arc::new(ports),
+            pool: pool.clone(),
+            dispatch: Default::default(),
+        };
+        sem_infrastructure::identity::router(std::sync::Arc::new(state))
+    };
+
+    // 真实 enroll（issue_enrollment + redeem）拿 runner 身份。
+    use sem_application::identity::{issue_enrollment, IssueEnrollmentCommand};
+    use sem_infrastructure::identity::store::PgIdentityTx;
+    struct AdminNoopSigner;
+    impl sem_application::identity_ports::ServiceKeySigner for AdminNoopSigner {
+        fn key_id(&self) -> &str {
+            "admin-unused"
+        }
+        fn sign(&self, _: &[u8]) -> Result<[u8; 64], sem_domain::IdentityError> {
+            Err(sem_domain::IdentityError::SignatureInvalid)
+        }
+    }
+    struct AdminNoopVerifier;
+    impl sem_application::identity_ports::RunnerKeyVerifier for AdminNoopVerifier {
+        fn verify(
+            &self,
+            _: &[u8; 32],
+            _: &[u8],
+            _: &[u8; 64],
+        ) -> Result<(), sem_domain::IdentityError> {
+            Err(sem_domain::IdentityError::SignatureInvalid)
+        }
+    }
+    let admin_ports = sem_application::identity_ports::IdentityPorts {
+        clock: std::sync::Arc::new(sem_infrastructure::identity::crypto::SystemClock),
+        ids: std::sync::Arc::new(sem_infrastructure::identity::crypto::OsIdGenerator),
+        random: std::sync::Arc::new(sem_infrastructure::identity::crypto::OsRandomSource),
+        hasher: std::sync::Arc::new(sem_infrastructure::identity::crypto::Sha256CodeHasher),
+        verifier: std::sync::Arc::new(AdminNoopVerifier),
+        signer: std::sync::Arc::new(AdminNoopSigner),
+    };
+    let runner_key = SigningKey::from_bytes(&[60u8; 32]);
+    let issued = {
+        let mut tx = PgIdentityTx::begin(&pool).await.unwrap();
+        let issued = issue_enrollment(
+            &mut tx,
+            &admin_ports,
+            IssueEnrollmentCommand {
+                display_name: "lock-order-it".into(),
+                operator: "test".into(),
+                ttl_seconds: None,
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        issued
+    };
+    let public_key = STANDARD.encode(runner_key.verifying_key().to_bytes());
+    let (status, body) = runner_post(
+        &runner_app,
+        "/internal/runner/v1/enrollments/redeem",
+        runner_envelope(
+            "runner.enrollment.redeem",
+            json!({
+                "computer_id": issued.computer_id,
+                "enrollment_code": issued.code,
+                "public_key": public_key,
+                "algorithm": "ed25519",
+            }),
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "redeem: {body}");
+    let computer_id: uuid::Uuid = body["computer_id"].as_str().unwrap().parse().unwrap();
+    let runner_id: uuid::Uuid = body["runner_id"].as_str().unwrap().parse().unwrap();
+    let session_id = open_data_session(&runner_app, &sem_public, &runner_key, computer_id).await;
+    let (status, body) = runner_post(
+        &runner_app,
+        "/internal/runner/v1/data/heartbeats",
+        runner_envelope(
+            "runner.data.heartbeat",
+            json!({
+                "supervisor_state": "healthy",
+                "accepting_work": true,
+                "draining": false,
+                "active_execution_count": 0,
+            }),
+        ),
+        Some(&session_id),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "heartbeat: {body}");
+    let (status, body) = runner_post(
+        &runner_app,
+        "/internal/runner/v1/data/resource-reports",
+        runner_envelope(
+            "runner.data.resource_report",
+            json!({"sampled_at": 1u64, "cpu": {"logical_cores": {"value": 4}}}),
+        ),
+        Some(&session_id),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "report: {body}");
+
+    // 平台受理 + queued 投递。
+    let execution_id = uuid::Uuid::new_v4();
+    platform
+        .submit_execution(submit_request(execution_id, uuid::Uuid::new_v4()))
+        .await
+        .expect("submit");
+    let delivery_id = seed_queued_delivery(&pool, execution_id, runner_id, computer_id).await;
+
+    // T2：持有 delivery 行锁。
+    let mut t2 = pool.begin().await.unwrap();
+    let barrier_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *t2)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1 FROM execution_delivery WHERE delivery_id = $1 FOR UPDATE")
+        .bind(delivery_id)
+        .execute(&mut *t2)
+        .await
+        .unwrap();
+
+    // 并发 claim：停泊在 delivery 行 UPDATE 上（已持 execution 行锁）。
+    let claim_task = tokio::spawn({
+        let runner_app = runner_app.clone();
+        let session_id = session_id.clone();
+        async move {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                runner_post(
+                    &runner_app,
+                    "/internal/runner/v1/data/executions/poll",
+                    runner_envelope("runner.data.execution_poll", json!({"wait_ms": 0})),
+                    Some(&session_id),
+                ),
+            )
+            .await
+            .expect("claim completes within timeout")
+        }
+    });
+    let claim_pid =
+        wait_for_blocked_by(&pool, barrier_pid, std::time::Duration::from_secs(10)).await;
+
+    // 锁序探针：execution 行此刻必被停泊中的 claim 持有（55P03）。
+    let probe_err =
+        sqlx::query("SELECT 1 FROM execution WHERE execution_id = $1 FOR UPDATE NOWAIT")
+            .bind(execution_id)
+            .fetch_optional(&pool)
+            .await
+            .expect_err("execution row must be locked by the parked claim (fixed order)");
+    assert_eq!(
+        probe_err.as_database_error().unwrap().code().as_deref(),
+        Some("55P03")
+    );
+
+    // 并发 release（真签名通道）：首条语句停泊在 claim 的 execution 行锁上。
+    let release_task = tokio::spawn(async move {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            platform.request_release(ReleaseExecutionRequest {
+                request_id: uuid::Uuid::new_v4(),
+                message_id: uuid::Uuid::new_v4(),
+                correlation_id: None,
+                payload: ExecutionReleaseRequest::Bound(BoundReleaseRequest {
+                    execution_id,
+                    release_id: uuid::Uuid::new_v4(),
+                    expected_binding: ExpectedBindingBound::Bound { binding_epoch: 1 },
+                    stop_policy: StopPolicy {
+                        mode: StopPolicyMode::GracefulThenForce,
+                        grace_period_seconds: 5,
+                    },
+                }),
+            }),
+        )
+        .await
+        .expect("release completes within timeout")
+    });
+    let release_pid =
+        wait_for_blocked_by(&pool, claim_pid, std::time::Duration::from_secs(10)).await;
+    // release 的阻塞者必是 claim（而非 delivery 行屏障）——execution 锁先于 delivery 锁。
+    let blockers: Vec<i32> = sqlx::query_scalar("SELECT pg_blocking_pids($1)")
+        .bind(release_pid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        blockers.contains(&claim_pid),
+        "release must queue behind the claim's execution lock, got {blockers:?}"
+    );
+    assert!(
+        !blockers.contains(&barrier_pid),
+        "release must not queue behind the delivery-row barrier, got {blockers:?}"
+    );
+
+    // 屏障放行：claim 完成绑定 + 交付；release 被栅栏受理。
+    t2.commit().await.unwrap();
+    let (status, poll) = claim_task.await.expect("join");
+    assert_eq!(status, axum::http::StatusCode::OK, "{poll}");
+    assert_eq!(poll["deliveries"].as_array().unwrap().len(), 1, "{poll}");
+
+    let release = release_task
+        .await
+        .expect("join")
+        .expect("bound release accepted");
+    assert_eq!(release.acceptance, Acceptance::Accepted);
+    assert_eq!(
+        release.release_disposition,
+        ReleaseDisposition::BoundReleaseAccepted
+    );
+
+    // 有效串行化结果：绑定、delivered、release_requested 并存且一致。
+    let (bound,): (Option<i64>,) =
+        sqlx::query_as("SELECT binding_epoch FROM execution WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(bound, Some(1));
+    let (state, requested): (String, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
+        "SELECT state, release_requested_at FROM execution_delivery WHERE delivery_id = $1",
+    )
+    .bind(delivery_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "delivered");
+    assert!(requested.is_some());
+
+    // 下一次 poll 恰一次拿到 release 交接（binding epoch 一致，delivery 打交接标）。
+    let (status, body) = runner_post(
+        &runner_app,
+        "/internal/runner/v1/data/executions/poll",
+        runner_envelope("runner.data.execution_poll", json!({"wait_ms": 0})),
+        Some(&session_id),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["deliveries"].as_array().unwrap().len(), 0, "{body}");
+    let releases = body["releases"].as_array().unwrap();
+    assert_eq!(releases.len(), 1, "{body}");
+    assert_eq!(releases[0]["binding_epoch"], json!(1));
+    let (handed,): (Option<chrono::DateTime<chrono::Utc>>,) = sqlx::query_as(
+        "SELECT release_delivered_at FROM execution_delivery WHERE delivery_id = $1",
+    )
+    .bind(delivery_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(handed.is_some(), "handover must stamp release_delivered_at");
+}

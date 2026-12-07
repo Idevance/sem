@@ -2174,3 +2174,340 @@ async fn resource_report_field_validation_and_retention(pool: PgPool) {
     assert_eq!(remaining[0].0.to_string(), second_id);
     assert_ne!(first_id, second_id);
 }
+
+// ---------------------------------------------------------------------------
+// R3-01/R3-02 并发正确性：确定性锁序 / 串行化验证（真 PostgreSQL）
+// ---------------------------------------------------------------------------
+
+/// 确定性锁屏障：等待某个后端事务被 `blocker_pid` 阻塞（以
+/// pg_stat_activity/pg_blocking_pids 的真实数据库状态为同步点，
+/// 不靠 sleep 猜测时序），返回被阻塞的 pid。
+async fn wait_for_blocked_by(pool: &PgPool, blocker_pid: i32, timeout: Duration) -> i32 {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let blocked: Option<i32> = sqlx::query_scalar(
+            "SELECT pid FROM pg_stat_activity \
+             WHERE pid <> pg_backend_pid() AND $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+        )
+        .bind(blocker_pid)
+        .fetch_optional(pool)
+        .await
+        .expect("pg_stat_activity query");
+        if let Some(pid) = blocked {
+            return pid;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no backend became blocked by pid {blocker_pid} within {timeout:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// R3-01：Claim/Release 行锁全局序（execution → execution_delivery）。
+/// 确定性构造原死锁窗口：屏障事务 T1 先持有 execution 行锁
+/// （request_release 事务的第一把锁），再放 claim 进入。断言：
+/// 1. claim 事务停在 execution 行锁上（pg_blocking_pids 同步到 DB 状态）；
+/// 2. 停泊点 claim 不持有 delivery 行锁——NOWAIT 探针立即成功（修复前的
+///    delivery→execution 顺序中，delivery 行此刻已被 claim 持有，探针必报
+///    55P03；本探针即运行时锁序判据）；
+/// 3. T1 随后执行与 request_release 完全相同的语句序列并提交，双方均不
+///    死锁（修复前的顺序里，该提交与停在 execution 行锁上的 claim 构成环，
+///    一方必收 40P01 deadlock_detected）；
+/// 4. 最终状态是「release 先赢、claim 被栅栏」的合法串行化结果。
+#[sqlx::test(migrations = "../../migrations")]
+async fn claim_parks_on_execution_lock_without_holding_delivery_lock(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let app = runner_router(pool.clone(), sem_key.clone());
+    let ports = test_ports(sem_key);
+    let runner_key = SigningKey::from_bytes(&[61u8; 32]);
+    let (computer_id, runner_id) = enroll(&app, &pool, &ports, &runner_key).await;
+    let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
+    heartbeat(&app, &session_id).await;
+    report_resources(&app, &session_id).await;
+    let (execution_id, delivery_id) = seed_delivery(&pool, runner_id, computer_id, "queued").await;
+
+    // T1：持有 execution 行锁（release 事务的首锁），停在交付写之前。
+    let mut t1 = pool.begin().await.unwrap();
+    let barrier_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *t1)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1 FROM execution WHERE execution_id = $1 FOR UPDATE")
+        .bind(execution_id)
+        .execute(&mut *t1)
+        .await
+        .unwrap();
+
+    // 并发 claim：应停泊在 execution 行锁上。
+    let claim_task = tokio::spawn({
+        let app = app.clone();
+        let session_id = session_id.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(30), poll_once(&app, &session_id, 0)).await
+        }
+    });
+
+    // 确定性屏障：claim 已被 T1 阻塞（即停泊于 execution 行锁）。
+    wait_for_blocked_by(&pool, barrier_pid, Duration::from_secs(10)).await;
+
+    // 锁序探针：delivery 行 NOWAIT 必须立即可锁 ⇒ claim 在等 execution 行锁
+    // 时不持有任何 delivery 行锁（55P03 即旧 delivery→execution 顺序）。
+    let probe =
+        sqlx::query("SELECT 1 FROM execution_delivery WHERE delivery_id = $1 FOR UPDATE NOWAIT")
+            .bind(delivery_id)
+            .fetch_optional(&pool)
+            .await;
+    assert!(
+        probe.is_ok(),
+        "claim parked on the execution lock must not hold the delivery row lock (55P03 = old inverted order)"
+    );
+
+    // T1 执行与 request_release 相同的语句序列（unbound release 路径）并提交。
+    let release_row_id = Uuid::new_v4();
+    sqlx::query(
+        "UPDATE execution_delivery SET state = 'retracted' \
+         WHERE execution_id = $1 AND release_requested_at IS NULL AND state = 'queued'",
+    )
+    .bind(execution_id)
+    .execute(&mut *t1)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE execution_delivery SET release_requested_at = now() \
+         WHERE execution_id = $1 AND release_requested_at IS NULL \
+         AND state IN ('delivered', 'receipt_accepted')",
+    )
+    .bind(execution_id)
+    .execute(&mut *t1)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO release_log (release_id, execution_id, disposition) \
+         VALUES ($1, $2, 'unbound_release_fenced')",
+    )
+    .bind(release_row_id)
+    .bind(execution_id)
+    .execute(&mut *t1)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE execution SET release_id = $1, infrastructure_state = 'release_requested', \
+         observed_at = now(), version = version + 1 WHERE execution_id = $2",
+    )
+    .bind(release_row_id)
+    .bind(execution_id)
+    .execute(&mut *t1)
+    .await
+    .unwrap();
+    t1.commit()
+        .await
+        .expect("release-side barrier commit must not deadlock");
+
+    // claim 正常完成（无 40P01/500）：release 先赢，claim 被栅栏，空结果。
+    let (status, poll) = claim_task
+        .await
+        .unwrap()
+        .expect("claim completes within timeout");
+    assert_eq!(status, StatusCode::OK, "{poll}");
+    assert_eq!(poll["deliveries"].as_array().unwrap().len(), 0, "{poll}");
+    assert_eq!(poll["releases"].as_array().unwrap().len(), 0, "{poll}");
+
+    // 最终状态 = 合法串行化结果：投递终结为 retracted，execution 释放且未绑定。
+    let delivery_state: String =
+        sqlx::query_scalar("SELECT state FROM execution_delivery WHERE delivery_id = $1")
+            .bind(delivery_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(delivery_state, "retracted");
+    let (infra_state, binding_epoch): (String, Option<i64>) = sqlx::query_as(
+        "SELECT infrastructure_state, binding_epoch FROM execution WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(infra_state, "release_requested");
+    assert_eq!(binding_epoch, None, "lost claim must not leave a binding");
+    let release_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM release_log WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(release_rows, 1);
+}
+
+/// R3-02 测试 A：同一 Runner 并发上报（keep-last-1，V1 默认 retention）。
+/// 每个上报事务在 INSERT 之前取 Runner 行锁并持有到 prune + COMMIT：并发
+/// 事务在锁上串行化，任一事务 prune 时都能看到此前全部已提交历史。最终
+/// 保留行数确定为 1，且无孤儿或部分提交。（修复前的顺序下，并发事务可能
+/// 互相看不到对方的 INSERT，合计保留 > N 行——本测试即该竞态的回归护栏。）
+#[sqlx::test(migrations = "../../migrations")]
+async fn concurrent_resource_reports_keep_last_n(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let app = runner_router(pool.clone(), sem_key.clone());
+    let ports = test_ports(sem_key);
+    let runner_key = SigningKey::from_bytes(&[62u8; 32]);
+    let (computer_id, _runner_id) = enroll(&app, &pool, &ports, &runner_key).await;
+    let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
+
+    // 8 个并发上报，payload 以 logical_cores 取值区分（0..8）。
+    let mut handles = Vec::new();
+    for i in 0..8u32 {
+        handles.push(tokio::spawn({
+            let app = app.clone();
+            let session_id = session_id.clone();
+            async move {
+                let headers = session_header(&session_id);
+                let payload = json!({
+                    "sampled_at": 1_800_000_000u64 + i as u64,
+                    "cpu": {"logical_cores": {"value": i}},
+                });
+                tokio::time::timeout(
+                    Duration::from_secs(30),
+                    post_json_with_headers(
+                        &app,
+                        "/internal/runner/v1/data/resource-reports",
+                        envelope("runner.data.resource_report", payload),
+                        &headers,
+                    ),
+                )
+                .await
+                .expect("report completes within timeout")
+            }
+        }));
+    }
+    for handle in handles {
+        let (status, body) = handle.await.expect("join");
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    // 全部事务提交后：恰好保留 1 行（串行化下的最后一个 prune 收敛到 N）。
+    let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM runner_resource_report")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1, "keep-last-1 under concurrent same-runner reports");
+    // 无孤儿/部分提交：唯一保留行的 payload 必属已提交集合。
+    let (payload,): (Value,) = sqlx::query_as("SELECT payload FROM runner_resource_report")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let cores = payload["cpu"]["logical_cores"]["value"]
+        .as_i64()
+        .expect("payload shape");
+    assert!(
+        (0..8).contains(&cores),
+        "survivor must be one of the submitted reports, got {payload}"
+    );
+}
+
+/// R3-02 测试 B：不同 Runner 相互隔离、不被全局锁串行化。屏障事务 T_A
+/// 持有 Runner A 的行锁（其上报停泊在该行锁上），此时 Runner B 的上报
+/// 独立完成——若存在全局串行化锁，B 必然被 A 的未决事务阻塞，本断言即
+/// 无全局串行化的运行时证明；屏障提交后 A 的上报完成，两侧各自按
+/// keep-last-1 保留自己的最新报告（状态互不影响）。
+#[sqlx::test(migrations = "../../migrations")]
+async fn resource_reports_are_isolated_across_runners(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let app = runner_router(pool.clone(), sem_key.clone());
+    let ports = test_ports(sem_key);
+    let runner_key_a = SigningKey::from_bytes(&[71u8; 32]);
+    let runner_key_b = SigningKey::from_bytes(&[72u8; 32]);
+    let (computer_a, runner_a) = enroll(&app, &pool, &ports, &runner_key_a).await;
+    let (computer_b, runner_b) = enroll(&app, &pool, &ports, &runner_key_b).await;
+    let session_a = open_session(&app, &sem_public, &runner_key_a, computer_a).await;
+    let session_b = open_session(&app, &sem_public, &runner_key_b, computer_b).await;
+
+    // 双方各有一份基线报告。
+    let (status, body) = report_resources_payload(&app, &session_a, 1, 1_800_000_000).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = report_resources_payload(&app, &session_b, 2, 1_800_000_000).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // T_A：持有 Runner A 的行锁，使 A 的下一份上报停泊其上。
+    let mut t_a = pool.begin().await.unwrap();
+    let barrier_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *t_a)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1 FROM runner WHERE runner_id = $1 FOR UPDATE")
+        .bind(runner_a)
+        .execute(&mut *t_a)
+        .await
+        .unwrap();
+
+    let task_a = tokio::spawn({
+        let app = app.clone();
+        let session_a = session_a.clone();
+        async move {
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                report_resources_payload(&app, &session_a, 11, 1_800_000_200),
+            )
+            .await
+            .expect("report A completes within timeout")
+        }
+    });
+    // 确定性屏障：A 的上报事务已停在 Runner A 行锁上。
+    wait_for_blocked_by(&pool, barrier_pid, Duration::from_secs(10)).await;
+
+    // B 的上报在 A 停泊期间独立完成：无全局串行化锁。
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(10),
+        report_resources_payload(&app, &session_b, 22, 1_800_000_300),
+    )
+    .await
+    .expect("report B must not be serialized behind A's parked transaction");
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // 屏障放行，A 的上报完成。
+    t_a.commit().await.unwrap();
+    let (status, body) = task_a.await.expect("join");
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // 各自保留自己的最新一份，互不影响。
+    let a_sampled: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT sampled_at FROM runner_resource_report WHERE runner_id = $1")
+            .bind(runner_a)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let b_sampled: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT sampled_at FROM runner_resource_report WHERE runner_id = $1")
+            .bind(runner_b)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let epoch = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    assert_eq!(a_sampled, epoch + chrono::Duration::seconds(200));
+    assert_eq!(b_sampled, epoch + chrono::Duration::seconds(300));
+}
+
+/// 带 marker 的资源上报（sampled_at 作为可读标记；cpu.logical_cores 区分 Runner）。
+async fn report_resources_payload(
+    app: &axum::Router,
+    session_id: &str,
+    cores: i64,
+    sampled_at: u64,
+) -> (StatusCode, Value) {
+    let headers = session_header(session_id);
+    post_json_with_headers(
+        app,
+        "/internal/runner/v1/data/resource-reports",
+        envelope(
+            "runner.data.resource_report",
+            json!({
+                "sampled_at": sampled_at,
+                "cpu": {"logical_cores": {"value": cores}},
+            }),
+        ),
+        &headers,
+    )
+    .await
+}

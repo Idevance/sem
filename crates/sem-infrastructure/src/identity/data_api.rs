@@ -662,6 +662,31 @@ async fn resource_report_endpoint(
         Ok(tx) => tx,
         Err(_) => return storage_failed(),
     };
+    // R3-02（keep-last-N 并发裁剪竞态）：同一 Runner 的并发上报各自事务内
+    // INSERT，互见不到对方未提交行，并发 prune 可能合计保留 > N 行。以
+    // Runner 行锁（FOR UPDATE）把同一 Runner 的「INSERT + prune + COMMIT」
+    // 串行化为一个临界区：锁在 INSERT 之前取得并持有到事务结束，prune 在
+    // 锁内看到全部已提交历史；不同 Runner 锁不同行，互不串行化（无全局
+    // 锁）。Runner 行是既有行锁事务（轮换/认证/恢复）的首锁，本锁位与之一
+    // 致，不引入锁顺序反转；报告行仅由本事务写入/删除，无其他锁竞争者。
+    let runner_locked =
+        sqlx::query_scalar::<_, i32>("SELECT 1 FROM runner WHERE runner_id = $1 FOR UPDATE")
+            .bind(session.runner_id)
+            .fetch_optional(&mut *tx)
+            .await;
+    match runner_locked {
+        Ok(Some(_)) => {}
+        Err(error) => {
+            tracing::error!(error = %error, "resource report runner lock failed");
+            tx.rollback().await.ok();
+            return storage_failed();
+        }
+        Ok(None) => {
+            // session FK 保证 Runner 存在；未命中为防御性 fail-closed。
+            tx.rollback().await.ok();
+            return storage_failed();
+        }
+    }
     let insert = sqlx::query(
         "INSERT INTO runner_resource_report \
          (resource_report_id, runner_id, sampled_at, payload) VALUES ($1, $2, $3, $4)",
@@ -837,7 +862,7 @@ enum ClaimOutcome {
     SessionInvalid(Response),
 }
 
-/// 单次 claim 事务（R2-01/R2-02）：
+/// 单次 claim 事务（R2-01/R2-02/R3-01）：
 /// 1. 事务内重验 session/runner/key（FOR SHARE 与撤销/轮换事务串行化），
 ///    失效 → SessionInvalid（长轮询立即终止，错误与入口中间件同码）；
 /// 2. 完整 §12 资格谓词下沉（心跳 healthy 带 + admission + supervisor 门禁 +
@@ -845,7 +870,11 @@ enum ClaimOutcome {
 ///    execution），delivery queued → delivered 恰一次；
 /// 3. 同事务填充 execution 绑定（§8.1 首绑即赢）；
 /// 4. release 交接（release_delivered_at 原子置位）不受资格谓词约束——
-///    draining 的 runner 也必须被告知停止（§4.1：资格只影响新派发）。
+///    draining 的 runner 也必须被告知停止（§4.1：资格只影响新派发）；
+/// 5. 行锁全局序（R3-01）：凡同时触及 execution 与 execution_delivery 行的
+///    事务一律先取 execution 行锁、再取 delivery 行锁，与 request_release
+///    同序——消除「claim 持 delivery 行锁等 execution 行锁 × release 持
+///    execution 行锁等 delivery 行锁」的死锁环。
 async fn claim_once(
     state: &RunnerChannelState,
     session: &VerifiedDataSession,
@@ -922,10 +951,22 @@ async fn claim_once(
     // 见 docs/reviews/SEM_SECURITY_REVIEW.md R2-02）。release 交接不受此谓词
     // 约束；未解决 uncertain 绑定冻结该 runner 的新派发（§4.1：绝不自动
     // 重派发，解除只能经 operator reconciliation）。
+    //
+    // R3-01 锁序纪律：claim 不再用 FOR UPDATE SKIP LOCKED 直接锁 delivery 行
+    // （旧 delivery→execution 与 release 的 execution→delivery 相反，构成死锁
+    // 环），改为三步：
+    //   ① 快照读（无行锁）选最旧 queued 候选；
+    //   ② 先锁 execution 行——锁下重验 binding_epoch IS NULL（并发 claim 若
+    //      已绑定，必先持有同一行锁，串行化是确定的；锁等待方不再持有任何
+    //      delivery 行锁，死锁环无法闭合）；
+    //   ③ 持锁后 UPDATE delivery 行并重跑完整资格谓词（心跳/资源/uncertain/
+    //      状态在快照与加锁之间可能变化，以 UPDATE 时点谓词为准）。0 行 =
+    //      候选已输（被并发领走/被 release 终结/资格不再成立），放弃本拍——
+    //      长轮询下一拍重试；不降低隔离级别、不吞 deadlock 错误、不做盲目重试。
     let liveness_floor = chrono::Utc::now() - chrono::Duration::seconds(policy.liveness_seconds);
     let resource_floor =
         chrono::Utc::now() - chrono::Duration::seconds(policy.resource_ttl_seconds);
-    let delivery = sqlx::query_as::<
+    let candidate = sqlx::query_as::<
         _,
         (
             Uuid,
@@ -938,8 +979,9 @@ async fn claim_once(
             chrono::DateTime<chrono::Utc>,
         ),
     >(
-        "UPDATE execution_delivery SET state = 'delivered', delivered_at = now() \
-         WHERE delivery_id = (SELECT d.delivery_id FROM execution_delivery d \
+        "SELECT d.delivery_id, d.execution_id, d.binding_epoch, d.harness_profile, \
+         d.prompt_content_type, d.prompt_body, d.correlation_id, d.created_at \
+         FROM execution_delivery d \
          JOIN runner_heartbeat_state h ON h.runner_id = d.runner_id \
          WHERE d.runner_id = $1 AND d.state = 'queued' \
          AND d.release_requested_at IS NULL \
@@ -962,9 +1004,7 @@ async fn claim_once(
                      AND res.observation_type IN ('started', 'exited') \
                      AND (res.received_at, res.observation_id) \
                          > (u.received_at, u.observation_id))) \
-         ORDER BY d.created_at LIMIT 1 FOR UPDATE SKIP LOCKED) \
-         RETURNING delivery_id, execution_id, binding_epoch, harness_profile, \
-         prompt_content_type, prompt_body, correlation_id, created_at",
+         ORDER BY d.created_at LIMIT 1",
     )
     .bind(session.runner_id)
     .bind(liveness_floor)
@@ -972,52 +1012,123 @@ async fn claim_once(
     .bind(policy.prompt_max_bytes)
     .fetch_optional(&mut *tx)
     .await?;
-    // R2-01：claim 同事务填充 execution 绑定（§8.1 首绑即赢；V1 无 rebind，
-    // 谓词已保证 execution 未绑定，此处 UPDATE 必命中且恰一次）。
-    if let Some((_, execution_id, binding_epoch, ..)) = &delivery {
-        let bound = sqlx::query(
-            "UPDATE execution SET runner_id = $1, binding_epoch = $2, \
-             observed_at = now(), version = version + 1 \
-             WHERE execution_id = $3 AND binding_epoch IS NULL",
+    let mut delivery = None;
+    if let Some((delivery_id, execution_id, binding_epoch, ..)) = &candidate {
+        // ② execution 行锁先行（R3-01 全局序），锁下重验未绑定。
+        let unbound = sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM execution \
+             WHERE execution_id = $1 AND binding_epoch IS NULL \
+             FOR UPDATE",
         )
-        .bind(session.runner_id)
-        .bind(*binding_epoch)
         .bind(execution_id)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-        if bound.rows_affected() != 1 {
-            // 并发绑定竞争（理论不可达：谓词排他 + 行锁串行）：回滚整拍。
-            tx.rollback().await.ok();
-            return Ok(ClaimOutcome::Idle);
+        // ③ 持 execution 行锁后领 delivery 行，重跑完整资格谓词。
+        if unbound.is_some() {
+            let claimed = sqlx::query(
+                "UPDATE execution_delivery SET state = 'delivered', delivered_at = now() \
+                 WHERE delivery_id = $1 AND state = 'queued' \
+                 AND release_requested_at IS NULL \
+                 AND EXISTS (SELECT 1 FROM runner_heartbeat_state h \
+                     WHERE h.runner_id = execution_delivery.runner_id \
+                     AND h.accepting_work AND NOT h.draining \
+                     AND h.last_beat_at > $2 \
+                     AND h.supervisor_state IN ('healthy', 'degraded')) \
+                 AND EXISTS (SELECT 1 FROM runner_resource_report rr \
+                     WHERE rr.runner_id = execution_delivery.runner_id \
+                       AND rr.received_at > $3) \
+                 AND octet_length(execution_delivery.prompt_body) <= $4 \
+                 AND NOT EXISTS ( \
+                     SELECT 1 FROM execution_delivery ad \
+                     JOIN execution_observation u \
+                         ON u.delivery_id = ad.delivery_id AND u.observation_type = 'uncertain' \
+                     WHERE ad.runner_id = execution_delivery.runner_id \
+                       AND ad.state IN ('delivered', 'receipt_accepted') \
+                       AND NOT EXISTS (SELECT 1 FROM execution_observation res \
+                           WHERE res.delivery_id = ad.delivery_id \
+                             AND res.observation_type IN ('started', 'exited') \
+                             AND (res.received_at, res.observation_id) \
+                                 > (u.received_at, u.observation_id)))",
+            )
+            .bind(delivery_id)
+            .bind(liveness_floor)
+            .bind(resource_floor)
+            .bind(policy.prompt_max_bytes)
+            .execute(&mut *tx)
+            .await?;
+            if claimed.rows_affected() == 1 {
+                // R2-01：claim 同事务填充 execution 绑定（§8.1 首绑即赢；V1 无
+                // rebind；execution 行已由本事务持有行锁，binding_epoch 无法并发
+                // 变化，此 UPDATE 必命中恰一次；谓词仅兜底异常）。
+                let bound = sqlx::query(
+                    "UPDATE execution SET runner_id = $1, binding_epoch = $2, \
+                     observed_at = now(), version = version + 1 \
+                     WHERE execution_id = $3 AND binding_epoch IS NULL",
+                )
+                .bind(session.runner_id)
+                .bind(*binding_epoch)
+                .bind(execution_id)
+                .execute(&mut *tx)
+                .await?;
+                if bound.rows_affected() != 1 {
+                    // 并发绑定竞争（理论不可达：行锁串行）：回滚整拍。
+                    tx.rollback().await.ok();
+                    return Ok(ClaimOutcome::Idle);
+                }
+                delivery = candidate.clone();
+            }
         }
     }
-    let releases = sqlx::query_as::<_, (Uuid, i64)>(
-        "UPDATE execution_delivery SET release_delivered_at = now() \
-         WHERE delivery_id = (SELECT delivery_id FROM execution_delivery \
+    // release 交接（§4.1：release 交接不受资格谓词约束——draining 的 runner
+    // 也必须被告知停止）。同一 R3-01 锁序：① 快照读选最旧 release-pending
+    // 投递；② 先锁其 execution 行；③ 再 UPDATE delivery 行并重验 pending
+    // 谓词（同一 Runner 的并发拍可能已交接，输家本拍不取、下一拍取下一
+    // 候选——恰一次交接仍由 release_delivered_at 谓词保证）。
+    let handover = sqlx::query_as::<_, (Uuid, Uuid)>(
+        "SELECT delivery_id, execution_id FROM execution_delivery \
          WHERE runner_id = $1 AND state IN ('delivered', 'receipt_accepted') \
          AND release_requested_at IS NOT NULL AND release_delivered_at IS NULL \
-         ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED) \
-         RETURNING execution_id, binding_epoch",
+         ORDER BY created_at LIMIT 1",
     )
     .bind(session.runner_id)
     .fetch_optional(&mut *tx)
     .await?;
-    // release_id 在 release_log 中；delivery 行未存——join 取回。
-    let offers = if let Some((execution_id, binding_epoch)) = releases {
-        let release_id: Uuid = sqlx::query_scalar(
-            "SELECT release_id FROM release_log WHERE execution_id = $1 ORDER BY accepted_at DESC LIMIT 1",
+    let mut offers = Vec::new();
+    if let Some((delivery_id, execution_id)) = handover {
+        let locked = sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM execution WHERE execution_id = $1 FOR UPDATE",
         )
         .bind(execution_id)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-        vec![ReleaseOffer {
-            execution_id,
-            binding_epoch: binding_epoch as u64,
-            release_id,
-        }]
-    } else {
-        vec![]
-    };
+        let handed = if locked.is_some() {
+            sqlx::query_as::<_, (Uuid, i64)>(
+                "UPDATE execution_delivery SET release_delivered_at = now() \
+                 WHERE delivery_id = $1 AND state IN ('delivered', 'receipt_accepted') \
+                 AND release_requested_at IS NOT NULL AND release_delivered_at IS NULL \
+                 RETURNING execution_id, binding_epoch",
+            )
+            .bind(delivery_id)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            None
+        };
+        // release_id 在 release_log 中；delivery 行未存——join 取回。
+        if let Some((execution_id, binding_epoch)) = handed {
+            let release_id: Uuid = sqlx::query_scalar(
+                "SELECT release_id FROM release_log WHERE execution_id = $1 ORDER BY accepted_at DESC LIMIT 1",
+            )
+            .bind(execution_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            offers.push(ReleaseOffer {
+                execution_id,
+                binding_epoch: binding_epoch as u64,
+                release_id,
+            });
+        }
+    }
     let deliveries: Vec<rd::DeliveryOffer> = delivery
         .map(
             |(
