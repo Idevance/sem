@@ -407,7 +407,7 @@ pub async fn revoke_runner(
 
     let quiesce_observation = match runner.last_authenticated_at {
         None => "never_authenticated",
-        Some(last) if (now - last).num_seconds() < RECOVERY_QUIESCE_SECONDS => {
+        Some(last) if (now - last).num_seconds() < RUNNER_ACTIVITY_OBSERVATION_SECONDS => {
             "recently_authenticated"
         }
         Some(_) => "no_successful_authentication_within_window",
