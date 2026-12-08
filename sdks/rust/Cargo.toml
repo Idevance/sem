@@ -9,9 +9,8 @@ rust-version = "1.85"
 license = "MIT"
 
 [workspace.dependencies]
-# registry 字段仅在 cargo publish 打包时生效(本地/CI 走 path);
-# 与 .cargo/config.toml 的 [registries.kellnr] 对应。
-idevance-sem-protocol = { path = "crates/idevance-sem-protocol", version = "0.1.0", registry = "kellnr" }
+# Local workspace consumers use the path; published crates resolve the version from crates.io.
+idevance-sem-protocol = { path = "crates/idevance-sem-protocol", version = "0.1.0" }
 chrono = { version = "0.4", features = ["serde"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
 serde = { version = "1", features = ["derive"] }
