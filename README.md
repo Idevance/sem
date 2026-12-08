@@ -18,13 +18,13 @@ This repository owns the execution infrastructure:
 - SEM-local persistence and recovery
 - Platform–SEM integration contracts, the supported Rust SDK and SEM architecture documentation
 
-The Idevance Platform remains authoritative for Project, Task, Run/business execution state, approvals, HIR/Barrier, business commands, business results and audit state. SEM is an execution-message transport and runtime manager: it routes opaque prompts, coordinates Runner runtime commands, records Runner-reported infrastructure observations and releases SEM-side reservations when instructed by Cognivance. Runner Supervisor owns local Harness process start/stop and OS process identity. SEM must not connect to or share the Platform PostgreSQL database, mirror business state, or interpret prompt content.
+The Idevance Platform remains authoritative for Project, Task, Run/business execution state, approvals, HIR/Barrier, business commands, business results and audit state. SEM is an execution-message transport and runtime manager: it routes opaque prompts, coordinates Runner runtime commands, records Runner-reported infrastructure observations and releases SEM-side reservations when instructed by Idevance. Runner Supervisor owns local Harness process start/stop and OS process identity. SEM must not connect to or share the Platform PostgreSQL database, mirror business state, or interpret prompt content.
 
 ## Integration
 
-- Idevance's durable Outbox worker calls SEM through the **Rust SDK provided and versioned by cognivance-sem**. Idevance owns Outbox persistence, business authorization and durable retry scheduling; the SDK owns typed SEM API calls, transport/authentication primitives and protocol compatibility.
+- Idevance's durable Outbox worker calls SEM through the **Rust SDK provided and versioned by the SEM Project**. Idevance owns Outbox persistence, business authorization and durable retry scheduling; the SDK owns typed SEM API calls, transport/authentication primitives and protocol compatibility.
 - Idevance → SEM uses the versioned HTTP/HTTPS service contract over the company private network. HTTP is permitted only on the restricted internal network; HTTPS supports enterprise CA or explicitly pinned self-signed certificates. Certificate verification must never be disabled.
-- SEM → Idevance reports infrastructure delivery, process and cleanup facts through an Cognivance-owned callback endpoint. SEM owns the event schema and shared conformance fixtures; Idevance owns callback authentication, Inbox transaction, Run observation and ACK-after-commit.
+- SEM → Idevance reports infrastructure delivery, process and cleanup facts through an Idevance-owned callback endpoint. SEM owns the event schema and shared conformance fixtures; Idevance owns callback authentication, Inbox transaction, Run observation and ACK-after-commit.
 - SEM ↔ Runner transport is governed by the versioned Runner protocol. Persistent WSS (WebSocket Secure) is deferred to the SEM 2.0 roadmap for evaluation; it is not a SEM 1.x implementation prerequisite. See [SEM 2.0 Roadmap](plan.md#4-sem-20-roadmap-candidate-items-not-committed).
 - Harness → Idevance MCP for all project/task context, business state transitions and business results. SEM does not provide business context or call business Claim/Lease/Task/HIR/Barrier APIs.
 
