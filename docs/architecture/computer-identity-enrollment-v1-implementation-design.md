@@ -16,7 +16,7 @@
 
 | 能力 | 落点 |
 |---|---|
-| D-04 请求验签 / 响应签名中间件（RFC 9421 + 9530，Ed25519） | `sdks/rust/crates/cognivance-sem-sdk` `signing.rs`；`crates/sem-infrastructure/src/execution_api.rs` 挂 `/internal/sem/v1` |
+| D-04 请求验签 / 响应签名中间件（RFC 9421 + 9530，Ed25519） | `sdks/rust/crates/idevance-sem-sdk` `signing.rs`；`crates/sem-infrastructure/src/execution_api.rs` 挂 `/internal/sem/v1` |
 | Platform↔SEM 执行通道（Inbox 幂等 / 快照 ETag / release fencing） | `execution_api.rs` + `migrations/0001_sem_inbox.sql` |
 | 密钥装配（env 显式提供，fail-closed） | `state.rs`：`SEM_PLATFORM_PEER_KEY_B64` / `SEM_SIGNING_KEY_B64` / `SEM_SIGNING_KEY_ID` |
 | 域原语 | `sem-domain`：`RunnerId` / `ConnectionId` / `DispatchOperationId` |

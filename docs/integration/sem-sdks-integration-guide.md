@@ -20,7 +20,7 @@
 
 两条独立通道,**不得混用**:
 
-- **Rust SDK(`cognivance-sem-sdk`)**:cognivance 后端 → SEM,服务对服务,每次请求/响应双端 Ed25519 签名;仅 3 个操作(submit / get / release)。
+- **Rust SDK(`idevance-sem-sdk`)**:cognivance 后端 → SEM,服务对服务,每次请求/响应双端 Ed25519 签名;仅 3 个操作(submit / get / release)。
 - **TS SDK(`@cognivance-sem/ops-client`)**:浏览器 → SEM ops 只读面,短签 JWT(`aud=sem-ops-read`),仅 GET,无自动重试。
 
 ## 2. 从内网源获取包
@@ -59,7 +59,7 @@ registry = "sparse+http://192.168.2.12:16444/api/v1/crates/"
 pnpm add @cognivance-sem/ops-client
 ```
 
-## 3. cognivance 后端接入(cognivance-sem-sdk)
+## 3. cognivance 后端接入(idevance-sem-sdk)
 
 ### 3.1 接线位置(沿 D-12/审计结论的既定缝)
 

@@ -21,8 +21,8 @@ ed25519-dalek.workspace = true
 rand.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-cognivance-sem-sdk.workspace = true
-cognivance-sem-protocol.workspace = true
+idevance-sem-sdk.workspace = true
+idevance-sem-protocol.workspace = true
 sem-application = { path = "../sem-application" }
 sem-domain = { path = "../sem-domain" }
 sem-protocol = { path = "../sem-protocol" }

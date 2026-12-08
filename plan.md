@@ -29,7 +29,7 @@
 
 | 产物 | 公网源 | 工作流要点 |
 |---|---|---|
-| `cognivance-sem-protocol` / `cognivance-sem-sdk`(crates.io 包名,与内网包名一致,2026-11-29 Cognivance 品牌统一) | crates.io | `cargo publish -p … --token $CRATES_IO_TOKEN`;先 protocol 后 sdk;crates.io 不接受重复版本 → tag 幂等性靠 `cargo-owner` 校验 |
+| `idevance-sem-protocol` / `idevance-sem-sdk`(crates.io 包名,与内网包名一致,2026-11-29 Cognivance 品牌统一) | crates.io | `cargo publish -p … --token $CRATES_IO_TOKEN`;先 protocol 后 sdk;crates.io 不接受重复版本 → tag 幂等性靠 `cargo-owner` 校验 |
 | `@cognivance-sem/ops-client` | npmjs.org | `npm publish --access public`; `files` 白名单已限定 `dist/`;provenance(`--provenance`)建议开启 |
 | `ghcr.io/luqizheng/smarm-sem/<name>:<version>` | GHCR | 服务镜像出现后才可做;buildx 多平台(amd64+arm64)、SBOM、按 tag 只读 |
 

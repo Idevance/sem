@@ -36,7 +36,7 @@ The SDK sends the opaque prompt as supplied. It must not parse or reinterpret pr
 
 Proposed names:
 - workspace crate: `sem-sdk`;
-- published Cargo package: `cognivance-sem-sdk`;
+- published Cargo package: `idevance-sem-sdk`;
 - canonical protocol model crate: existing `sem-protocol`.
 
 Target dependency direction:
@@ -46,7 +46,7 @@ sem-server ─────┐
                 ├──> sem-protocol
 sem-sdk ────────┘
 
-ai-pm pm-infrastructure ──> cognivance-sem-sdk
+ai-pm pm-infrastructure ──> idevance-sem-sdk
 ai-pm pm-application     ──> Cognivance-owned SEM port (no SEM HTTP types)
 ai-pm worker             ──> Cognivance Outbox use case/scheduler
 ```

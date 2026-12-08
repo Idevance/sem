@@ -195,33 +195,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cognivance-sem-protocol"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "serde",
- "uuid",
-]
-
-[[package]]
-name = "cognivance-sem-sdk"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "cognivance-sem-protocol",
- "ed25519-dalek",
- "rand",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "url",
- "uuid",
-]
-
-[[package]]
 name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -867,6 +840,33 @@ dependencies = [
  "zerofrom",
  "zerotrie",
  "zerovec",
+]
+
+[[package]]
+name = "idevance-sem-protocol"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "uuid",
+]
+
+[[package]]
+name = "idevance-sem-sdk"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "ed25519-dalek",
+ "idevance-sem-protocol",
+ "rand",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -1522,9 +1522,9 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
- "cognivance-sem-protocol",
- "cognivance-sem-sdk",
  "ed25519-dalek",
+ "idevance-sem-protocol",
+ "idevance-sem-sdk",
  "rand",
  "sem-application",
  "sem-domain",

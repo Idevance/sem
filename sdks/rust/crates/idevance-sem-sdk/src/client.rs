@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use cognivance_sem_protocol::{
+use idevance_sem_protocol::{
     ExecutionAcceptanceEnvelope, ExecutionReleaseRequest, ExecutionRequest,
     ExecutionSnapshotEnvelope, PlatformRequestEnvelope, ProtocolErrorEnvelope,
     ReleaseAcceptanceEnvelope, MESSAGE_TYPE_EXECUTION_RELEASE_REQUESTED,

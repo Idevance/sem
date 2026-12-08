@@ -7,7 +7,7 @@ passes its tests and CI, and is expected to change with the protocol.
 
 | Package | Consumer | Direction | Status |
 |---|---|---|---|
-| `sdks/rust/crates/cognivance-sem-sdk` (published as `cognivance-sem-sdk`) | Cognivance platform backend (`pm-infrastructure` adapter over the `pm-application` port) | Platform → SEM, server-to-server, RFC 9421/9530 Ed25519 signed | Draft skeleton |
+| `sdks/rust/crates/idevance-sem-sdk` (published as `idevance-sem-sdk`) | Cognivance platform backend (`pm-infrastructure` adapter over the `pm-application` port) | Platform → SEM, server-to-server, RFC 9421/9530 Ed25519 signed | Draft skeleton |
 | `sdks/rust/crates/sem-protocol` | both Rust packages | canonical wire models (single source; never duplicated in the SDK) | Draft skeleton |
 | `sdks/typescript/ops-client` (`@cognivance-sem/ops-client`) | browser frontends (first: Cognivance `ai-frontend`) | Frontend → SEM **ops read API** (direct), bearer JWT, GET-only | Draft skeleton |
 

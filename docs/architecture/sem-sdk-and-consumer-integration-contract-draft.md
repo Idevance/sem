@@ -32,7 +32,7 @@ The SDK must not contain Cognivance domain models, SQL, database migrations, Tas
 
 ## 3. Supported V1 SDK
 
-V1 consumer is Rust. The initial package name is proposed as `cognivance-sem-sdk`; the final crate/package naming and publication channel are open until the repository's Rust workspace and release strategy are audited.
+V1 consumer is Rust. The initial package name is proposed as `idevance-sem-sdk`; the final crate/package naming and publication channel are open until the repository's Rust workspace and release strategy are audited.
 
 The SDK should expose a small typed surface:
 
@@ -153,7 +153,7 @@ Before SDK implementation is approved, define executable tests for:
 
 ## 10. Open decisions
 
-- Ratify in-workspace crate name `sem-sdk` and published package name `cognivance-sem-sdk`.
+- Ratify in-workspace crate name `sem-sdk` and published package name `idevance-sem-sdk`.
 - Confirm the internal Kellnr registry as distribution channel and prove SEM CI publish/read access; Cognivance already consumes internal Rust packages from this registry. Do not use a floating Git branch or unbounded version.
 - Final workspace placement and release permissions.
 - Confirm Tokio 1 + reqwest 0.12/native-tls after integrated workspace dependency resolution; the source compatibility audit recommends this candidate based on the current Cognivance and SEM manifests.

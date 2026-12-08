@@ -1,11 +1,7 @@
-//! Supported Rust client for AI-PM → SEM (Platform→SEM operations).
+//! Supported Rust client for Idevance Platform → SEM operations.
 //!
-//! Status: **DRAFT SKELETON** — the D-12 API design (`sem-sdk-public-api-design-draft.md`
-//! on smark-sem PR #4) and the D-04 signing profile are still under review;
-//! nothing here is ratified and the wire models may change with the protocol
-//! baseline.
-//!
-//! V1 surface (three operations, no more):
+//! The SDK provides the authenticated Rust client for the SEM execution API.
+//! Its public surface is intentionally limited to three operations:
 //! - [`SemClient::submit_execution`] — `POST /internal/sem/v1/executions`
 //! - [`SemClient::get_execution`] — `GET  /internal/sem/v1/executions/{id}`
 //! - [`SemClient::request_release`] — `POST /internal/sem/v1/executions/{id}/release`
@@ -34,15 +30,15 @@ pub mod signing_api;
 pub use client::{
     ExecutionRead, GetExecutionRequest, ReleaseExecutionRequest, SemClient, SubmitExecutionRequest,
 };
-pub use cognivance_sem_protocol::{
+pub use config::{SemClientConfig, TransportSecurity};
+pub use error::{FencingConflict, SemSdkError};
+pub use idevance_sem_protocol::{
     Acceptance, BoundReleaseRequest, ExecutionAcceptanceEnvelope, ExecutionReleaseRequest,
     ExecutionRequest, ExecutionSnapshotEnvelope, ExpectedBindingBound, ExpectedBindingUnbound,
     InfrastructureState, Prompt, ProtocolErrorEnvelope, ReleaseAcceptanceEnvelope,
     ReleaseDisposition, RunnerRequirements, StopPolicy, StopPolicyMode, SupervisionMode,
     UnboundReleaseRequest, HTTP_API_VERSION,
 };
-pub use config::{SemClientConfig, TransportSecurity};
-pub use error::{FencingConflict, SemSdkError};
 pub use signing::{
     Ed25519RequestSigner, Ed25519RequestVerifier, Ed25519ResponseSigner, Ed25519ResponseVerifier,
     PeerKeyResolver, StaticPeerKeys,
@@ -54,7 +50,7 @@ pub use signing_api::{
 };
 
 /// Re-export of the canonical wire models. The SDK never maintains duplicate
-/// wire types; everything on the wire comes from `sem-protocol`.
+/// wire types; everything on the wire comes from `idevance-sem-protocol`.
 pub mod protocol {
-    pub use cognivance_sem_protocol::*;
+    pub use idevance_sem_protocol::*;
 }

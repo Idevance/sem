@@ -32,5 +32,5 @@ rand = "0.8"
 # 平台↔SEM 契约与 D-04 签名原语：与 SDK 同源（path 引用，含未发布的服务端
 # 验签/响应签名器；SDK 下次发版随 0.2.0 对齐）。exclude 的子树按外部 crate
 # 对待：path 依赖必须带 version。
-cognivance-sem-sdk = { path = "sdks/rust/crates/cognivance-sem-sdk", version = "0.1.0" }
-cognivance-sem-protocol = { path = "sdks/rust/crates/cognivance-sem-protocol", version = "0.1.0" }
+idevance-sem-sdk = { path = "sdks/rust/crates/idevance-sem-sdk", version = "0.1.0" }
+idevance-sem-protocol = { path = "sdks/rust/crates/idevance-sem-protocol", version = "0.1.0" }

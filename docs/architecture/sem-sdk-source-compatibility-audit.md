@@ -77,7 +77,7 @@ Dependency rules:
 - Keep canonical schemas/fixtures as the protocol authority. Rust types are generated or validated against them; they do not become a competing schema source.
 - Do not create a companion protocol-types crate now: the existing `sem-protocol` is the natural owner. Revisit only if a real downstream non-Rust consumer or dependency-weight constraint requires it.
 
-The package name `cognivance-sem-sdk` remains a reasonable proposed published package name while the in-workspace crate can be `sem-sdk`; package and crate naming must be made explicit before implementation.
+The package name `idevance-sem-sdk` remains a reasonable proposed published package name while the in-workspace crate can be `sem-sdk`; package and crate naming must be made explicit before implementation.
 
 ## 3. Runtime and HTTP client recommendation
 
@@ -130,7 +130,7 @@ Do not include an Cognivance callback HTTP server in the SDK. Shared callback ev
 
 ## 7. Decisions still open
 
-1. Ratify in-workspace crate name `sem-sdk` and published package name `cognivance-sem-sdk`.
+1. Ratify in-workspace crate name `sem-sdk` and published package name `idevance-sem-sdk`.
 2. Confirm Tokio 1 + reqwest 0.12/native-tls after integrated workspace dependency resolution.
 3. Prove explicit pinning with the selected TLS stack; if not possible, decide a transport adapter/backend.
 4. Confirm Kellnr publishing access from SEM CI and release permissions.
@@ -230,7 +230,7 @@ Target workspace shape:
       crates/sem-infrastructure
       apps/sem-server
 
-- In-workspace package name candidate: `sem-sdk`; published package name candidate: `cognivance-sem-sdk`. These are proposed names, not ratified names.
+- In-workspace package name candidate: `sem-sdk`; published package name candidate: `idevance-sem-sdk`. These are proposed names, not ratified names.
 - `sem-sdk` depends on `sem-protocol`, Tokio 1, reqwest 0.12/native-tls and narrowly scoped signing/verification dependencies as later approved.
 - `sem-sdk` must not depend on SEM server/infrastructure/database crates, nor on Cognivance crates.
 - SDK methods are async and use the caller's Tokio runtime; the SDK must not create or own a runtime.

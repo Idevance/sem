@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use sqlx::PgPool;
 
-use cognivance_sem_sdk::{
+use idevance_sem_sdk::{
     Ed25519RequestVerifier, Ed25519ResponseSigner, PeerKeyResolver, StaticPeerKeys,
 };
 

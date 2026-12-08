@@ -34,7 +34,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
-use cognivance_sem_protocol::{ProtocolError, ProtocolErrorClass, ProtocolErrorEnvelope};
+use idevance_sem_protocol::{ProtocolError, ProtocolErrorClass, ProtocolErrorEnvelope};
 use sem_application::identity::{
     issue_challenge, redeem, rotate_key, verify_authentication, ChallengeCommand, RedeemCommand,
     RotateCommand, VerifyCommand,

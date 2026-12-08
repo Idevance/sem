@@ -4,8 +4,8 @@
 //! into the typed model and re-serialize to a JSON-equal value; every listed
 //! negative case must be rejected.
 
-use cognivance_sem_protocol::ExpectedBindingBound;
-use cognivance_sem_protocol::*;
+use idevance_sem_protocol::ExpectedBindingBound;
+use idevance_sem_protocol::*;
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
