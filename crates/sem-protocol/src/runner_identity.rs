@@ -2,7 +2,7 @@
 //!
 //! 版本风格与 Platform↔SEM 通道一致（`message_type` + `schema_version` +
 //! request id 信封）；错误信封由 sem-infrastructure 复用
-//! `cognivance-sem-protocol::ProtocolErrorEnvelope` 映射。
+//! `idevance-sem-protocol::ProtocolErrorEnvelope` 映射。
 //!
 //! transport-neutral 签名格式（D-04 算法族：Ed25519 + RFC 8785 JCS）：
 //! `signed_bytes = <domain prefix>\n || canonical_json(transcript)`。

@@ -5,7 +5,7 @@
 //! [`SemSdkError::Protocol`], and unsigned pre-authentication responses are
 //! [`SemSdkError::UnverifiedPreAuthentication`].
 
-use cognivance_sem_protocol::ProtocolErrorEnvelope;
+use idevance_sem_protocol::ProtocolErrorEnvelope;
 
 /// Typed fencing conflict. Never transiently retryable: AI-PM must reconcile
 /// current infrastructure state and make a new business decision before

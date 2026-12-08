@@ -88,9 +88,9 @@ publish_rust() {
 
   # 顺序不可换:sem-sdk 依赖 sem-protocol,registry 上必须先有它。
   log "publishing sem-protocol $dry"
-  cargo publish --registry kellnr -p cognivance-sem-protocol $dry
+  cargo publish --registry kellnr -p idevance-sem-protocol $dry
   log "publishing sem-sdk $dry"
-  cargo publish --registry kellnr -p cognivance-sem-sdk $dry
+  cargo publish --registry kellnr -p idevance-sem-sdk $dry
   log "rust done (version $version)"
 }
 

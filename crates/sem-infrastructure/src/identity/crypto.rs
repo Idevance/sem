@@ -1,7 +1,7 @@
 //! Identity 域密码学/随机/时钟/ID 的基础设施适配器。
 //!
 //! 与 SDK signing 同源算法族（Ed25519 / SHA-256 / CSPRNG）；
-//! `cognivance_sem_sdk::signing` 的 D-04 HTTP 签名原语保持独立，不复用。
+//! `idevance_sem_sdk::signing` 的 D-04 HTTP 签名原语保持独立，不复用。
 
 use chrono::Utc;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};

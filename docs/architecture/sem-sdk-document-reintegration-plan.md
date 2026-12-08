@@ -48,7 +48,7 @@ The SDK is the **Platform→SEM** client. SEM→Cognivance callbacks are out of 
 
 ## 6. Cognivance Cargo workspace compatibility (from the source-compatibility audit)
 
-- Unchanged conclusion: `sem-sdk` (release package `cognivance-sem-sdk`) reusing `sem-protocol`; tokio 1 + reqwest 0.12 remain candidates, not frozen; no Cognivance dependency on sem-server/sem-infrastructure.
+- Unchanged conclusion: `sem-sdk` (release package `idevance-sem-sdk`) reusing `sem-protocol`; tokio 1 + reqwest 0.12 remain candidates, not frozen; no Cognivance dependency on sem-server/sem-infrastructure.
 - The Rust 1.88 MSRV gate applies to the **Cognivance callback Inbox canonicalizer** (`canonprims-json` spike), NOT to the SDK client. Do not raise the SDK MSRV because of it. SEM workspace stays at `rust-version = 1.85`.
 - Integration seams unchanged: pm-application defines the port, pm-infrastructure adapts the SDK, ai-pm-worker drives the Outbox dispatch loop.
 

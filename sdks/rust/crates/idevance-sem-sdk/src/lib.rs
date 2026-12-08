@@ -34,15 +34,15 @@ pub mod signing_api;
 pub use client::{
     ExecutionRead, GetExecutionRequest, ReleaseExecutionRequest, SemClient, SubmitExecutionRequest,
 };
-pub use cognivance_sem_protocol::{
+pub use config::{SemClientConfig, TransportSecurity};
+pub use error::{FencingConflict, SemSdkError};
+pub use idevance_sem_protocol::{
     Acceptance, BoundReleaseRequest, ExecutionAcceptanceEnvelope, ExecutionReleaseRequest,
     ExecutionRequest, ExecutionSnapshotEnvelope, ExpectedBindingBound, ExpectedBindingUnbound,
     InfrastructureState, Prompt, ProtocolErrorEnvelope, ReleaseAcceptanceEnvelope,
     ReleaseDisposition, RunnerRequirements, StopPolicy, StopPolicyMode, SupervisionMode,
     UnboundReleaseRequest, HTTP_API_VERSION,
 };
-pub use config::{SemClientConfig, TransportSecurity};
-pub use error::{FencingConflict, SemSdkError};
 pub use signing::{
     Ed25519RequestSigner, Ed25519RequestVerifier, Ed25519ResponseSigner, Ed25519ResponseVerifier,
     PeerKeyResolver, StaticPeerKeys,
@@ -56,5 +56,5 @@ pub use signing_api::{
 /// Re-export of the canonical wire models. The SDK never maintains duplicate
 /// wire types; everything on the wire comes from `sem-protocol`.
 pub mod protocol {
-    pub use cognivance_sem_protocol::*;
+    pub use idevance_sem_protocol::*;
 }

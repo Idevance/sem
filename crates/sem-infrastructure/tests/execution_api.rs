@@ -8,12 +8,12 @@ use axum::routing::get;
 use axum::Router;
 use sqlx::PgPool;
 
-use cognivance_sem_protocol::{
+use idevance_sem_protocol::{
     Acceptance, ExecutionReleaseRequest, ExecutionRequest, ExpectedBindingUnbound,
     InfrastructureState, Prompt, ReleaseDisposition, RunnerRequirements, SupervisionMode,
     UnboundReleaseRequest,
 };
-use cognivance_sem_sdk::{
+use idevance_sem_sdk::{
     Ed25519RequestSigner, Ed25519ResponseVerifier, ExecutionRead, GetExecutionRequest,
     ReleaseExecutionRequest, SemClient, SemClientConfig, StaticPeerKeys, SubmitExecutionRequest,
     TransportSecurity,
@@ -214,7 +214,7 @@ async fn unknown_execution_is_404(pool: PgPool) {
         .await
         .expect_err("unknown id must 404");
     assert!(
-        matches!(err, cognivance_sem_sdk::SemSdkError::NotFound(_)),
+        matches!(err, idevance_sem_sdk::SemSdkError::NotFound(_)),
         "got: {err:?}"
     );
 }
@@ -243,7 +243,7 @@ async fn bad_signature_is_rejected_unverified(pool: PgPool) {
     assert!(
         matches!(
             err,
-            cognivance_sem_sdk::SemSdkError::UnverifiedPreAuthentication { status: 401 }
+            idevance_sem_sdk::SemSdkError::UnverifiedPreAuthentication { status: 401 }
         ),
         "got: {err:?}"
     );

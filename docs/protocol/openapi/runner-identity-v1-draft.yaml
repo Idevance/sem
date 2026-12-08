@@ -164,7 +164,7 @@ paths:
 components:
   responses:
     ProtocolError:
-      description: Contract error envelope (cognivance-sem-protocol ProtocolErrorEnvelope shape)
+      description: Contract error envelope (idevance-sem-protocol ProtocolErrorEnvelope shape)
       content:
         application/json:
           schema:

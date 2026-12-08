@@ -1,6 +1,6 @@
 //! Platform↔SEM 执行通道 API（`/internal/sem/v1`）。
 //!
-//! 契约镜像 `cognivance-sem-protocol` 0.1.0 + SDK `SemClient` 三操作：
+//! 契约镜像 `idevance-sem-protocol` 0.1.0 + SDK `SemClient` 三操作：
 //! - `POST /executions` — Inbox 幂等受理（202 + `ExecutionAcceptanceEnvelope`）
 //! - `GET  /executions/{id}` — 快照 + ETag/`If-None-Match`（304 分支）
 //! - `POST /executions/{id}/release` — binding-fenced 释放（202/409/412/404）
@@ -16,13 +16,13 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use cognivance_sem_protocol::{
+use idevance_sem_protocol::{
     Acceptance, ExecutionAcceptanceEnvelope, ExecutionReleaseRequest, ExecutionRequest,
     ExecutionSnapshotEnvelope, InfrastructureState, ProtocolError, ProtocolErrorClass,
     ProtocolErrorEnvelope, ReleaseAcceptanceEnvelope, ReleaseDisposition,
     MESSAGE_TYPE_EXECUTION_RELEASE_REQUESTED, MESSAGE_TYPE_EXECUTION_REQUESTED, SCHEMA_VERSION_V1,
 };
-use cognivance_sem_sdk::{HttpRequestVerifier, IncomingRequestContext, OutgoingResponseContext};
+use idevance_sem_sdk::{HttpRequestVerifier, IncomingRequestContext, OutgoingResponseContext};
 use uuid::Uuid;
 
 use std::sync::Arc;
@@ -165,7 +165,7 @@ async fn submit_execution(
     State(state): State<Arc<SemState>>,
     body: Bytes,
 ) -> Result<Response, SemApiError> {
-    let envelope: cognivance_sem_protocol::PlatformRequestEnvelope<ExecutionRequest> =
+    let envelope: idevance_sem_protocol::PlatformRequestEnvelope<ExecutionRequest> =
         serde_json::from_slice(&body).map_err(|e| SemApiError::validation(&e.to_string()))?;
     if envelope.schema_version != SCHEMA_VERSION_V1
         || envelope.message_type != MESSAGE_TYPE_EXECUTION_REQUESTED
@@ -301,7 +301,7 @@ async fn request_release(
     axum::extract::Path(execution_id): axum::extract::Path<Uuid>,
     body: Bytes,
 ) -> Result<Response, SemApiError> {
-    let envelope: cognivance_sem_protocol::PlatformRequestEnvelope<ExecutionReleaseRequest> =
+    let envelope: idevance_sem_protocol::PlatformRequestEnvelope<ExecutionReleaseRequest> =
         serde_json::from_slice(&body).map_err(|e| SemApiError::validation(&e.to_string()))?;
     if envelope.schema_version != SCHEMA_VERSION_V1
         || envelope.message_type != MESSAGE_TYPE_EXECUTION_RELEASE_REQUESTED
@@ -371,9 +371,9 @@ async fn request_release(
             return Err(SemApiError::dispatch_wins(epoch as u64, execution_id));
         }
         (
-            ExecutionReleaseRequest::Bound(cognivance_sem_protocol::BoundReleaseRequest {
+            ExecutionReleaseRequest::Bound(idevance_sem_protocol::BoundReleaseRequest {
                 expected_binding:
-                    cognivance_sem_protocol::ExpectedBindingBound::Bound {
+                    idevance_sem_protocol::ExpectedBindingBound::Bound {
                         binding_epoch: expected,
                     },
                 ..
