@@ -510,7 +510,7 @@ Clients MUST branch on HTTP status and `error.code`, not human-readable `detail`
 |---|---|---|
 | 200 | idempotent replay | Treat as success; verify returned identity matches persisted request |
 | 201 | enrollment/rotation committed | Persist result atomically |
-| 400 | `PAYLOAD_INVALID`, `VERSION_UNSUPPORTED`, `CODE_MALFORMED`, `KEY_INVALID`, `ALGORITHM_UNSUPPORTED`, `METADATA_TOO_LARGE`, `CHALLENGE_PURPOSE_MISMATCH`, `AUTHORITY_MISMATCH` | Fix request; do not retry unchanged |
+| 400 | `PAYLOAD_INVALID`, `VERSION_UNSUPPORTED`, `CODE_MALFORMED`, `KEY_INVALID`, `ALGORITHM_UNSUPPORTED`, `METADATA_TOO_LARGE`, `CHALLENGE_PURPOSE_MISMATCH`, `CHALLENGE_COMPUTER_MISMATCH`, `AUTHORITY_MISMATCH` | Fix request; do not retry unchanged |
 | 401 | `SIGNATURE_INVALID` | Stop; investigate key, transcript, authority or clock; do not loop |
 | 403 | `TRUSTED_INGRESS_REQUIRED` (also 503 for some gate modes) | Back off; the trusted-ingress gate is fail-closed |
 | 404 | `CODE_UNKNOWN`, `COMPUTER_UNKNOWN`, `RUNNER_UNKNOWN`, `CHALLENGE_UNKNOWN` | Stop and require operator reconciliation |

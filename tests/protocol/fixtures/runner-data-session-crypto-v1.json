@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "profile": "SEM-RUNNER-DATA-SESSION-CRYPTO-V1",
+  "warning": "Deterministic TEST-ONLY seed and identifiers. Never use the private seed in production.",
+  "keys": {
+    "sem_service": {
+      "private_seed_hex_test_only": "52535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f7071",
+      "public_key_base64": "7SqnvpC2OX/C98wsJG0PgBB41SHULRm94RBIMv/F5C0="
+    }
+  },
+  "session_fields": {
+    "session_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0033",
+    "computer_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002",
+    "runner_id": "0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003",
+    "key_version": 3,
+    "issued_at": 1795608000,
+    "expires_at": 1795608600
+  },
+  "vectors": {
+    "data_channel_session": {
+      "domain_prefix_utf8": "SEM-RUNNER-ASSERTION-V1\n",
+      "canonical_utf8": "{\"audience\":\"sem-runner-data-session-v1\",\"computer_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0002\",\"expires_at\":1795608600,\"issued_at\":1795608000,\"key_version\":3,\"kind\":\"data_channel_session\",\"runner_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0003\",\"session_id\":\"0197aaaa-bbbb-7ccc-8ddd-eeeeffff0033\"}",
+      "signature_base64": "CCi+B0JwiMs9ktUYN/VOteHk1YuuDIMb8osWQHg/ym72V2H6URlr3ydfx2GTFAe02BfcpdnAIbYgqlaEy564Ag=="
+    }
+  }
+}

@@ -191,12 +191,17 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             sem_infrastructure::identity::crypto::ServiceKeySignerAdapter::new(service_key),
         ),
     });
+    // 数据通道派发资格谓词参数（§12；45s/120s/120s 为 §14.2 待 owner 确认的
+    // 建议默认值）。非法配置一律拒绝启动。
+    let dispatch = sem_infrastructure::identity::DataDispatchPolicy::from_env()
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     let runner_state = sem_infrastructure::identity::RunnerChannelState {
         mode,
         trusted_ingress_token,
         authority,
         ports,
         pool,
+        dispatch,
     };
 
     sem_infrastructure::http::serve(bind_addr, Arc::new(state), Arc::new(runner_state)).await?;

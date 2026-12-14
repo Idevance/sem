@@ -31,3 +31,6 @@ sem-protocol = { path = "../sem-protocol" }
 sqlx = { workspace = true }
 tokio.workspace = true
 tower = { version = "0.5", features = ["util"] }
+# Phase-E live-socket 集成测试专用（真实回环 HTTP 客户端；非产品依赖）。
+reqwest = { workspace = true, default-features = false }
+url.workspace = true

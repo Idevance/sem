@@ -38,6 +38,8 @@ pub enum IdentityError {
     ChallengeAlreadyUsed,
     #[error("challenge purpose mismatch")]
     ChallengePurposeMismatch,
+    #[error("challenge computer does not match the request computer")]
+    ChallengeComputerMismatch,
     #[error("challenge nonce mismatch")]
     NonceMismatch,
     #[error("signature invalid")]
@@ -57,6 +59,8 @@ pub enum IdentityError {
     TtlOutOfBounds,
     #[error("runner metadata too large")]
     MetadataTooLarge,
+    #[error("data channel session unknown")]
+    DataSessionUnknown,
     #[error("storage conflict: {0}")]
     StoreConflict(String),
     #[error("storage failure: {0}")]

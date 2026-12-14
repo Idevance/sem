@@ -16,3 +16,4 @@ dist/
 .pub.env
 *.log
 .DS_Store
+.workbuddy/

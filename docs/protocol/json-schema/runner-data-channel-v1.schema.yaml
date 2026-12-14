@@ -1,0 +1,154 @@
+$schema: https://json-schema.org/draft/2020-12/schema
+$id: https://schemas.internal.example/sem/runner/v1/data-channel.schema.json
+title: Runner–SEM Data Channel V1 (Draft)
+description: >-
+  Request payload shapes for the six data-channel endpoints
+  (RUNNER-SEM-DATA-CHANNEL-V1-DRAFT). Strict face: additionalProperties false.
+  The session and observation transcripts additionally follow the
+  restricted-domain RFC 8785 canonicalization (ASCII keys, integers <= 2^53-1).
+oneOf:
+  - $ref: '#/$defs/DataSessionRequest'
+  - $ref: '#/$defs/HeartbeatRequest'
+  - $ref: '#/$defs/ResourceReportRequest'
+  - $ref: '#/$defs/ExecutionPollRequest'
+  - $ref: '#/$defs/DeliveryReceiptRequest'
+  - $ref: '#/$defs/ExecutionObservationRequest'
+$defs:
+  Envelope:
+    type: object
+    required: [message_type, schema_version, request_id, payload]
+    properties:
+      schema_version: { const: 1 }
+      request_id: { type: string, format: uuid }
+    additionalProperties: false
+  DataSessionRequest:
+    type: object
+    required: [message_type, schema_version, request_id, payload]
+    properties:
+      message_type: { const: runner.data.session }
+      schema_version: { const: 1 }
+      request_id: { type: string, format: uuid }
+      payload:
+        type: object
+        additionalProperties: false
+        required: [computer_id, challenge_id, nonce, signature]
+        properties:
+          computer_id: { type: string, format: uuid }
+          challenge_id: { type: string, format: uuid }
+          nonce: { type: string, contentEncoding: base64url, minLength: 43, maxLength: 43 }
+          signature: { type: string, minLength: 1 }
+    additionalProperties: false
+  HeartbeatRequest:
+    type: object
+    required: [message_type, schema_version, request_id, payload]
+    properties:
+      message_type: { const: runner.data.heartbeat }
+      schema_version: { const: 1 }
+      request_id: { type: string, format: uuid }
+      payload:
+        type: object
+        additionalProperties: false
+        required: [supervisor_state, accepting_work, active_execution_count]
+        properties:
+          supervisor_state: { enum: [healthy, degraded, failed, unknown] }
+          accepting_work: { type: boolean }
+          draining: { type: boolean }
+          active_execution_count: { type: integer, minimum: 0 }
+          boot_id: { type: [string, 'null'], format: uuid }
+          runner_monotonic_uptime_ms: { type: [integer, 'null'], minimum: 0 }
+    additionalProperties: false
+  ResourceReportRequest:
+    type: object
+    required: [message_type, schema_version, request_id, payload]
+    properties:
+      message_type: { const: runner.data.resource_report }
+      schema_version: { const: 1 }
+      request_id: { type: string, format: uuid }
+      payload:
+        type: object
+        additionalProperties: false
+        required: [sampled_at]
+        properties:
+          sampled_at: { type: integer, minimum: 0 }
+          cpu: { type: object }
+          memory: { type: object }
+          disks: { type: array }
+          runner_load: { type: object }
+    additionalProperties: false
+  ExecutionPollRequest:
+    type: object
+    required: [message_type, schema_version, request_id, payload]
+    properties:
+      message_type: { const: runner.data.execution_poll }
+      schema_version: { const: 1 }
+      request_id: { type: string, format: uuid }
+      payload:
+        type: object
+        additionalProperties: false
+        properties:
+          wait_ms: { type: integer, minimum: 0, maximum: 30000, default: 0 }
+    additionalProperties: false
+  DeliveryReceiptRequest:
+    type: object
+    required: [message_type, schema_version, request_id, payload]
+    properties:
+      message_type: { const: runner.data.execution_receipt }
+      schema_version: { const: 1 }
+      request_id: { type: string, format: uuid }
+      payload:
+        type: object
+        additionalProperties: false
+        required: [delivery_id]
+        properties:
+          delivery_id: { type: string, format: uuid }
+    additionalProperties: false
+  ExecutionObservationRequest:
+    type: object
+    required: [message_type, schema_version, request_id, payload]
+    properties:
+      message_type: { const: runner.data.execution_observation }
+      schema_version: { const: 1 }
+      request_id: { type: string, format: uuid }
+      payload:
+        type: object
+        additionalProperties: false
+        required: [observation_id, delivery_id, execution_id, binding_epoch, observation_type, observed_at]
+        properties:
+          observation_id: { type: string, format: uuid }
+          delivery_id: { type: string, format: uuid }
+          execution_id: { type: string, format: uuid }
+          binding_epoch: { type: integer, minimum: 1 }
+          observation_type: { enum: [started, exited, uncertain] }
+          observed_at: { type: integer, minimum: 0 }
+          exit:
+            oneOf:
+              - type: object
+                additionalProperties: false
+                required: [kind, code]
+                properties: { kind: { const: code }, code: { type: integer } }
+              - type: object
+                additionalProperties: false
+                required: [kind, signal]
+                properties: { kind: { const: signal }, signal: { type: integer } }
+              - type: object
+                additionalProperties: false
+                required: [kind]
+                properties: { kind: { const: unknown } }
+          process_identity: { type: object }
+          reason: { type: string }
+    additionalProperties: false
+    allOf:
+      - if:
+          properties: { observation_type: { const: started } }
+        then:
+          properties: { exit: { const: null } }
+          required: [process_identity]
+      - if:
+          properties: { observation_type: { const: exited } }
+        then:
+          required: [exit]
+      - if:
+          properties: { observation_type: { const: uncertain } }
+        then:
+          properties: { exit: { const: null } }
+          required: [reason]
