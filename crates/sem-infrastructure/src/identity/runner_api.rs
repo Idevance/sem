@@ -716,7 +716,7 @@ fn map_identity_error(err: IdentityError) -> Response {
         ),
         IdentityError::ChallengeComputerMismatch => (
             StatusCode::BAD_REQUEST,
-            "CHALLENGE_COMPUTER_MISMATCH",
+            error_codes::CHALLENGE_COMPUTER_MISMATCH,
             ProtocolErrorClass::Protocol,
             "request computer does not match challenge computer".to_string(),
         ),
