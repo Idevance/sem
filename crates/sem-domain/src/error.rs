@@ -38,6 +38,8 @@ pub enum IdentityError {
     ChallengeAlreadyUsed,
     #[error("challenge purpose mismatch")]
     ChallengePurposeMismatch,
+    #[error("challenge computer does not match the request computer")]
+    ChallengeComputerMismatch,
     #[error("challenge nonce mismatch")]
     NonceMismatch,
     #[error("signature invalid")]

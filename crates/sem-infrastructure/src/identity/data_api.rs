@@ -419,6 +419,9 @@ async fn issue_session(
         .challenge_lock(payload.challenge_id)
         .await?
         .ok_or(IdentityError::ChallengeUnknown)?;
+    if payload.computer_id != challenge.computer_id {
+        return Err(IdentityError::ChallengeComputerMismatch);
+    }
     if challenge.purpose != DomainPurpose::DataSession {
         return Err(IdentityError::ChallengePurposeMismatch);
     }
@@ -1522,6 +1525,11 @@ fn identity_error(err: IdentityError) -> Response {
             StatusCode::BAD_REQUEST,
             "CHALLENGE_PURPOSE_MISMATCH",
             "challenge purpose does not match this operation".into(),
+        ),
+        IdentityError::ChallengeComputerMismatch => (
+            StatusCode::BAD_REQUEST,
+            "CHALLENGE_COMPUTER_MISMATCH",
+            "request computer does not match challenge computer".into(),
         ),
         IdentityError::ChallengeUnknown => (
             StatusCode::NOT_FOUND,

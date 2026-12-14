@@ -609,6 +609,64 @@ async fn session_gate_and_purpose_discipline(pool: PgPool) {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"]["code"], json!("CHALLENGE_PURPOSE_MISMATCH"));
 
+    // challenge 的 Computer A 与请求声明的 Computer B 不一致时，必须在消费 challenge 前拒绝。
+    let runner_key_b = SigningKey::from_bytes(&[112u8; 32]);
+    let (computer_b, _) = enroll(&app, &pool, &ports, &runner_key_b).await;
+    let (_, challenge) = post_json(
+        &app,
+        "/internal/runner/v1/auth/challenges",
+        envelope(
+            "runner.auth.challenge",
+            json!({"computer_id": computer_id, "purpose": "data_session"}),
+        ),
+    )
+    .await;
+    let data_challenge: AuthChallengeResult = serde_json::from_value(challenge).unwrap();
+    let data_transcript = sem_protocol::runner_identity::auth_signed_bytes(
+        &data_challenge.envelope,
+        AUTHORITY,
+        None,
+    )
+    .unwrap();
+    let signature = STANDARD.encode(runner_key.sign(&data_transcript).to_bytes());
+
+    let (status, body) = post_json(
+        &app,
+        "/internal/runner/v1/data/sessions",
+        envelope(
+            "runner.data.session",
+            json!({
+                "computer_id": computer_b,
+                "challenge_id": data_challenge.envelope.challenge_id,
+                "nonce": data_challenge.envelope.nonce,
+                "signature": signature,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "mismatched computer: {body}");
+    assert_eq!(
+        body["error"]["code"],
+        json!("CHALLENGE_COMPUTER_MISMATCH")
+    );
+
+    // 同一个 challenge 仍可由其真实所属 Computer A 完成签发，证明拒绝发生在消费之前。
+    let (status, body) = post_json(
+        &app,
+        "/internal/runner/v1/data/sessions",
+        envelope(
+            "runner.data.session",
+            json!({
+                "computer_id": computer_id,
+                "challenge_id": data_challenge.envelope.challenge_id,
+                "nonce": data_challenge.envelope.nonce,
+                "signature": signature,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "valid retry after mismatch: {body}");
+
     // 正常签发后心跳可用；断言 audience 不属于 identity assertion。
     let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
     heartbeat(&app, &session_id).await;
