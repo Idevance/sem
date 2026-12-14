@@ -10,17 +10,17 @@ use sqlx::PgPool;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use idevance_sem_protocol::{
     Acceptance, BoundReleaseRequest, ExecutionReleaseRequest, ExecutionRequest,
     ExpectedBindingBound, ExpectedBindingUnbound, InfrastructureState, Prompt, ReleaseDisposition,
-    RunnerRequirements, StopPolicy, StopPolicyMode, SupervisionMode, UnboundReleaseRequest
+    RunnerRequirements, StopPolicy, StopPolicyMode, SupervisionMode, UnboundReleaseRequest,
 };
 use idevance_sem_sdk::{
     Ed25519RequestSigner, Ed25519ResponseVerifier, ExecutionRead, GetExecutionRequest,
     ReleaseExecutionRequest, SemClient, SemClientConfig, StaticPeerKeys, SubmitExecutionRequest,
     TransportSecurity,
 };
-use ed25519_dalek::{SigningKey, VerifyingKey};
 use sem_infrastructure::execution_api;
 use sem_infrastructure::state::SemState;
 use serde_json::{json, Value};
@@ -613,8 +613,8 @@ async fn claim_binds_execution_and_release_fencing_reaches_runner(pool: PgPool) 
         .await
         .expect_err("dispatch must win against unbound release");
     match err {
-        cognivance_sem_sdk::SemSdkError::FencingConflict(
-            cognivance_sem_sdk::FencingConflict::DispatchWins {
+        idevance_sem_sdk::SemSdkError::FencingConflict(
+            idevance_sem_sdk::FencingConflict::DispatchWins {
                 actual_binding_epoch,
             },
         ) => assert_eq!(actual_binding_epoch, 1),

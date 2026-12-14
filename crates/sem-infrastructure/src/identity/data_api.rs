@@ -24,7 +24,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
-use cognivance_sem_protocol::ProtocolErrorClass;
+use idevance_sem_protocol::ProtocolErrorClass;
 use sem_protocol::runner_data::{
     self as rd, DataSessionPayload, DataSessionResult, DeliveryReceiptPayload,
     DeliveryReceiptResult, ExecutionObservationPayload, ExecutionObservationResult,
@@ -1490,10 +1490,10 @@ fn unix_seconds(t: chrono::DateTime<chrono::Utc>) -> u64 {
 fn data_error(status: StatusCode, code: &str, detail: &str) -> Response {
     (
         status,
-        Json(cognivance_sem_protocol::ProtocolErrorEnvelope {
+        Json(idevance_sem_protocol::ProtocolErrorEnvelope {
             message_id: None,
             in_reply_to: None,
-            error: cognivance_sem_protocol::ProtocolError {
+            error: idevance_sem_protocol::ProtocolError {
                 code: code.to_owned(),
                 class: ProtocolErrorClass::Protocol,
                 retryable: status.is_server_error(),

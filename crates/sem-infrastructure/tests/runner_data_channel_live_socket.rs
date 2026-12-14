@@ -18,9 +18,9 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use cognivance_sem_protocol::ExecutionReleaseRequest;
-use cognivance_sem_sdk::ReleaseExecutionRequest;
-use cognivance_sem_sdk::{
+use idevance_sem_protocol::ExecutionReleaseRequest;
+use idevance_sem_sdk::ReleaseExecutionRequest;
+use idevance_sem_sdk::{
     Ed25519RequestSigner, Ed25519ResponseVerifier, SemClient, SemClientConfig, StaticPeerKeys,
     SubmitExecutionRequest, TransportSecurity,
 };
@@ -289,16 +289,16 @@ async fn live_socket_data_channel_end_to_end(pool: PgPool) {
             request_id: Uuid::new_v4(),
             message_id: Uuid::new_v4(),
             correlation_id: None,
-            payload: cognivance_sem_protocol::ExecutionRequest {
+            payload: idevance_sem_protocol::ExecutionRequest {
                 execution_id,
-                prompt: cognivance_sem_protocol::Prompt {
+                prompt: idevance_sem_protocol::Prompt {
                     content_type: "text/plain; charset=utf-8".to_string(),
                     body: "live socket prompt".to_string(),
                 },
                 harness_profile: "codex".to_string(),
-                runner_requirements: cognivance_sem_protocol::RunnerRequirements {
+                runner_requirements: idevance_sem_protocol::RunnerRequirements {
                     capabilities: vec!["linux".to_string()],
-                    supervision_mode: cognivance_sem_protocol::SupervisionMode::Unattended,
+                    supervision_mode: idevance_sem_protocol::SupervisionMode::Unattended,
                 },
             },
         })
@@ -306,7 +306,7 @@ async fn live_socket_data_channel_end_to_end(pool: PgPool) {
         .expect("platform submit over real socket");
     assert_eq!(
         accepted.acceptance,
-        cognivance_sem_protocol::Acceptance::Accepted
+        idevance_sem_protocol::Acceptance::Accepted
     );
 
     // 平台通道不直接创建投递（selection policy 为后续工作）；数据通道侧
@@ -389,14 +389,14 @@ async fn live_socket_data_channel_end_to_end(pool: PgPool) {
             request_id: Uuid::new_v4(),
             message_id: Uuid::new_v4(),
             correlation_id: None,
-            payload: ExecutionReleaseRequest::Bound(cognivance_sem_protocol::BoundReleaseRequest {
+            payload: ExecutionReleaseRequest::Bound(idevance_sem_protocol::BoundReleaseRequest {
                 execution_id,
                 release_id: Uuid::new_v4(),
-                expected_binding: cognivance_sem_protocol::ExpectedBindingBound::Bound {
+                expected_binding: idevance_sem_protocol::ExpectedBindingBound::Bound {
                     binding_epoch: 1,
                 },
-                stop_policy: cognivance_sem_protocol::StopPolicy {
-                    mode: cognivance_sem_protocol::StopPolicyMode::GracefulThenForce,
+                stop_policy: idevance_sem_protocol::StopPolicy {
+                    mode: idevance_sem_protocol::StopPolicyMode::GracefulThenForce,
                     grace_period_seconds: 5,
                 },
             }),
@@ -405,7 +405,7 @@ async fn live_socket_data_channel_end_to_end(pool: PgPool) {
         .expect("bound release over real socket");
     assert_eq!(
         release.release_disposition,
-        cognivance_sem_protocol::ReleaseDisposition::BoundReleaseAccepted
+        idevance_sem_protocol::ReleaseDisposition::BoundReleaseAccepted
     );
 
     let (status, poll) = runner_post(
