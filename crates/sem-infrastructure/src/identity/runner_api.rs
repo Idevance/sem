@@ -714,6 +714,12 @@ fn map_identity_error(err: IdentityError) -> Response {
             ProtocolErrorClass::Protocol,
             "challenge purpose does not match this operation".to_string(),
         ),
+        IdentityError::ChallengeComputerMismatch => (
+            StatusCode::BAD_REQUEST,
+            "CHALLENGE_COMPUTER_MISMATCH",
+            ProtocolErrorClass::Protocol,
+            "request computer does not match challenge computer".to_string(),
+        ),
         // NonceMismatch 归入签名失败类（fail-closed，不提供区分 oracle）。
         IdentityError::NonceMismatch | IdentityError::SignatureInvalid => (
             StatusCode::UNAUTHORIZED,
