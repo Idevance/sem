@@ -622,12 +622,9 @@ async fn session_gate_and_purpose_discipline(pool: PgPool) {
     )
     .await;
     let data_challenge: AuthChallengeResult = serde_json::from_value(challenge).unwrap();
-    let data_transcript = sem_protocol::runner_identity::auth_signed_bytes(
-        &data_challenge.envelope,
-        AUTHORITY,
-        None,
-    )
-    .unwrap();
+    let data_transcript =
+        sem_protocol::runner_identity::auth_signed_bytes(&data_challenge.envelope, AUTHORITY, None)
+            .unwrap();
     let signature = STANDARD.encode(runner_key.sign(&data_transcript).to_bytes());
 
     let (status, body) = post_json(
@@ -644,11 +641,12 @@ async fn session_gate_and_purpose_discipline(pool: PgPool) {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "mismatched computer: {body}");
     assert_eq!(
-        body["error"]["code"],
-        json!("CHALLENGE_COMPUTER_MISMATCH")
+        status,
+        StatusCode::BAD_REQUEST,
+        "mismatched computer: {body}"
     );
+    assert_eq!(body["error"]["code"], json!("CHALLENGE_COMPUTER_MISMATCH"));
 
     // 同一个 challenge 仍可由其真实所属 Computer A 完成签发，证明拒绝发生在消费之前。
     let (status, body) = post_json(
@@ -665,7 +663,11 @@ async fn session_gate_and_purpose_discipline(pool: PgPool) {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "valid retry after mismatch: {body}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "valid retry after mismatch: {body}"
+    );
 
     // 正常签发后心跳可用；断言 audience 不属于 identity assertion。
     let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
