@@ -302,6 +302,22 @@ async fn schedule_retry(
     .bind(reason)
     .execute(&mut **tx)
     .await?;
+    if terminal {
+        tracing::error!(
+            %execution_id,
+            attempts = next_attempt,
+            reason,
+            "SEM execution allocation moved to dead-letter state"
+        );
+    } else {
+        tracing::warn!(
+            %execution_id,
+            attempts = next_attempt,
+            retry_after_seconds = delay,
+            reason,
+            "SEM execution allocation will retry"
+        );
+    }
     Ok(())
 }
 
