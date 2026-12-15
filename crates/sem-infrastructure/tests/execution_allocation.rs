@@ -270,3 +270,41 @@ async fn expired_allocator_lease_is_recovered_after_worker_crash(pool: PgPool) {
             .unwrap();
     assert_eq!(state, "completed");
 }
+
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn concurrent_executions_cannot_overbook_one_computer_slot(pool: PgPool) {
+    let (computer_id, _) = seed_eligible_runner(&pool).await;
+    let first_execution = Uuid::new_v4();
+    let second_execution = Uuid::new_v4();
+    seed_execution(&pool, first_execution).await;
+    seed_execution(&pool, second_execution).await;
+
+    let (first, second) = tokio::join!(
+        allocate_one(&pool, DataDispatchPolicy::default(), Uuid::new_v4()),
+        allocate_one(&pool, DataDispatchPolicy::default(), Uuid::new_v4())
+    );
+    first.unwrap();
+    second.unwrap();
+
+    let active_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM execution_delivery WHERE computer_id = $1 \
+         AND state IN ('queued', 'delivered', 'receipt_accepted')",
+    )
+    .bind(computer_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(active_count, 1);
+
+    let completed_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM execution_allocation_outbox \
+         WHERE execution_id IN ($1, $2) AND state = 'completed'",
+    )
+    .bind(first_execution)
+    .bind(second_execution)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(completed_count, 1);
+}
