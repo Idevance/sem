@@ -108,13 +108,12 @@ async fn submit_is_idempotent_per_request_id(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(outbox_count, 1);
-    let delivery_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM execution_delivery WHERE execution_id = $1",
-    )
-    .bind(execution_id)
-    .fetch_one(&pool_for_assert)
-    .await
-    .unwrap();
+    let delivery_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution_delivery WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool_for_assert)
+            .await
+            .unwrap();
     assert_eq!(delivery_count, 0);
 
     // Same semantic payload + request_id returns the original acceptance.
@@ -208,13 +207,12 @@ async fn unbound_release_is_fenced_and_idempotent(pool: PgPool) {
         first.release_disposition,
         ReleaseDisposition::UnboundReleaseFenced
     );
-    let outbox_state: String = sqlx::query_scalar(
-        "SELECT state FROM execution_allocation_outbox WHERE execution_id = $1",
-    )
-    .bind(execution_id)
-    .fetch_one(&pool_for_assert)
-    .await
-    .unwrap();
+    let outbox_state: String =
+        sqlx::query_scalar("SELECT state FROM execution_allocation_outbox WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool_for_assert)
+            .await
+            .unwrap();
     assert_eq!(outbox_state, "cancelled");
 
     // 重复 release（新 request_id，同一执行）→ duplicate echo 原 disposition。
