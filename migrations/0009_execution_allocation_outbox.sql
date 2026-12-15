@@ -52,3 +52,12 @@ ON CONFLICT (execution_id) DO NOTHING;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE execution_allocation_outbox TO sem_app;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER
     ON TABLE execution_allocation_outbox FROM PUBLIC;
+
+COMMENT ON TABLE execution_allocation_outbox IS
+    'Durable asynchronous allocation intent for accepted SEM executions; it is infrastructure state, not an execution binding.';
+COMMENT ON COLUMN execution_allocation_outbox.attempt_count IS
+    'Number of allocator attempts; also distinguishes pre-claim allocation retries without advancing binding_epoch.';
+COMMENT ON COLUMN inbox.payload_hash IS
+    'SHA-256 of RFC 8785 canonical semantic ExecutionRequest payload; NULL only for pre-0009 legacy rows until first duplicate retry backfills it.';
+COMMENT ON COLUMN execution_delivery.binding_epoch IS
+    'Provisional first-binding token while queued. D-1 V1 uses epoch 1; it becomes the current execution binding only when Runner claim commits. Safe pre-claim replacement retains epoch 1 and receives a new delivery_id.';
