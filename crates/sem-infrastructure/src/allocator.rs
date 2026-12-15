@@ -169,7 +169,7 @@ async fn process_leased(
         return Ok(());
     }
 
-    if prompt.as_bytes().len() as i64 > policy.prompt_max_bytes {
+    if prompt.len() as i64 > policy.prompt_max_bytes {
         sqlx::query(
             "UPDATE execution_allocation_outbox SET state = 'dead', attempt_count = attempt_count + 1, \
              last_error_code = 'PROMPT_TOO_LARGE', lease_owner = NULL, lease_expires_at = NULL, \
@@ -324,6 +324,7 @@ pub async fn reconcile_one_stale_queued(
                  AND c.status = 'active' AND r.status = 'active' \
                  AND h.accepting_work AND NOT h.draining \
                  AND h.last_beat_at > $1 AND h.supervisor_state IN ('healthy', 'degraded') \
+                 AND octet_length(d.prompt_body) <= $3 \
                  AND EXISTS (SELECT 1 FROM runner_resource_report rr \
                      WHERE rr.runner_id = r.runner_id AND rr.received_at > $2) \
                  AND NOT EXISTS (SELECT 1 FROM execution_delivery ad \
@@ -339,6 +340,7 @@ pub async fn reconcile_one_stale_queued(
     )
     .bind(liveness_floor)
     .bind(resource_floor)
+    .bind(policy.prompt_max_bytes)
     .fetch_optional(pool)
     .await?;
     let Some((execution_id, delivery_id)) = candidate else {
