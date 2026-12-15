@@ -355,7 +355,7 @@ pub async fn reconcile_one_missing_outbox(pool: &PgPool) -> Result<bool, sqlx::E
      SELECT execution_id, CASE WHEN has_delivery THEN 'completed' ELSE 'pending' END, \
          CASE WHEN has_delivery THEN now() ELSE NULL END \
      FROM candidate \
-     ON CONFLICT (execution_id) DO NOTHING RETURNING execution_id"",
+     ON CONFLICT (execution_id) DO NOTHING RETURNING execution_id",
     )
     .fetch_optional(pool)
     .await?;
