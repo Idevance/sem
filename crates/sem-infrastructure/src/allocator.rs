@@ -75,7 +75,7 @@ async fn lease_next(pool: &PgPool, worker_id: Uuid) -> Result<Option<Uuid>, sqlx
         return Ok(None);
     };
     sqlx::query(
-        "UPDATE execution_allocation_outbox SET state = 'leased', lease_owner = $2, \
+        "UPDATE execution_allocation_outbox SET state = 'leased', attempt_count = attempt_count + 1, lease_owner = $2, \
          lease_expires_at = now() + ($3 * interval '1 second'), updated_at = now() \
          WHERE execution_id = $1",
     )
@@ -171,7 +171,7 @@ async fn process_leased(
 
     if prompt.len() as i64 > policy.prompt_max_bytes {
         sqlx::query(
-            "UPDATE execution_allocation_outbox SET state = 'dead', attempt_count = attempt_count + 1, \
+            "UPDATE execution_allocation_outbox SET state = 'dead', \
              last_error_code = 'PROMPT_TOO_LARGE', lease_owner = NULL, lease_expires_at = NULL, \
              updated_at = now() WHERE execution_id = $1",
         )
@@ -228,7 +228,7 @@ async fn process_leased(
         .await?;
     } else {
         sqlx::query(
-            "UPDATE execution_allocation_outbox SET state = 'completed', attempt_count = attempt_count + 1, \
+            "UPDATE execution_allocation_outbox SET state = 'completed', \
              completed_at = now(), last_error_code = NULL, lease_owner = NULL, lease_expires_at = NULL, \
              updated_at = now() WHERE execution_id = $1",
         )
@@ -284,7 +284,7 @@ async fn schedule_retry(
     created_at: chrono::DateTime<Utc>,
     reason: &str,
 ) -> Result<(), sqlx::Error> {
-    let next_attempt = attempts.saturating_add(1);
+    let next_attempt = attempts;
     let expired = created_at < Utc::now() - Duration::hours(MAX_AGE_HOURS);
     let terminal = next_attempt >= MAX_ATTEMPTS || expired;
     let delay = 2_i64.pow(next_attempt.min(6) as u32).min(60);
