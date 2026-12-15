@@ -26,13 +26,21 @@ pub fn spawn_allocator_worker(
         let worker_id = Uuid::new_v4();
         tracing::info!(%worker_id, "SEM delivery allocator started");
         loop {
-            let progressed = match reconcile_one_stale_queued(&pool, policy).await {
+            let missing_outbox = match reconcile_one_missing_outbox(&pool).await {
+                Ok(value) => value,
+                Err(error) => {
+                    tracing::error!(%error, "missing allocation outbox reconciliation failed");
+                    false
+                }
+            };
+            let stale_delivery = match reconcile_one_stale_queued(&pool, policy).await {
                 Ok(value) => value,
                 Err(error) => {
                     tracing::error!(%error, "stale queued delivery reconciliation failed");
                     false
                 }
             };
+            let progressed = missing_outbox || stale_delivery;
             let allocated = match allocate_one(&pool, policy, worker_id).await {
                 Ok(value) => value,
                 Err(error) => {
@@ -323,6 +331,35 @@ async fn schedule_retry(
         );
     }
     Ok(())
+}
+
+/// Repair accepted executions that predate the allocator rollout or whose
+/// allocation intent was lost before D-1. This covers the schema-first rolling
+/// upgrade window where an old SEM binary can still accept work without writing
+/// the new outbox. It is idempotent and never creates work for bound/released or
+/// already-deliverable executions.
+pub async fn reconcile_one_missing_outbox(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    let inserted = sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO execution_allocation_outbox (execution_id, state) \\
+         SELECT e.execution_id, 'pending' FROM execution e \\
+         WHERE e.infrastructure_state = 'accepted' \\
+           AND e.binding_epoch IS NULL AND e.runner_id IS NULL AND e.release_id IS NULL \\
+           AND NOT EXISTS (SELECT 1 FROM execution_allocation_outbox o \\
+               WHERE o.execution_id = e.execution_id) \\
+           AND NOT EXISTS (SELECT 1 FROM execution_delivery d \\
+               WHERE d.execution_id = e.execution_id \\
+                 AND d.state IN ('queued', 'delivered', 'receipt_accepted')) \\
+         ORDER BY e.observed_at, e.execution_id LIMIT 1 \\
+         ON CONFLICT (execution_id) DO NOTHING RETURNING execution_id",
+    )
+    .fetch_optional(pool)
+    .await?;
+    if let Some(execution_id) = inserted {
+        tracing::warn!(%execution_id, "repaired missing SEM allocation outbox item");
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 /// Retract one queued delivery whose Computer/Runner no longer satisfies the
