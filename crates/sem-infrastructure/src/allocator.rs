@@ -18,7 +18,10 @@ const MAX_AGE_HOURS: i64 = 24;
 const IDLE_SLEEP: StdDuration = StdDuration::from_millis(500);
 
 /// Start the process-local allocator loop. Database state remains authoritative.
-pub fn spawn_allocator_worker(pool: PgPool, policy: DataDispatchPolicy) -> tokio::task::JoinHandle<()> {
+pub fn spawn_allocator_worker(
+    pool: PgPool,
+    policy: DataDispatchPolicy,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let worker_id = Uuid::new_v4();
         tracing::info!(%worker_id, "SEM delivery allocator started");
@@ -96,7 +99,16 @@ async fn process_leased(
     // Global lock order: execution → outbox → delivery.
     let execution = sqlx::query_as::<
         _,
-        (String, Option<i64>, Option<Uuid>, Option<Uuid>, String, String, String, Option<Uuid>),
+        (
+            String,
+            Option<i64>,
+            Option<Uuid>,
+            Option<Uuid>,
+            String,
+            String,
+            String,
+            Option<Uuid>,
+        ),
     >(
         "SELECT infrastructure_state, binding_epoch, runner_id, release_id, \
          prompt_content_type, prompt_body, harness_profile, correlation_id \
@@ -105,7 +117,17 @@ async fn process_leased(
     .bind(execution_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((infrastructure_state, binding_epoch, _runner_id, release_id, content_type, prompt, harness, correlation_id)) = execution else {
+    let Some((
+        infrastructure_state,
+        binding_epoch,
+        _runner_id,
+        release_id,
+        content_type,
+        prompt,
+        harness,
+        correlation_id,
+    )) = execution
+    else {
         sqlx::query(
             "UPDATE execution_allocation_outbox SET state = 'dead', last_error_code = 'EXECUTION_MISSING', \
              lease_owner = NULL, lease_expires_at = NULL, updated_at = now() \
@@ -162,7 +184,14 @@ async fn process_leased(
 
     let candidate = select_candidate(&mut tx, policy).await?;
     let Some((computer_id, runner_id)) = candidate else {
-        schedule_retry(&mut tx, execution_id, attempts, created_at, "NO_ELIGIBLE_COMPUTER").await?;
+        schedule_retry(
+            &mut tx,
+            execution_id,
+            attempts,
+            created_at,
+            "NO_ELIGIBLE_COMPUTER",
+        )
+        .await?;
         tx.commit().await?;
         return Ok(());
     };
@@ -189,7 +218,14 @@ async fn process_leased(
     .await?;
 
     if inserted.is_none() {
-        schedule_retry(&mut tx, execution_id, attempts, created_at, "COMPUTER_SLOT_OCCUPIED").await?;
+        schedule_retry(
+            &mut tx,
+            execution_id,
+            attempts,
+            created_at,
+            "COMPUTER_SLOT_OCCUPIED",
+        )
+        .await?;
     } else {
         sqlx::query(
             "UPDATE execution_allocation_outbox SET state = 'completed', attempt_count = attempt_count + 1, \
