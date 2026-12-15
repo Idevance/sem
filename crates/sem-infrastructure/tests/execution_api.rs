@@ -467,13 +467,12 @@ async fn unbound_release_retracts_queued_delivery(pool: PgPool) {
         release_requested.is_none(),
         "retracted queued delivery never hands out a release"
     );
-    let outbox_state: String = sqlx::query_scalar(
-        "SELECT state FROM execution_allocation_outbox WHERE execution_id = $1",
-    )
-    .bind(execution_id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let outbox_state: String =
+        sqlx::query_scalar("SELECT state FROM execution_allocation_outbox WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(outbox_state, "cancelled");
 
     // 受理后快照推进到 release_requested。
