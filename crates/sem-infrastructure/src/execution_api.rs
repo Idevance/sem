@@ -241,7 +241,7 @@ async fn submit_execution(
          SELECT execution_id, CASE WHEN has_delivery THEN 'completed' ELSE 'pending' END, \
              CASE WHEN has_delivery THEN now() ELSE NULL END \
          FROM candidate \
-         ON CONFLICT (execution_id) DO NOTHING"",
+         ON CONFLICT (execution_id) DO NOTHING",
         )
         .bind(payload.execution_id)
         .execute(&mut *tx)
