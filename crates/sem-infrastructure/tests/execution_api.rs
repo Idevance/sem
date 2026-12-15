@@ -1470,3 +1470,616 @@ async fn release_blocks_on_claim_execution_lock_not_delivery(pool: PgPool) {
     .unwrap();
     assert!(handed.is_some(), "handover must stamp release_delivered_at");
 }
+
+// ---------------------------------------------------------------------------
+// D-1 并发最终验证：真实生产 Runner poll/claim 端点 × stale reallocation /
+// release（独立审查要求的真实端点并发对拍；全部真实 PostgreSQL migration，
+// 顺序由 pg_blocking_pids 行锁屏障确定性控制，不靠 sleep 或 task 启动序）。
+// ---------------------------------------------------------------------------
+
+/// enroll/admin 路径的 noop signer/verifier（enroll 流程不使用签名/验签）。
+struct FixtureNoopSigner;
+impl sem_application::identity_ports::ServiceKeySigner for FixtureNoopSigner {
+    fn key_id(&self) -> &str {
+        "admin-unused"
+    }
+    fn sign(&self, _: &[u8]) -> Result<[u8; 64], sem_domain::IdentityError> {
+        Err(sem_domain::IdentityError::SignatureInvalid)
+    }
+}
+struct FixtureNoopVerifier;
+impl sem_application::identity_ports::RunnerKeyVerifier for FixtureNoopVerifier {
+    fn verify(
+        &self,
+        _: &[u8; 32],
+        _: &[u8],
+        _: &[u8; 64],
+    ) -> Result<(), sem_domain::IdentityError> {
+        Err(sem_domain::IdentityError::SignatureInvalid)
+    }
+}
+
+/// 真实 Runner 通道完整夹具：生产 identity router + 真实 enroll/redeem +
+/// PoP 数据会话 + 真实 heartbeat/资源上报端点。后续 poll 走同一 router。
+async fn spawn_real_runner_fixture(
+    pool: &PgPool,
+) -> (axum::Router, String, uuid::Uuid, uuid::Uuid) {
+    use sem_application::identity_ports::IdentityPorts;
+    use sem_infrastructure::identity::crypto::{
+        Ed25519RunnerKeyVerifier, OsIdGenerator, OsRandomSource, ServiceKeySignerAdapter,
+        Sha256CodeHasher, SystemClock,
+    };
+    use sem_infrastructure::identity::{CanonicalAuthority, ChannelMode, RunnerChannelState};
+
+    let service_key = runner_service_key();
+    let sem_public: VerifyingKey = service_key.signing().verifying_key();
+    let ports = IdentityPorts {
+        clock: std::sync::Arc::new(SystemClock),
+        ids: std::sync::Arc::new(OsIdGenerator),
+        random: std::sync::Arc::new(OsRandomSource),
+        hasher: std::sync::Arc::new(Sha256CodeHasher),
+        verifier: std::sync::Arc::new(Ed25519RunnerKeyVerifier),
+        signer: std::sync::Arc::new(ServiceKeySignerAdapter::new(service_key)),
+    };
+    let state = RunnerChannelState {
+        mode: ChannelMode::InternalHttp,
+        trusted_ingress_token: Some(RUNNER_INGRESS_TOKEN.into()),
+        authority: Some(CanonicalAuthority::parse(RUNNER_AUTHORITY).unwrap()),
+        ports: std::sync::Arc::new(ports),
+        pool: pool.clone(),
+        dispatch: Default::default(),
+    };
+    let runner_app = sem_infrastructure::identity::router(std::sync::Arc::new(state));
+
+    // 真实 enroll（issue_enrollment + redeem 端点）。
+    use sem_application::identity::{issue_enrollment, IssueEnrollmentCommand};
+    use sem_infrastructure::identity::store::PgIdentityTx;
+    let admin_ports = sem_application::identity_ports::IdentityPorts {
+        clock: std::sync::Arc::new(sem_infrastructure::identity::crypto::SystemClock),
+        ids: std::sync::Arc::new(sem_infrastructure::identity::crypto::OsIdGenerator),
+        random: std::sync::Arc::new(sem_infrastructure::identity::crypto::OsRandomSource),
+        hasher: std::sync::Arc::new(sem_infrastructure::identity::crypto::Sha256CodeHasher),
+        verifier: std::sync::Arc::new(FixtureNoopVerifier),
+        signer: std::sync::Arc::new(FixtureNoopSigner),
+    };
+    let runner_key = SigningKey::from_bytes(&[71u8; 32]);
+    let issued = {
+        let mut tx = PgIdentityTx::begin(pool).await.unwrap();
+        let issued = issue_enrollment(
+            &mut tx,
+            &admin_ports,
+            IssueEnrollmentCommand {
+                display_name: "d1-concurrency-it".into(),
+                operator: "test".into(),
+                ttl_seconds: None,
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        issued
+    };
+    let public_key = STANDARD.encode(runner_key.verifying_key().to_bytes());
+    let (status, body) = runner_post(
+        &runner_app,
+        "/internal/runner/v1/enrollments/redeem",
+        runner_envelope(
+            "runner.enrollment.redeem",
+            json!({
+                "computer_id": issued.computer_id,
+                "enrollment_code": issued.code,
+                "public_key": public_key,
+                "algorithm": "ed25519",
+            }),
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "redeem: {body}");
+    let computer_id: uuid::Uuid = body["computer_id"].as_str().unwrap().parse().unwrap();
+    let runner_id: uuid::Uuid = body["runner_id"].as_str().unwrap().parse().unwrap();
+
+    // 真实数据会话（PoP 四步序）。
+    let session_id = open_data_session(&runner_app, &sem_public, &runner_key, computer_id).await;
+
+    // 真实 heartbeat + 资源上报端点（派发资格夹具）。
+    post_fresh_heartbeat(&runner_app, &session_id).await;
+    let (status, body) = runner_post(
+        &runner_app,
+        "/internal/runner/v1/data/resource-reports",
+        runner_envelope(
+            "runner.data.resource_report",
+            json!({"sampled_at": 1u64, "cpu": {"logical_cores": {"value": 4}}}),
+        ),
+        Some(&session_id),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "report: {body}");
+
+    (runner_app, session_id, computer_id, runner_id)
+}
+
+/// 通过真实 heartbeat 端点把 last_beat_at 刷新为 now()（恢复派发资格）。
+async fn post_fresh_heartbeat(runner_app: &axum::Router, session_id: &str) {
+    let (status, body) = runner_post(
+        runner_app,
+        "/internal/runner/v1/data/heartbeats",
+        runner_envelope(
+            "runner.data.heartbeat",
+            json!({
+                "supervisor_state": "healthy",
+                "accepting_work": true,
+                "draining": false,
+                "active_execution_count": 0,
+            }),
+        ),
+        Some(session_id),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "heartbeat: {body}");
+}
+
+/// 真实 poll 请求（生产 poll_endpoint → claim_once 全链）。
+async fn real_poll(
+    runner_app: &axum::Router,
+    session_id: &str,
+    wait_ms: u64,
+) -> (axum::http::StatusCode, Value) {
+    runner_post(
+        runner_app,
+        "/internal/runner/v1/data/executions/poll",
+        runner_envelope("runner.data.execution_poll", json!({"wait_ms": wait_ms})),
+        Some(session_id),
+    )
+    .await
+}
+
+/// TEST-01（claim 先赢，双真实端点）：真实 poll 在 claim_once 中先取
+/// execution 行锁、停泊在 delivery UPDATE（屏障事务持 delivery 行锁）；
+/// 此时 stale reallocation 进入生产 reconcile 路径，被 pg_blocking_pids
+/// 证实停泊在 claim 持有的 execution 行锁上；屏障提交后 claim 绑定提交，
+/// reconcile 锁下重验失败退出。全链无死锁、无第二条投递、无错误重绑。
+#[sqlx::test(migrations = "../../migrations")]
+async fn real_claim_wins_and_parks_stale_reconciliation_on_execution_lock(pool: PgPool) {
+    use sem_infrastructure::allocator::{allocate_one, reconcile_one_stale_queued};
+    use sem_infrastructure::identity::DataDispatchPolicy;
+
+    let pool_for_assert = pool.clone();
+    let base = spawn_server(pool).await;
+    let platform = client(&base);
+    let (runner_app, session_id, _computer_id, runner_id) =
+        spawn_real_runner_fixture(&pool_for_assert).await;
+
+    // 平台受理 + 真实 allocator 创建 queued 投递（生产 writer，非夹具 insert）。
+    let execution_id = uuid::Uuid::new_v4();
+    platform
+        .submit_execution(submit_request(execution_id, uuid::Uuid::new_v4()))
+        .await
+        .expect("submit");
+    assert!(allocate_one(
+        &pool_for_assert,
+        DataDispatchPolicy::default(),
+        uuid::Uuid::new_v4()
+    )
+    .await
+    .expect("allocator creates the queued delivery"));
+    let delivery_id: uuid::Uuid = sqlx::query_scalar(
+        "SELECT delivery_id FROM execution_delivery WHERE execution_id = $1 AND state = 'queued'",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
+
+    // 锁屏障：持 delivery 行锁，让真实 claim_once 停泊在 delivery UPDATE
+    // （该语句在 execution FOR UPDATE 之后，故停泊即证明 claim 持有
+    // execution 行锁——生产代码语句序固定，无需修改生产代码）。
+    let mut barrier = pool_for_assert.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM execution_delivery WHERE delivery_id = $1 FOR UPDATE")
+        .bind(delivery_id)
+        .fetch_optional(&mut *barrier)
+        .await
+        .unwrap();
+    let barrier_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *barrier)
+        .await
+        .unwrap();
+
+    let poll_app = runner_app.clone();
+    let poll_session = session_id.clone();
+    let poll_task = tokio::spawn(async move { real_poll(&poll_app, &poll_session, 0).await });
+    let claim_pid = wait_for_blocked_by(
+        &pool_for_assert,
+        barrier_pid,
+        std::time::Duration::from_secs(10),
+    )
+    .await;
+
+    // Runner 失声（夹具直改心跳行；生产语义等价于心跳停发）→ queued 投递
+    // 成为 stale reallocation 候选。
+    sqlx::query(
+        "UPDATE runner_heartbeat_state SET last_beat_at = now() - interval '2 hours' \
+         WHERE runner_id = $1",
+    )
+    .bind(runner_id)
+    .execute(&pool_for_assert)
+    .await
+    .unwrap();
+
+    // 生产 reconcile 进入：初始候选读可见 queued（claim 未提交），随后必须
+    // 停泊在 claim 持有的 execution 行锁上（锁序证据）。
+    let reconcile_pool = pool_for_assert.clone();
+    let reconcile_task = tokio::spawn(async move {
+        reconcile_one_stale_queued(&reconcile_pool, DataDispatchPolicy::default()).await
+    });
+    let reconcile_pid = wait_for_blocked_by(
+        &pool_for_assert,
+        claim_pid,
+        std::time::Duration::from_secs(10),
+    )
+    .await;
+    assert_ne!(
+        reconcile_pid, claim_pid,
+        "reconciliation must be the blocked backend"
+    );
+
+    // Runner 恢复心跳：这里必须用夹具直写心跳行——真实 heartbeat 端点的
+    // 会话中间件会 UPDATE runner_data_session.last_seen_at，而 claim 事务
+    // 恰持有该行的 FOR SHARE 锁直至提交，屏障期间走端点会构造出
+    // heartbeat→claim→barrier→测试线程 的循环等待（已在真实数据库中复现
+    // 并定位）。心跳行直写与 heartbeat 端点的持久化效果等价；真实端点在
+    // 本夹具构建与 TEST-02（无 claim 停泊窗口）均有真实覆盖。claim 的
+    // 资格谓词在其 UPDATE 时点重新求值，恢复后的心跳使其成立。
+    sqlx::query("UPDATE runner_heartbeat_state SET last_beat_at = now() WHERE runner_id = $1")
+        .bind(runner_id)
+        .execute(&pool_for_assert)
+        .await
+        .unwrap();
+
+    barrier.commit().await.unwrap();
+    let (poll_status, poll_body) = poll_task.await.unwrap();
+    assert_eq!(poll_status, axum::http::StatusCode::OK, "poll: {poll_body}");
+    let deliveries = poll_body["deliveries"].as_array().unwrap();
+    assert_eq!(deliveries.len(), 1, "real claim must win: {poll_body}");
+    assert_eq!(deliveries[0]["delivery_id"], json!(delivery_id));
+
+    assert!(
+        !reconcile_task
+            .await
+            .unwrap()
+            .expect("reconcile must not error"),
+        "reconciliation must bail once the real claim has bound the execution"
+    );
+
+    // 终态：真实 claim 的绑定恰一次建立，投递 delivered，无第二条有效投递。
+    let (delivery_state, binding): (String, (Option<uuid::Uuid>, Option<i64>)) = sqlx::query_as(
+        "SELECT (SELECT state FROM execution_delivery WHERE delivery_id = $1), \
+         (SELECT (runner_id, binding_epoch) FROM execution WHERE execution_id = $2)",
+    )
+    .bind(delivery_id)
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
+    assert_eq!(
+        delivery_state, "delivered",
+        "claimed delivery must not be retracted"
+    );
+    assert_eq!(binding, (Some(runner_id), Some(1)));
+    let (active_count, total_count): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE state IN ('queued', 'delivered', 'receipt_accepted')), \
+         count(*) FROM execution_delivery WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
+    assert_eq!((active_count, total_count), (1, 1));
+    let (outbox_state, release_id): (String, Option<uuid::Uuid>) = sqlx::query_as(
+        "SELECT (SELECT state FROM execution_allocation_outbox WHERE execution_id = $1), \
+         (SELECT release_id FROM execution WHERE execution_id = $1)",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
+    assert_eq!(outbox_state, "completed");
+    assert_eq!(release_id, None);
+}
+
+/// TEST-02（stale reallocation 先赢）：真实 reconcile 先撤回失格 queued
+/// 投递；Runner 心跳经真实端点恢复资格后，真实 poll 不得返回已撤回投递、
+/// 不得绑定 execution、不得复活 retracted 行。
+#[sqlx::test(migrations = "../../migrations")]
+async fn real_poll_cannot_retrieve_retracted_delivery_after_reconciliation_wins(pool: PgPool) {
+    use sem_infrastructure::allocator::{allocate_one, reconcile_one_stale_queued};
+    use sem_infrastructure::identity::DataDispatchPolicy;
+
+    let pool_for_assert = pool.clone();
+    let base = spawn_server(pool).await;
+    let platform = client(&base);
+    let (runner_app, session_id, _computer_id, runner_id) =
+        spawn_real_runner_fixture(&pool_for_assert).await;
+
+    let execution_id = uuid::Uuid::new_v4();
+    platform
+        .submit_execution(submit_request(execution_id, uuid::Uuid::new_v4()))
+        .await
+        .expect("submit");
+    assert!(allocate_one(
+        &pool_for_assert,
+        DataDispatchPolicy::default(),
+        uuid::Uuid::new_v4()
+    )
+    .await
+    .expect("allocator creates the queued delivery"));
+    let delivery_id: uuid::Uuid = sqlx::query_scalar(
+        "SELECT delivery_id FROM execution_delivery WHERE execution_id = $1 AND state = 'queued'",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
+
+    // Runner 失声 → 生产 reconcile 先赢：撤回旧投递、意图转 retry_wait。
+    sqlx::query(
+        "UPDATE runner_heartbeat_state SET last_beat_at = now() - interval '2 hours' \
+         WHERE runner_id = $1",
+    )
+    .bind(runner_id)
+    .execute(&pool_for_assert)
+    .await
+    .unwrap();
+    assert!(
+        reconcile_one_stale_queued(&pool_for_assert, DataDispatchPolicy::default())
+            .await
+            .expect("reconciliation retracts the ineligible queued delivery")
+    );
+    let (delivery_state, outbox_state): (String, String) = sqlx::query_as(
+        "SELECT (SELECT state FROM execution_delivery WHERE delivery_id = $1), \
+         (SELECT state FROM execution_allocation_outbox WHERE execution_id = $2)",
+    )
+    .bind(delivery_id)
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
+    assert_eq!(
+        (delivery_state.as_str(), outbox_state.as_str()),
+        ("retracted", "retry_wait")
+    );
+
+    // Runner 经真实 heartbeat 端点恢复资格，再次真实 poll。
+    post_fresh_heartbeat(&runner_app, &session_id).await;
+    let (status, body) = real_poll(&runner_app, &session_id, 0).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "poll: {body}");
+    assert_eq!(
+        body["deliveries"].as_array().unwrap().len(),
+        0,
+        "retracted delivery must not be claimable: {body}"
+    );
+
+    // 终态：execution 仍未绑定；retracted 未被复活；无错误绑定。
+    let (delivery_state, binding, release_id): (
+        String,
+        (Option<uuid::Uuid>, Option<i64>),
+        Option<uuid::Uuid>,
+    ) = sqlx::query_as(
+        "SELECT (SELECT state FROM execution_delivery WHERE delivery_id = $1), \
+         (SELECT (runner_id, binding_epoch) FROM execution WHERE execution_id = $2), \
+         (SELECT release_id FROM execution WHERE execution_id = $2)",
+    )
+    .bind(delivery_id)
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
+    assert_eq!(delivery_state, "retracted");
+    assert_eq!(binding, (None, None));
+    assert_eq!(release_id, None);
+    let delivery_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution_delivery WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool_for_assert)
+            .await
+            .unwrap();
+    assert_eq!(delivery_count, 1, "no second delivery may appear");
+}
+
+/// TEST-03（真实 claim × 真实 release，双顺序）：
+/// ① claim 先赢——真实 poll 停泊于 delivery UPDATE（持 execution 锁），
+///    真实签名 release 被 pg_blocking_pids 证实停泊在 claim 的 execution
+///    锁上；屏障提交后 claim 绑定，release 按既定栅栏语义获得 dispatch-wins
+///    409（附实际 epoch 1），绝不出现 retracted+bound 的矛盾终态；
+/// ② release 先赢——真实 release 终结 queued 投递并取消意图，随后真实
+///    poll 拿不到任何投递、execution 不绑定、allocator 不得重新派发。
+#[sqlx::test(migrations = "../../migrations")]
+async fn real_claim_and_real_release_serialize_on_execution_lock(pool: PgPool) {
+    use sem_infrastructure::allocator::allocate_one;
+    use sem_infrastructure::identity::DataDispatchPolicy;
+
+    let pool_for_assert = pool.clone();
+    let base = spawn_server(pool).await;
+    let platform = client(&base);
+    let (runner_app, session_id, _computer_id, runner_id) =
+        spawn_real_runner_fixture(&pool_for_assert).await;
+
+    // —— 顺序 ①：claim 先赢 ——
+    let execution_id = uuid::Uuid::new_v4();
+    platform
+        .submit_execution(submit_request(execution_id, uuid::Uuid::new_v4()))
+        .await
+        .expect("submit");
+    assert!(allocate_one(
+        &pool_for_assert,
+        DataDispatchPolicy::default(),
+        uuid::Uuid::new_v4()
+    )
+    .await
+    .expect("allocator creates the queued delivery"));
+    let delivery_id: uuid::Uuid = sqlx::query_scalar(
+        "SELECT delivery_id FROM execution_delivery WHERE execution_id = $1 AND state = 'queued'",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
+
+    let mut barrier = pool_for_assert.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM execution_delivery WHERE delivery_id = $1 FOR UPDATE")
+        .bind(delivery_id)
+        .fetch_optional(&mut *barrier)
+        .await
+        .unwrap();
+    let barrier_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *barrier)
+        .await
+        .unwrap();
+
+    let poll_app = runner_app.clone();
+    let poll_session = session_id.clone();
+    let poll_task = tokio::spawn(async move { real_poll(&poll_app, &poll_session, 0).await });
+    let claim_pid = wait_for_blocked_by(
+        &pool_for_assert,
+        barrier_pid,
+        std::time::Duration::from_secs(10),
+    )
+    .await;
+
+    // 真实签名 unbound release 并发进入：其第一条语句（execution FOR UPDATE）
+    // 必须停泊在 claim 持有的 execution 行锁上（R3-01 全局序证据）。
+    let release_platform = client(&base);
+    let release_task = tokio::spawn(async move {
+        release_platform
+            .request_release(ReleaseExecutionRequest {
+                request_id: uuid::Uuid::new_v4(),
+                message_id: uuid::Uuid::new_v4(),
+                correlation_id: None,
+                payload: ExecutionReleaseRequest::Unbound(UnboundReleaseRequest {
+                    execution_id,
+                    release_id: uuid::Uuid::new_v4(),
+                    expected_binding: ExpectedBindingUnbound,
+                }),
+            })
+            .await
+    });
+    let release_pid = wait_for_blocked_by(
+        &pool_for_assert,
+        claim_pid,
+        std::time::Duration::from_secs(10),
+    )
+    .await;
+    assert_ne!(
+        release_pid, claim_pid,
+        "release must be the backend blocked by claim"
+    );
+
+    barrier.commit().await.unwrap();
+    let (poll_status, poll_body) = poll_task.await.unwrap();
+    assert_eq!(poll_status, axum::http::StatusCode::OK, "poll: {poll_body}");
+    assert_eq!(
+        poll_body["deliveries"].as_array().unwrap().len(),
+        1,
+        "{poll_body}"
+    );
+    match release_task.await.unwrap() {
+        Err(idevance_sem_sdk::SemSdkError::FencingConflict(
+            idevance_sem_sdk::FencingConflict::DispatchWins {
+                actual_binding_epoch,
+            },
+        )) => assert_eq!(
+            actual_binding_epoch, 1,
+            "dispatch wins with the actual epoch"
+        ),
+        other => panic!("expected DispatchWins fencing, got {other:?}"),
+    }
+
+    let (delivery_state, binding): (String, (Option<uuid::Uuid>, Option<i64>)) = sqlx::query_as(
+        "SELECT (SELECT state FROM execution_delivery WHERE delivery_id = $1), \
+         (SELECT (runner_id, binding_epoch) FROM execution WHERE execution_id = $2)",
+    )
+    .bind(delivery_id)
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
+    assert_eq!(
+        delivery_state, "delivered",
+        "claim-first must never retract"
+    );
+    assert_eq!(binding, (Some(runner_id), Some(1)));
+
+    // —— 顺序 ②：release 先赢 ——
+    // 顺序 ① 的 Computer 槽位仍被其 delivered 投递占据（C3 部分唯一索引），
+    // allocator 正确地不会向它派第二条；顺序 ② 用一台全新真实 Runner/Computer
+    // 夹具承载 release-first 场景。
+    let (runner_app2, session_id2, _computer_id2, _runner_id2) =
+        spawn_real_runner_fixture(&pool_for_assert).await;
+    let execution_id = uuid::Uuid::new_v4();
+    platform
+        .submit_execution(submit_request(execution_id, uuid::Uuid::new_v4()))
+        .await
+        .expect("submit");
+    assert!(allocate_one(
+        &pool_for_assert,
+        DataDispatchPolicy::default(),
+        uuid::Uuid::new_v4()
+    )
+    .await
+    .expect("allocator creates the queued delivery"));
+
+    let release = platform
+        .request_release(ReleaseExecutionRequest {
+            request_id: uuid::Uuid::new_v4(),
+            message_id: uuid::Uuid::new_v4(),
+            correlation_id: None,
+            payload: ExecutionReleaseRequest::Unbound(UnboundReleaseRequest {
+                execution_id,
+                release_id: uuid::Uuid::new_v4(),
+                expected_binding: ExpectedBindingUnbound,
+            }),
+        })
+        .await
+        .expect("release-first must be accepted");
+    assert_eq!(
+        release.release_disposition,
+        ReleaseDisposition::UnboundReleaseFenced
+    );
+
+    // 真实 poll 在 release 之后：不得领取、不得绑定。
+    let (status, body) = real_poll(&runner_app2, &session_id2, 0).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "poll: {body}");
+    assert_eq!(body["deliveries"].as_array().unwrap().len(), 0, "{body}");
+    let (binding, release_state, outbox_state): (
+        (Option<uuid::Uuid>, Option<i64>),
+        String,
+        String,
+    ) = sqlx::query_as(
+        "SELECT (SELECT (runner_id, binding_epoch) FROM execution WHERE execution_id = $1), \
+             (SELECT infrastructure_state FROM execution WHERE execution_id = $1), \
+             (SELECT state FROM execution_allocation_outbox WHERE execution_id = $1)",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
+    assert_eq!(binding, (None, None), "release-first must never bind");
+    assert_eq!(release_state, "release_requested");
+    assert_eq!(outbox_state, "cancelled");
+
+    // 已释放 Execution 不得被 allocator 重新派发。
+    assert!(!allocate_one(
+        &pool_for_assert,
+        DataDispatchPolicy::default(),
+        uuid::Uuid::new_v4()
+    )
+    .await
+    .expect("allocator must be a no-op for released execution"));
+    let delivery_states: Vec<String> =
+        sqlx::query_scalar("SELECT state FROM execution_delivery WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_all(&pool_for_assert)
+            .await
+            .unwrap();
+    assert_eq!(delivery_states, vec!["retracted".to_string()]);
+}
