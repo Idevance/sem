@@ -57,7 +57,10 @@ fn client(base_url: &str) -> SemClient {
             Ed25519RequestSigner::new(TEST_SEED_B64, "ai-pm-key-v1").expect("request signer"),
         ),
         response_verifier: Arc::new(Ed25519ResponseVerifier::new(Arc::new(peer_keys))),
-        request_timeout: std::time::Duration::from_secs(10),
+        // 60s：屏障用例里真实签名请求（release）可能与停泊事务、饱和数据库
+        // 并存；客户端超时必须宽于锁屏障观察窗口（30s），否则请求会在客户端
+        // 侧先死，锁屏障证据失效（已真实复现 10s 超时）。
+        request_timeout: std::time::Duration::from_secs(60),
         max_response_bytes: 2 * 1024 * 1024,
     };
     SemClient::new(config).expect("client")
@@ -1157,9 +1160,35 @@ async fn open_data_session(
 // R3-01：Claim×Release 行锁全局序——claim 先赢镜像场景（真 PostgreSQL）
 // ---------------------------------------------------------------------------
 
+/// 观察专用连接池：`#[sqlx::test]` 交给测试的池上限为 5 连接，而屏障
+/// 用例中 claim / reconcile / release 的停泊事务必须持有处理器池连接
+/// 直到屏障提交；若屏障事务与 pg_blocking_pids 探针与之共用同一池，在
+/// 多用例并行把数据库 saturate 时会被 acquire 排队饿死（已真实复现
+/// PoolTimedOut）。按 DATABASE_URL 直连同一测试库另开观察池，使观测
+/// 通道（屏障 + 探针）的容量与处理器通道互不影响。
+async fn observer_pool(test_pool: &PgPool) -> PgPool {
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(test_pool)
+        .await
+        .expect("current database");
+    let mut url = url::Url::parse(&std::env::var("DATABASE_URL").expect("DATABASE_URL set"))
+        .expect("DATABASE_URL parses");
+    url.set_path(&database);
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(10)
+        .connect(url.as_str())
+        .await
+        .expect("observer pool connects to the test database")
+}
+
+/// pg_stat_activity 超时现场行：(pid, state, wait_event_type, wait_event, query)。
+type PgActivityRow = (i32, Option<String>, Option<String>, Option<String>, String);
+
 /// 确定性锁屏障：等待某个后端事务被 `blocker_pid` 阻塞（以
 /// pg_stat_activity/pg_blocking_pids 的真实数据库状态为同步点，
-/// 不靠 sleep 猜测时序），返回被阻塞的 pid。
+/// 不靠 sleep 猜测时序），返回被阻塞的 pid。超时即失败，但失败前先
+/// dump 本测试库全部后端的真实状态（state/wait_event/当前语句），把
+/// 锁屏障证据失败变成可审计的现场。
 async fn wait_for_blocked_by(pool: &PgPool, blocker_pid: i32, timeout: std::time::Duration) -> i32 {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -1174,10 +1203,19 @@ async fn wait_for_blocked_by(pool: &PgPool, blocker_pid: i32, timeout: std::time
         if let Some(pid) = blocked {
             return pid;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "no backend became blocked by pid {blocker_pid} within {timeout:?}"
-        );
+        if tokio::time::Instant::now() >= deadline {
+            let rows: Vec<PgActivityRow> = sqlx::query_as(
+                "SELECT pid, state, wait_event_type, wait_event, coalesce(left(query, 160), '') \
+                     FROM pg_stat_activity WHERE datname = current_database()",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+            panic!(
+                "no backend became blocked by pid {blocker_pid} within {timeout:?}; \
+                 backends at timeout: {rows:?}"
+            );
+        }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
@@ -1194,6 +1232,7 @@ async fn wait_for_blocked_by(pool: &PgPool, blocker_pid: i32, timeout: std::time
 #[sqlx::test(migrations = "../../migrations")]
 async fn release_blocks_on_claim_execution_lock_not_delivery(pool: PgPool) {
     let pool1 = pool.clone();
+    let obs = observer_pool(&pool).await;
     let base = spawn_server(pool1).await;
     let platform = client(&base);
 
@@ -1330,17 +1369,8 @@ async fn release_blocks_on_claim_execution_lock_not_delivery(pool: PgPool) {
         .expect("submit");
     let delivery_id = seed_queued_delivery(&pool, execution_id, runner_id, computer_id).await;
 
-    // T2：持有 delivery 行锁。
-    let mut t2 = pool.begin().await.unwrap();
-    let barrier_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *t2)
-        .await
-        .unwrap();
-    sqlx::query("SELECT 1 FROM execution_delivery WHERE delivery_id = $1 FOR UPDATE")
-        .bind(delivery_id)
-        .execute(&mut *t2)
-        .await
-        .unwrap();
+    // T2：持有 delivery 行锁（观察池连接，与处理器池互不挤占）。
+    let (t2, barrier_pid) = delivery_lock_barrier(&obs, delivery_id).await;
 
     // 并发 claim：停泊在 delivery 行 UPDATE 上（已持 execution 行锁）。
     let claim_task = tokio::spawn({
@@ -1348,7 +1378,7 @@ async fn release_blocks_on_claim_execution_lock_not_delivery(pool: PgPool) {
         let session_id = session_id.clone();
         async move {
             tokio::time::timeout(
-                std::time::Duration::from_secs(30),
+                std::time::Duration::from_secs(60),
                 runner_post(
                     &runner_app,
                     "/internal/runner/v1/data/executions/poll",
@@ -1361,7 +1391,7 @@ async fn release_blocks_on_claim_execution_lock_not_delivery(pool: PgPool) {
         }
     });
     let claim_pid =
-        wait_for_blocked_by(&pool, barrier_pid, std::time::Duration::from_secs(10)).await;
+        wait_for_blocked_by(&obs, barrier_pid, std::time::Duration::from_secs(30)).await;
 
     // 锁序探针：execution 行此刻必被停泊中的 claim 持有（55P03）。
     let probe_err =
@@ -1378,7 +1408,7 @@ async fn release_blocks_on_claim_execution_lock_not_delivery(pool: PgPool) {
     // 并发 release（真签名通道）：首条语句停泊在 claim 的 execution 行锁上。
     let release_task = tokio::spawn(async move {
         tokio::time::timeout(
-            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(60),
             platform.request_release(ReleaseExecutionRequest {
                 request_id: uuid::Uuid::new_v4(),
                 message_id: uuid::Uuid::new_v4(),
@@ -1398,7 +1428,7 @@ async fn release_blocks_on_claim_execution_lock_not_delivery(pool: PgPool) {
         .expect("release completes within timeout")
     });
     let release_pid =
-        wait_for_blocked_by(&pool, claim_pid, std::time::Duration::from_secs(10)).await;
+        wait_for_blocked_by(&obs, claim_pid, std::time::Duration::from_secs(30)).await;
     // release 的阻塞者必是 claim（而非 delivery 行屏障）——execution 锁先于 delivery 锁。
     let blockers: Vec<i32> = sqlx::query_scalar("SELECT pg_blocking_pids($1)")
         .bind(release_pid)
@@ -1583,7 +1613,7 @@ async fn spawn_real_runner_fixture(
     let session_id = open_data_session(&runner_app, &sem_public, &runner_key, computer_id).await;
 
     // 真实 heartbeat + 资源上报端点（派发资格夹具）。
-    post_fresh_heartbeat(&runner_app, &session_id).await;
+    post_heartbeat(&runner_app, &session_id, true).await;
     let (status, body) = runner_post(
         &runner_app,
         "/internal/runner/v1/data/resource-reports",
@@ -1599,8 +1629,10 @@ async fn spawn_real_runner_fixture(
     (runner_app, session_id, computer_id, runner_id)
 }
 
-/// 通过真实 heartbeat 端点把 last_beat_at 刷新为 now()（恢复派发资格）。
-async fn post_fresh_heartbeat(runner_app: &axum::Router, session_id: &str) {
+/// 通过真实 heartbeat 端点写入心跳：`accepting_work` 直接控制派发资格
+/// 谓词（false = 失格，true = 复格并刷新 last_beat_at）。仅可在无人
+/// 停泊持有 session FOR SHARE 锁的窗口调用（见 TEST-01 注释）。
+async fn post_heartbeat(runner_app: &axum::Router, session_id: &str, accepting_work: bool) {
     let (status, body) = runner_post(
         runner_app,
         "/internal/runner/v1/data/heartbeats",
@@ -1608,7 +1640,7 @@ async fn post_fresh_heartbeat(runner_app: &axum::Router, session_id: &str) {
             "runner.data.heartbeat",
             json!({
                 "supervisor_state": "healthy",
-                "accepting_work": true,
+                "accepting_work": accepting_work,
                 "draining": false,
                 "active_execution_count": 0,
             }),
@@ -1634,6 +1666,29 @@ async fn real_poll(
     .await
 }
 
+/// 锁屏障：独立测试事务持有 delivery 行锁并记录本事务后端 pid。生产
+/// 写者（claim/reconcile/release）依其固定语句序先取 execution 行锁、
+/// 再停泊在该行锁上——停泊即构成「已持有 execution 行锁」的运行时
+/// 证据；顺序由 pg_blocking_pids 观测（见 wait_for_blocked_by），
+/// 不靠 sleep 或 task 启动序。
+async fn delivery_lock_barrier(
+    pool: &PgPool,
+    delivery_id: uuid::Uuid,
+) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
+    let mut barrier = pool.begin().await.expect("barrier transaction");
+    sqlx::query("SELECT 1 FROM execution_delivery WHERE delivery_id = $1 FOR UPDATE")
+        .bind(delivery_id)
+        .fetch_optional(&mut *barrier)
+        .await
+        .expect("barrier row lock")
+        .expect("queued delivery row must exist");
+    let barrier_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *barrier)
+        .await
+        .expect("barrier backend pid");
+    (barrier, barrier_pid)
+}
+
 /// TEST-01（claim 先赢，双真实端点）：真实 poll 在 claim_once 中先取
 /// execution 行锁、停泊在 delivery UPDATE（屏障事务持 delivery 行锁）；
 /// 此时 stale reallocation 进入生产 reconcile 路径，被 pg_blocking_pids
@@ -1645,6 +1700,7 @@ async fn real_claim_wins_and_parks_stale_reconciliation_on_execution_lock(pool: 
     use sem_infrastructure::identity::DataDispatchPolicy;
 
     let pool_for_assert = pool.clone();
+    let obs = observer_pool(&pool_for_assert).await;
     let base = spawn_server(pool).await;
     let platform = client(&base);
     let (runner_app, session_id, _computer_id, runner_id) =
@@ -1674,26 +1730,13 @@ async fn real_claim_wins_and_parks_stale_reconciliation_on_execution_lock(pool: 
     // 锁屏障：持 delivery 行锁，让真实 claim_once 停泊在 delivery UPDATE
     // （该语句在 execution FOR UPDATE 之后，故停泊即证明 claim 持有
     // execution 行锁——生产代码语句序固定，无需修改生产代码）。
-    let mut barrier = pool_for_assert.begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM execution_delivery WHERE delivery_id = $1 FOR UPDATE")
-        .bind(delivery_id)
-        .fetch_optional(&mut *barrier)
-        .await
-        .unwrap();
-    let barrier_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *barrier)
-        .await
-        .unwrap();
+    let (barrier, barrier_pid) = delivery_lock_barrier(&obs, delivery_id).await;
 
     let poll_app = runner_app.clone();
     let poll_session = session_id.clone();
     let poll_task = tokio::spawn(async move { real_poll(&poll_app, &poll_session, 0).await });
-    let claim_pid = wait_for_blocked_by(
-        &pool_for_assert,
-        barrier_pid,
-        std::time::Duration::from_secs(10),
-    )
-    .await;
+    let claim_pid =
+        wait_for_blocked_by(&obs, barrier_pid, std::time::Duration::from_secs(30)).await;
 
     // Runner 失声（夹具直改心跳行；生产语义等价于心跳停发）→ queued 投递
     // 成为 stale reallocation 候选。
@@ -1712,12 +1755,8 @@ async fn real_claim_wins_and_parks_stale_reconciliation_on_execution_lock(pool: 
     let reconcile_task = tokio::spawn(async move {
         reconcile_one_stale_queued(&reconcile_pool, DataDispatchPolicy::default()).await
     });
-    let reconcile_pid = wait_for_blocked_by(
-        &pool_for_assert,
-        claim_pid,
-        std::time::Duration::from_secs(10),
-    )
-    .await;
+    let reconcile_pid =
+        wait_for_blocked_by(&obs, claim_pid, std::time::Duration::from_secs(30)).await;
     assert_ne!(
         reconcile_pid, claim_pid,
         "reconciliation must be the blocked backend"
@@ -1787,18 +1826,26 @@ async fn real_claim_wins_and_parks_stale_reconciliation_on_execution_lock(pool: 
     assert_eq!(release_id, None);
 }
 
-/// TEST-02（stale reallocation 先赢）：真实 reconcile 先撤回失格 queued
-/// 投递；Runner 心跳经真实端点恢复资格后，真实 poll 不得返回已撤回投递、
-/// 不得绑定 execution、不得复活 retracted 行。
+/// TEST-02（stale reallocation 先赢，真实并发锁屏障）：真实 reconcile 依
+/// 生产语句序（execution FOR UPDATE → outbox → delivery FOR UPDATE）先取
+/// execution 行锁、停泊在 delivery 行锁屏障上；资格经真实 heartbeat 端点
+/// 恢复后，真实 poll 的 claim 被 pg_blocking_pids 证实停泊在 reconcile
+/// 持有的 execution 行锁上——poll 在 reconciliation 持锁未提交期间真实
+/// 等待。屏障提交后 reconcile 撤回旧投递并提交；claim 锁下重跑资格谓词
+/// 时投递已 retracted → 空手而归。资格翻转双向均走真实 heartbeat 端点
+/// （accepting_work=false 失格 / true 复格）：两个窗口内都没有 claim 停泊
+/// （无人持有 session FOR SHARE 锁），真实端点无锁冲突、无循环等待。
+/// 终态断言与串行版一致：retracted/retry_wait/未绑定/不得复活/无第二条。
 #[sqlx::test(migrations = "../../migrations")]
 async fn real_poll_cannot_retrieve_retracted_delivery_after_reconciliation_wins(pool: PgPool) {
     use sem_infrastructure::allocator::{allocate_one, reconcile_one_stale_queued};
     use sem_infrastructure::identity::DataDispatchPolicy;
 
     let pool_for_assert = pool.clone();
+    let obs = observer_pool(&pool_for_assert).await;
     let base = spawn_server(pool).await;
     let platform = client(&base);
-    let (runner_app, session_id, _computer_id, runner_id) =
+    let (runner_app, session_id, _computer_id, _runner_id) =
         spawn_real_runner_fixture(&pool_for_assert).await;
 
     let execution_id = uuid::Uuid::new_v4();
@@ -1821,20 +1868,63 @@ async fn real_poll_cannot_retrieve_retracted_delivery_after_reconciliation_wins(
     .await
     .unwrap();
 
-    // Runner 失声 → 生产 reconcile 先赢：撤回旧投递、意图转 retry_wait。
-    sqlx::query(
-        "UPDATE runner_heartbeat_state SET last_beat_at = now() - interval '2 hours' \
-         WHERE runner_id = $1",
-    )
-    .bind(runner_id)
-    .execute(&pool_for_assert)
-    .await
-    .unwrap();
-    assert!(
-        reconcile_one_stale_queued(&pool_for_assert, DataDispatchPolicy::default())
-            .await
-            .expect("reconciliation retracts the ineligible queued delivery")
+    // Runner 经真实 heartbeat 端点失格（accepting_work=false）：生产心跳
+    // 路径把资格谓词翻为 false，reconcile 的 stale 候选读据此选中该 queued
+    // 投递。此刻尚无任何 claim 停泊，真实端点无锁冲突。
+    post_heartbeat(&runner_app, &session_id, false).await;
+
+    // 锁屏障：持 delivery 行锁；reconcile 停泊在 delivery FOR UPDATE 上即
+    // 证明其已持有 execution 行锁（语句序固定，无需修改生产代码）。
+    let (barrier, barrier_pid) = delivery_lock_barrier(&obs, delivery_id).await;
+
+    let reconcile_pool = pool_for_assert.clone();
+    let reconcile_task = tokio::spawn(async move {
+        reconcile_one_stale_queued(&reconcile_pool, DataDispatchPolicy::default()).await
+    });
+    let reconcile_pid =
+        wait_for_blocked_by(&obs, barrier_pid, std::time::Duration::from_secs(30)).await;
+    assert_ne!(
+        reconcile_pid, barrier_pid,
+        "reconciliation must be the backend parked on the delivery barrier"
     );
+
+    // reconcile 已持 execution 锁停泊、claim 尚未进入（无人持有 session
+    // FOR SHARE 锁）→ 经真实 heartbeat 端点恢复资格是安全的。恢复不改变
+    // reconcile 的裁决：其候选判定已在锁前定格，锁下重验只覆盖
+    // binding/outbox/delivery 状态，不含心跳。
+    post_heartbeat(&runner_app, &session_id, true).await;
+
+    // 真实 poll：claim 的快照候选读此刻可见 queued 投递（reconcile 未提
+    // 交），随后必须停泊在 reconcile 持有的 execution 行锁上。
+    let poll_app = runner_app.clone();
+    let poll_session = session_id.clone();
+    let poll_task = tokio::spawn(async move { real_poll(&poll_app, &poll_session, 0).await });
+    let claim_pid =
+        wait_for_blocked_by(&obs, reconcile_pid, std::time::Duration::from_secs(30)).await;
+    assert_ne!(
+        claim_pid, reconcile_pid,
+        "real poll claim must be the backend blocked by reconciliation's execution lock"
+    );
+
+    barrier.commit().await.unwrap();
+    // reconciliation 先赢：撤回旧投递、意图转 retry_wait。
+    assert!(
+        reconcile_task
+            .await
+            .unwrap()
+            .expect("reconcile must not error"),
+        "reconciliation must retract the ineligible queued delivery"
+    );
+    let (status, body) = poll_task.await.unwrap();
+    assert_eq!(status, axum::http::StatusCode::OK, "poll: {body}");
+    assert_eq!(
+        body["deliveries"].as_array().unwrap().len(),
+        0,
+        "retracted delivery must not be claimable: {body}"
+    );
+
+    // 终态：execution 仍未绑定；retracted 未被复活；无错误绑定；无第二条
+    // 有效投递。
     let (delivery_state, outbox_state): (String, String) = sqlx::query_as(
         "SELECT (SELECT state FROM execution_delivery WHERE delivery_id = $1), \
          (SELECT state FROM execution_allocation_outbox WHERE execution_id = $2)",
@@ -1844,37 +1934,19 @@ async fn real_poll_cannot_retrieve_retracted_delivery_after_reconciliation_wins(
     .fetch_one(&pool_for_assert)
     .await
     .unwrap();
+    let (binding, release_id): ((Option<uuid::Uuid>, Option<i64>), Option<uuid::Uuid>) =
+        sqlx::query_as(
+            "SELECT (SELECT (runner_id, binding_epoch) FROM execution WHERE execution_id = $1), \
+             (SELECT release_id FROM execution WHERE execution_id = $1)",
+        )
+        .bind(execution_id)
+        .fetch_one(&pool_for_assert)
+        .await
+        .unwrap();
     assert_eq!(
         (delivery_state.as_str(), outbox_state.as_str()),
         ("retracted", "retry_wait")
     );
-
-    // Runner 经真实 heartbeat 端点恢复资格，再次真实 poll。
-    post_fresh_heartbeat(&runner_app, &session_id).await;
-    let (status, body) = real_poll(&runner_app, &session_id, 0).await;
-    assert_eq!(status, axum::http::StatusCode::OK, "poll: {body}");
-    assert_eq!(
-        body["deliveries"].as_array().unwrap().len(),
-        0,
-        "retracted delivery must not be claimable: {body}"
-    );
-
-    // 终态：execution 仍未绑定；retracted 未被复活；无错误绑定。
-    let (delivery_state, binding, release_id): (
-        String,
-        (Option<uuid::Uuid>, Option<i64>),
-        Option<uuid::Uuid>,
-    ) = sqlx::query_as(
-        "SELECT (SELECT state FROM execution_delivery WHERE delivery_id = $1), \
-         (SELECT (runner_id, binding_epoch) FROM execution WHERE execution_id = $2), \
-         (SELECT release_id FROM execution WHERE execution_id = $2)",
-    )
-    .bind(delivery_id)
-    .bind(execution_id)
-    .fetch_one(&pool_for_assert)
-    .await
-    .unwrap();
-    assert_eq!(delivery_state, "retracted");
     assert_eq!(binding, (None, None));
     assert_eq!(release_id, None);
     let delivery_count: i64 =
@@ -1891,14 +1963,18 @@ async fn real_poll_cannot_retrieve_retracted_delivery_after_reconciliation_wins(
 ///    真实签名 release 被 pg_blocking_pids 证实停泊在 claim 的 execution
 ///    锁上；屏障提交后 claim 绑定，release 按既定栅栏语义获得 dispatch-wins
 ///    409（附实际 epoch 1），绝不出现 retracted+bound 的矛盾终态；
-/// ② release 先赢——真实 release 终结 queued 投递并取消意图，随后真实
-///    poll 拿不到任何投递、execution 不绑定、allocator 不得重新派发。
+/// ② release 先赢——真实签名 release 先取 execution 行锁、停泊于 delivery
+///    行锁屏障；真实 poll 被 pg_blocking_pids 证实停泊在 release 持有的
+///    execution 锁上（poll 在 release 持锁未提交期间真实等待）。屏障提交后
+///    release 终结 queued 投递并取消意图，poll 拿不到任何投递、execution
+///    不绑定、allocator 不得重新派发、无 retracted+bound 矛盾终态。
 #[sqlx::test(migrations = "../../migrations")]
 async fn real_claim_and_real_release_serialize_on_execution_lock(pool: PgPool) {
     use sem_infrastructure::allocator::allocate_one;
     use sem_infrastructure::identity::DataDispatchPolicy;
 
     let pool_for_assert = pool.clone();
+    let obs = observer_pool(&pool_for_assert).await;
     let base = spawn_server(pool).await;
     let platform = client(&base);
     let (runner_app, session_id, _computer_id, runner_id) =
@@ -1925,26 +2001,13 @@ async fn real_claim_and_real_release_serialize_on_execution_lock(pool: PgPool) {
     .await
     .unwrap();
 
-    let mut barrier = pool_for_assert.begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM execution_delivery WHERE delivery_id = $1 FOR UPDATE")
-        .bind(delivery_id)
-        .fetch_optional(&mut *barrier)
-        .await
-        .unwrap();
-    let barrier_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *barrier)
-        .await
-        .unwrap();
+    let (barrier, barrier_pid) = delivery_lock_barrier(&obs, delivery_id).await;
 
     let poll_app = runner_app.clone();
     let poll_session = session_id.clone();
     let poll_task = tokio::spawn(async move { real_poll(&poll_app, &poll_session, 0).await });
-    let claim_pid = wait_for_blocked_by(
-        &pool_for_assert,
-        barrier_pid,
-        std::time::Duration::from_secs(10),
-    )
-    .await;
+    let claim_pid =
+        wait_for_blocked_by(&obs, barrier_pid, std::time::Duration::from_secs(30)).await;
 
     // 真实签名 unbound release 并发进入：其第一条语句（execution FOR UPDATE）
     // 必须停泊在 claim 持有的 execution 行锁上（R3-01 全局序证据）。
@@ -1963,12 +2026,8 @@ async fn real_claim_and_real_release_serialize_on_execution_lock(pool: PgPool) {
             })
             .await
     });
-    let release_pid = wait_for_blocked_by(
-        &pool_for_assert,
-        claim_pid,
-        std::time::Duration::from_secs(10),
-    )
-    .await;
+    let release_pid =
+        wait_for_blocked_by(&obs, claim_pid, std::time::Duration::from_secs(30)).await;
     assert_ne!(
         release_pid, claim_pid,
         "release must be the backend blocked by claim"
@@ -2009,7 +2068,7 @@ async fn real_claim_and_real_release_serialize_on_execution_lock(pool: PgPool) {
     );
     assert_eq!(binding, (Some(runner_id), Some(1)));
 
-    // —— 顺序 ②：release 先赢 ——
+    // —— 顺序 ②：release 先赢（真实并发锁屏障）——
     // 顺序 ① 的 Computer 槽位仍被其 delivered 投递占据（C3 部分唯一索引），
     // allocator 正确地不会向它派第二条；顺序 ② 用一台全新真实 Runner/Computer
     // 夹具承载 release-first 场景。
@@ -2027,27 +2086,67 @@ async fn real_claim_and_real_release_serialize_on_execution_lock(pool: PgPool) {
     )
     .await
     .expect("allocator creates the queued delivery"));
+    let delivery_id2: uuid::Uuid = sqlx::query_scalar(
+        "SELECT delivery_id FROM execution_delivery WHERE execution_id = $1 AND state = 'queued'",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
 
-    let release = platform
-        .request_release(ReleaseExecutionRequest {
-            request_id: uuid::Uuid::new_v4(),
-            message_id: uuid::Uuid::new_v4(),
-            correlation_id: None,
-            payload: ExecutionReleaseRequest::Unbound(UnboundReleaseRequest {
-                execution_id,
-                release_id: uuid::Uuid::new_v4(),
-                expected_binding: ExpectedBindingUnbound,
-            }),
-        })
+    // 锁屏障：持 delivery 行锁；真实签名 release 依生产语句序先取
+    // execution FOR UPDATE（栅栏锚点）、再停泊在 delivery UPDATE 上——
+    // 停泊即证明它持有 execution 行锁。
+    let (barrier, barrier_pid) = delivery_lock_barrier(&obs, delivery_id2).await;
+
+    let release_platform = client(&base);
+    let release_task = tokio::spawn(async move {
+        release_platform
+            .request_release(ReleaseExecutionRequest {
+                request_id: uuid::Uuid::new_v4(),
+                message_id: uuid::Uuid::new_v4(),
+                correlation_id: None,
+                payload: ExecutionReleaseRequest::Unbound(UnboundReleaseRequest {
+                    execution_id,
+                    release_id: uuid::Uuid::new_v4(),
+                    expected_binding: ExpectedBindingUnbound,
+                }),
+            })
+            .await
+    });
+    let release_pid =
+        wait_for_blocked_by(&obs, barrier_pid, std::time::Duration::from_secs(30)).await;
+    assert_ne!(
+        release_pid, barrier_pid,
+        "release must be the backend parked on the delivery barrier"
+    );
+
+    // 真实 poll：claim 的快照候选读此刻可见 queued 投递（release 未提
+    // 交），随后必须停泊在 release 持有的 execution 行锁上。
+    let poll_app2 = runner_app2.clone();
+    let poll_session2 = session_id2.clone();
+    let poll_task2 = tokio::spawn(async move { real_poll(&poll_app2, &poll_session2, 0).await });
+    let claim_pid2 =
+        wait_for_blocked_by(&obs, release_pid, std::time::Duration::from_secs(30)).await;
+    assert_ne!(
+        claim_pid2, release_pid,
+        "real poll claim must be the backend blocked by release's execution lock"
+    );
+
+    barrier.commit().await.unwrap();
+
+    // Release 经真实签名 endpoint 受理。
+    let release = release_task
         .await
+        .unwrap()
         .expect("release-first must be accepted");
     assert_eq!(
         release.release_disposition,
         ReleaseDisposition::UnboundReleaseFenced
     );
 
-    // 真实 poll 在 release 之后：不得领取、不得绑定。
-    let (status, body) = real_poll(&runner_app2, &session_id2, 0).await;
+    // 真实 poll 在 release 提交后收尾：不得领取、不得绑定。
+    let (status, body) = poll_task2.await.unwrap();
     assert_eq!(status, axum::http::StatusCode::OK, "poll: {body}");
     assert_eq!(body["deliveries"].as_array().unwrap().len(), 0, "{body}");
     let (binding, release_state, outbox_state): (
