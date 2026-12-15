@@ -10,7 +10,7 @@ async fn seed_execution(pool: &PgPool, execution_id: Uuid) {
         "INSERT INTO execution (execution_id, infrastructure_state, prompt_content_type, \
          prompt_body, harness_profile, runner_requirements) \
          VALUES ($1, 'accepted', 'text/plain; charset=utf-8', 'opaque prompt', 'codex',
-         '{"capabilities":["not-installed"],"supervision_mode":"supervised"}'::jsonb)",
+         '{\"capabilities\":[\"not-installed\"],\"supervision_mode\":\"supervised\"}'::jsonb)",
     )
     .bind(execution_id)
     .execute(pool)
