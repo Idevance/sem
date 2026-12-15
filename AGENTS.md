@@ -38,6 +38,16 @@
    - 外部 Agent 提交的结果由 AI-PM 分类为附件/交付物、KB、Product Cognition、Project Cognition 或其他正式业务对象；SEM 只处理自身契约范围内的投递/运行时观察，不决定知识权威性或发布状态。
 
 
+## Central Idevance documentation authority (mandatory)
+
+- `Idevance/dev-ai-om` is the single authoritative home for Idevance project-level architecture, Owner decisions, requirements, plans, cross-repository protocols, security/governance policies, audits and reviews.
+- Read and follow the [Documentation Authority and Migration Policy](https://github.com/Idevance/dev-ai-om/blob/main/docs/governance/DOCUMENTATION-AUTHORITY-AND-MIGRATION-POLICY.md) and the [Cross-Repository Documentation Migration Register](https://github.com/Idevance/dev-ai-om/blob/main/docs/governance/CROSS-REPOSITORY-DOCUMENTATION-MIGRATION-REGISTER.md).
+- Local source code, migrations/schema-as-coded, tests, CI and runtime/host evidence remain authoritative for facts they directly prove. Local build/test/operation instructions and provider-owned machine-readable schemas may remain here when implementation-specific and linked to their central parent/Protocol ID.
+- Local project-level design, ADR, policy or protocol documents are migration sources, not competing authorities. Do not create or update a conflicting local project-level decision. When a central document governs, follow it; when the central migration/approval is incomplete or a material conflict exists, stop the affected work and raise it for central resolution.
+- Migration is document-by-document: read the complete source, preserve its status and provenance, rewrite reusable content under `dev-ai-om` rules, update central indexes, and leave a concise local pointer. Do not blindly copy, silently rewrite history, or delete source evidence.
+- This rule does not make a Draft/Proposed central document implementation authorization and does not waive existing security, review, Task or Owner approval gates.
+
+
 ## Cross-repository protocol registry (mandatory)
 
 - Central Idevance protocol registry: https://github.com/Idevance/dev-ai-om/tree/main/protocol
