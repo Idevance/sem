@@ -85,6 +85,7 @@ fn submit_request(execution_id: uuid::Uuid, request_id: uuid::Uuid) -> SubmitExe
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn submit_is_idempotent_per_request_id(pool: PgPool) {
+    let pool_for_assert = pool.clone();
     let base = spawn_server(pool).await;
     let client = client(&base);
     let execution_id = uuid::Uuid::new_v4();
@@ -97,12 +98,44 @@ async fn submit_is_idempotent_per_request_id(pool: PgPool) {
     assert_eq!(first.acceptance, Acceptance::Accepted);
     assert_eq!(first.execution_id, execution_id);
 
-    // 同 request_id 重试 → duplicate 回执（幂等受理，无新行）。
+    // Durable acceptance and allocation intent commit together; no delivery is
+    // created synchronously in the request handler.
+    let outbox_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM execution_allocation_outbox WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
+    assert_eq!(outbox_count, 1);
+    let delivery_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM execution_delivery WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
+    assert_eq!(delivery_count, 0);
+
+    // Same semantic payload + request_id returns the original acceptance.
     let retry = client
         .submit_execution(submit_request(execution_id, request_id))
         .await
         .expect("retry submit");
     assert_eq!(retry.acceptance, Acceptance::Duplicate);
+    assert_eq!(retry.message_id, first.message_id);
+
+    // Reusing the same request_id with a changed semantic payload is a signed 409.
+    let mut changed = submit_request(execution_id, request_id);
+    changed.payload.prompt.body = "different prompt body".to_owned();
+    let error = client
+        .submit_execution(changed)
+        .await
+        .expect_err("same request_id with different payload must conflict");
+    assert!(
+        matches!(error, idevance_sem_sdk::SemSdkError::IdempotencyConflict(_)),
+        "got: {error:?}"
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
