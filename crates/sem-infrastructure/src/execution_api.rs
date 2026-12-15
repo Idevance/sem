@@ -163,8 +163,12 @@ fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 fn canonical_payload_hash(value: &serde_json::Value) -> Result<Vec<u8>, SemApiError> {
-    let canonical = sem_protocol::canonical::canonical_json(value)
-        .map_err(|error| SemApiError::validation(&format!("execution payload canonicalization failed: {}", error.0)))?;
+    let canonical = sem_protocol::canonical::canonical_json(value).map_err(|error| {
+        SemApiError::validation(&format!(
+            "execution payload canonicalization failed: {}",
+            error.0
+        ))
+    })?;
     Ok(Sha256::digest(canonical).to_vec())
 }
 
@@ -238,7 +242,12 @@ async fn submit_execution(
         .fetch_one(&mut *tx)
         .await
         .map_err(SemApiError::storage)?;
-        (envelope.message_id, payload.execution_id, Acceptance::Accepted, accepted_at)
+        (
+            envelope.message_id,
+            payload.execution_id,
+            Acceptance::Accepted,
+            accepted_at,
+        )
     } else {
         // Legacy rows created before migration 0009 have a NULL hash. Reconstruct
         // the semantic payload from the immutable execution row once, then persist
@@ -265,8 +274,17 @@ async fn submit_execution(
         .fetch_optional(&mut *tx)
         .await
         .map_err(SemApiError::storage)?;
-        let Some((original_message_id, original_execution_id, stored_hash, accepted_at,
-            prompt_content_type, prompt_body, harness_profile, runner_requirements)) = existing else {
+        let Some((
+            original_message_id,
+            original_execution_id,
+            stored_hash,
+            accepted_at,
+            prompt_content_type,
+            prompt_body,
+            harness_profile,
+            runner_requirements,
+        )) = existing
+        else {
             return Err(SemApiError::idempotency_conflict());
         };
         let effective_hash = match stored_hash {
@@ -307,7 +325,12 @@ async fn submit_execution(
         .execute(&mut *tx)
         .await
         .map_err(SemApiError::storage)?;
-        (original_message_id, original_execution_id, Acceptance::Duplicate, accepted_at)
+        (
+            original_message_id,
+            original_execution_id,
+            Acceptance::Duplicate,
+            accepted_at,
+        )
     };
 
     tx.commit().await.map_err(SemApiError::storage)?;
