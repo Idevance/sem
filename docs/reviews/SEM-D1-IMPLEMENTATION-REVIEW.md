@@ -183,8 +183,87 @@ computer slot contention, expired-lease recovery, attempt boundaries,
 terminal-intent and terminal-delivery preservation, concurrent duplicate
 acceptance (one Inbox row + one execution + one intent).
 
-### 6.5 Gates still open
+### 6.5 Real production-endpoint concurrency verification (this branch HEAD)
 
-- Independent review of this fix round and the revised migration (checksum
-  changes only for environments that applied the pre-revision 0009; none exist).
-- CI run at the final head of this branch.
+All claim-time concurrent-pair scenarios are exercised through the real
+production endpoints only — no copied production SQL in any of them — with
+deterministic PostgreSQL row-lock barriers (`delivery_lock_barrier` +
+`pg_blocking_pids`) in `crates/sem-infrastructure/tests/execution_api.rs`.
+Barrier parking is runtime evidence of the execution-row lock because every
+writer's production statement order takes execution first (§6.4): parking on
+the delivery step is only reachable while holding the execution lock.
+
+- **TEST-01 Claim-first** (`real_claim_wins_and_parks_stale_reconciliation_on_execution_lock`):
+  the real poll claim parks on its delivery UPDATE under a delivery-row
+  barrier; the production stale reconciliation
+  (`reconcile_one_stale_queued`) is then proven parked on the
+  claim-held execution lock. After the barrier commits, the claim binds
+  (delivered, epoch 1, exactly one delivery) and reconciliation re-validates
+  under the lock and bails without a second delivery.
+- **TEST-02 Reconciliation-first** (`real_poll_cannot_retrieve_retracted_delivery_after_reconciliation_wins`):
+  dispatch eligibility is flipped off through the real heartbeat endpoint
+  (`accepting_work=false`); the real reconciliation parks on the delivery-row
+  barrier while holding the execution lock; eligibility is restored through
+  the real heartbeat endpoint in that parked-but-uncommitted window, and the
+  real poll claim is proven (`pg_blocking_pids`) parked on the
+  reconciliation-held execution lock — the poll genuinely waits while the
+  reconciliation transaction is open. After the barrier commits, the
+  reconciliation retracts (`retracted` + `retry_wait`); the claim re-runs the
+  eligibility predicate under the lock and wins nothing: empty deliveries,
+  execution unbound, the retracted row never revived, no second delivery.
+- **TEST-03 Release-first** (`real_claim_and_real_release_serialize_on_execution_lock`,
+  sequence ②): a second real Runner/Computer fixture carries the scenario
+  (sequence ① of the same test already covers claim-first × release with the
+  real signed DispatchWins 409). The real signed `SemClient.request_release`
+  parks on the delivery-row barrier holding the execution lock (fencing
+  anchor `execution FOR UPDATE` first by statement order); the real poll
+  claim is proven parked on the release-held execution lock — it genuinely
+  waits while the release transaction is open. After the barrier commits, the
+  release retracts the queued delivery and cancels the allocation intent
+  (`retracted` + `cancelled`, disposition `UnboundReleaseFenced`), the poll
+  returns empty deliveries, the execution stays unbound, `allocate_one` is a
+  no-op for the released execution, and no `retracted`+`bound` contradiction
+  can arise.
+
+**Heartbeat fixture direct writes** (`UPDATE runner_heartbeat_state`) remain
+only in TEST-01: there the claim is already parked holding the session row
+`FOR SHARE`, so the real heartbeat endpoint (whose middleware updates
+`runner_data_session.last_seen_at`) would build a
+heartbeat→claim→barrier circular wait in that window (reproduced and
+located previously). TEST-02 needs no direct write at all — both eligibility
+flips go through the real endpoint in windows where no claim is parked.
+
+**Test-infrastructure determinism hardening at this HEAD** (each driven by a
+real reproduction under full-parallel runs; no production code touched, no
+sleep-based ordering introduced — `pg_blocking_pids` remains the only
+ordering synchronization):
+
+- `#[sqlx::test]` pools cap at 5 connections while parked claim/reconcile/
+  release transactions legitimately hold their connections until the barrier
+  commits; barrier and probe traffic therefore uses a dedicated observer pool
+  connected to the same test database (`observer_pool`), so observation
+  capacity never starves behind parked writers (PoolTimedOut reproduced).
+- Observation deadlines are 30 s (60 s for R3-01's request wrappers). On
+  timeout the wait dumps the full `pg_stat_activity` state of the test
+  database into the panic message, so a broken barrier leaves an auditable
+  scene.
+- The real signed test client (`client()`) uses a 60 s request timeout: a
+  release request racing a parked transaction on a saturated runner must
+  outlive the 30 s observation window, or it dies client-side and the lock
+  evidence is lost (10 s timeout reproduced).
+
+Local verification at this HEAD: `cargo fmt --all -- --check` green;
+workspace suite 212/212 green including repeated full-parallel runs of the
+barrier binary; `cargo clippy --workspace --all-targets -- -D warnings` green.
+CI at the test-change commit `267b1e6` (2026-12-15): push CI run
+`49523360439` green (Format/Test/Clippy); the same head also ran green as
+PR-CI `49523373406` and SEM Protocol Contract Validation `49523373533`
+(PR #39 context). This review update lands as a docs-only commit on top; its
+own push re-runs the identical test code and is checked before handoff.
+
+### 6.6 Gates still open
+
+- Independent review of this fix round, the revised migration, and this
+  real-endpoint concurrency round — **pending**. Nothing above is Approved;
+  the D-1 protocol set remains Draft and must not be marked Approved or
+  Active by this work.
