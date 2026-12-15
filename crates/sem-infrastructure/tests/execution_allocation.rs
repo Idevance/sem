@@ -307,3 +307,79 @@ async fn concurrent_executions_cannot_overbook_one_computer_slot(pool: PgPool) {
     .unwrap();
     assert_eq!(completed_count, 1);
 }
+
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn missing_outbox_reconciliation_is_idempotent(pool: PgPool) {
+    let execution_id = Uuid::new_v4();
+    seed_execution(&pool, execution_id).await;
+    sqlx::query("DELETE FROM execution_allocation_outbox WHERE execution_id = $1")
+        .bind(execution_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert!(sem_infrastructure::allocator::reconcile_one_missing_outbox(&pool)
+        .await
+        .unwrap());
+    assert!(!sem_infrastructure::allocator::reconcile_one_missing_outbox(&pool)
+        .await
+        .unwrap());
+
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM execution_allocation_outbox WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "pending");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn missing_outbox_with_existing_queued_delivery_is_repaired_as_completed(pool: PgPool) {
+    let execution_id = Uuid::new_v4();
+    let (computer_id, runner_id) = seed_eligible_runner(&pool).await;
+    seed_execution(&pool, execution_id).await;
+    sqlx::query("DELETE FROM execution_allocation_outbox WHERE execution_id = $1")
+        .bind(execution_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "INSERT INTO execution_delivery (delivery_id, execution_id, runner_id, computer_id, \
+         binding_epoch, harness_profile, prompt_content_type, prompt_body, state) \
+         VALUES ($1, $2, $3, $4, 1, 'codex', 'text/plain', 'opaque prompt', 'queued')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(execution_id)
+    .bind(runner_id)
+    .bind(computer_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert!(sem_infrastructure::allocator::reconcile_one_missing_outbox(&pool)
+        .await
+        .unwrap());
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM execution_allocation_outbox WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "completed");
+
+    assert!(!allocate_one(&pool, DataDispatchPolicy::default(), Uuid::new_v4())
+        .await
+        .unwrap());
+    let delivery_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution_delivery WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(delivery_count, 1);
+}
