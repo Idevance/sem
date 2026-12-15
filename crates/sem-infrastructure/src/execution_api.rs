@@ -228,8 +228,20 @@ async fn submit_execution(
             return Err(SemApiError::idempotency_conflict());
         }
         sqlx::query(
-            "INSERT INTO execution_allocation_outbox (execution_id, state) \
-             VALUES ($1, 'pending')",
+            "INSERT INTO execution_allocation_outbox (execution_id, state, completed_at) \
+             SELECT e.execution_id, \
+               CASE WHEN EXISTS (SELECT 1 FROM execution_delivery d \
+                   WHERE d.execution_id = e.execution_id \
+                     AND d.state IN ('queued', 'delivered', 'receipt_accepted')) \
+                 THEN 'completed' ELSE 'pending' END, \
+               CASE WHEN EXISTS (SELECT 1 FROM execution_delivery d \
+                   WHERE d.execution_id = e.execution_id \
+                     AND d.state IN ('queued', 'delivered', 'receipt_accepted')) \
+                 THEN now() ELSE NULL END \
+             FROM execution e \
+             WHERE e.execution_id = $1 AND e.infrastructure_state = 'accepted' \
+               AND e.binding_epoch IS NULL AND e.runner_id IS NULL AND e.release_id IS NULL \
+             ON CONFLICT (execution_id) DO NOTHING",
         )
         .bind(payload.execution_id)
         .execute(&mut *tx)
