@@ -61,7 +61,7 @@ AI-PM must persist an auditable grant record or equivalent revocation authority.
 The preferred design is a two-stage exchange. The exact token encoding and cryptographic library remain implementation decisions; the security properties below are required.
 
 1. **Request and reserve.** AI-PM creates a new execution_id and persists its business attempt plus an Outbox execution.requested message. It sends the opaque prompt and infrastructure-only Runner requirements to SEM. No human API key, reusable MCP bearer token or business authorization secret is included.
-2. **Bind.** SEM selects an eligible Runner, reserves capacity, increments the SEM binding epoch and emits execution.binding_established containing execution_id, binding_epoch, runner_id and the registered Runner public-key thumbprint / authenticated identity evidence.
+2. **Provisional allocation and claim-time bind.** SEM's allocator may select an eligible Computer/Runner and create a durable queued delivery. This is only a provisional slot assignment; it does not populate the execution binding fields and does not emit execution.binding_established. The queued delivery carries provisional first-binding token `binding_epoch = 1` for the current V1 schema. Formal binding occurs only when the authenticated Runner long-poll claim transaction atomically changes the delivery from queued to delivered and writes execution.runner_id/binding_epoch. The first actual binding is epoch 1. A pre-claim reallocation retracts the old delivery and creates a new delivery_id with the same provisional epoch 1; the old delivery is terminal and cannot be claimed. After claim, V1 does not automatically rebind.
 3. **Authorize.** AI-PM verifies the binding event using its authenticated trust in SEM and independently validates the Runner key against an enrollment record or certificate authority that AI-PM trusts. A Runner public-key thumbprint supplied only by SEM is not sufficient if the security requirement is that SEM itself must not be able to redeem the ticket: otherwise a compromised SEM could substitute its own key. AI-PM creates the narrowly scoped delegated grant for the exact attempt and generation, then sends an opaque one-time bootstrap ticket to SEM for transport to that exact Runner binding.
 4. **Redeem.** Runner Supervisor's local credential broker redeems the ticket directly with AI-PM over an authenticated channel. The ticket is one-time, short-lived, execution-bound, binding-epoch-bound and cryptographically bound to the Runner key. SEM can relay it but cannot redeem it or read the resulting MCP credential.
 5. **Inject.** The local broker injects the short-lived MCP credential into the Harness MCP connection without placing it in the prompt, command-line arguments, workspace files or ordinary logs. Prefer a local broker/proxy so the token is not exposed to unrelated Harness processes.
@@ -138,14 +138,14 @@ There is no cross-database transaction. Correctness comes from local transaction
 
 Suggested infrastructure states (names are illustrative, not business semantics):
 
-accepted → queued → reserved → bound → delivering → delivered → starting → running → releasing → released
+accepted → allocation_pending → provisionally_queued → bound_at_claim → receipt_accepted → starting → running → releasing → released
 
 Failure/uncertainty branches include rejected, delivery_failed, start_failed, infrastructure_uncertain and cleanup_failed.
 
 Rules:
 - Runner selection uses registered capability, configured Harness profile, unattended/supervised mode, connectivity and fresh resource telemetry (CPU, memory, disk/workspace volume).
 - Default supervision mode is **unattended** unless AI-PM explicitly requests a supported alternative.
-- Resource reservation is atomic within SEM and must account for reported capacity plus active reservations; telemetry is an input, not an exact guarantee.
+- The D-1 V1 allocator uses the existing one-active-delivery-per-Computer slot as its reservation primitive. A queued row is provisional only; the execution binding linearizes at claim. Capability/supervision-mode matching is deferred in D-1.
 - A Runner is not eligible if telemetry is stale, capacity is insufficient, required Harness capability is absent, or its connection/registration is unhealthy.
 - SEM may queue when no Runner is eligible. It must not mutate AI-PM Task/Run state because dispatch is delayed or rejected.
 - The prompt remains opaque through persistence, selection, delivery, retries and release.

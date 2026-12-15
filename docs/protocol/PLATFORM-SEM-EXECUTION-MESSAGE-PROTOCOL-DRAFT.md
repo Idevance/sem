@@ -73,7 +73,7 @@ Key lifecycle requirements: distinct key IDs per environment and direction; publ
 | correlation_id | AI-PM | Trace correlation only; never authorization |
 | process_identity | Runner | Exact local OS process identity, including boot/start identity |
 
-A new business execution attempt should receive a new execution_id from AI-PM. SEM may retry delivery of the same execution_id idempotently. SEM increments binding_epoch when it establishes or replaces a valid Runner binding. SEM reports the current binding through an execution.binding_established infrastructure event. AI-PM stores that opaque epoch with its execution mapping and includes it in a release request. An old epoch cannot stop a newer binding. If AI-PM has not received the latest binding event, it must query/reconcile the execution by execution_id before issuing a fenced release.
+A new business execution attempt should receive a new execution_id from AI-PM. SEM may retry delivery of the same execution_id idempotently. In D-1 V1, a queued provisional delivery carries the first-binding token `binding_epoch = 1`, but this does not establish a Runner binding and does not populate `execution.runner_id` / `execution.binding_epoch`. Formal binding occurs only when the authenticated Runner long-poll claim transaction atomically changes the delivery from `queued` to `delivered` and writes the execution binding fields. The first actual binding therefore uses epoch 1. A queued delivery retracted before any claim may be replaced by another queued delivery carrying epoch 1; the retracted `delivery_id` is terminal and cannot be claimed or acknowledged. V1 does not support post-claim automatic rebind. SEM reports the current binding through an execution.binding_established infrastructure event only after the claim transaction commits. AI-PM stores that opaque epoch with its execution mapping and includes it in a release request. An old epoch cannot stop a newer binding. If AI-PM has not received the latest binding event, it must query/reconcile the execution by execution_id before issuing a fenced release.
 
 binding_epoch allocation rules (P0-06 contract baseline): the first binding of an execution MUST use `binding_epoch = 1`; every later accepted rebind allocates a strictly greater epoch in the same per-execution sequence. SEM is the only authority that allocates epochs; an epoch that AI-PM has never received through an authenticated event does not exist for dispatch or release purposes. AI-PM's consumer-side projection rules for these events are defined in [§7.2](#72-binding-projection-event-contract-p0-06).
 
@@ -126,7 +126,7 @@ Rules:
 
 Possible acceptance values: accepted and duplicate. Rejections use the structured HTTP error envelope and an appropriate status code.
 
-Acceptance means only that SEM durably accepted the infrastructure execution request. It does not mean a Runner was selected, the prompt was delivered, Harness started, or business work began. The binding_epoch is assigned only when a Runner binding is established and is reported in execution.binding_established; it is not part of the initial durable-acceptance response.
+Acceptance means only that SEM durably accepted the infrastructure execution request and its allocation intent. It does not mean a Runner was selected, the prompt was delivered, Harness started, or business work began. A provisional queued delivery may later carry the first-binding token `binding_epoch = 1`, but the token is not an established binding. The execution binding fields are populated only when Runner claim commits. No epoch is part of the initial durable-acceptance response.
 
 Duplicate request_id with the same canonical payload returns the original acceptance result. The same request ID with a different payload is a conflict.
 
@@ -161,7 +161,7 @@ Runner must not fetch Task context from SEM or ask SEM to mutate Task state.
 ## 6. Infrastructure observation directions
 
 SEM→AI-PM events:
-- execution.binding_established: SEM selected and bound the execution to a Runner and assigned binding_epoch.
+- execution.binding_established: emitted only after Runner claim commits; it reports the actual execution binding. Merely selecting a Runner or creating a queued delivery MUST NOT emit this event.
 - execution.delivery_status: SEM's durable delivery state and any Runner receipt.
 - harness.process_observed: SEM-relayed Runner process start/exit observation.
 - execution.release_status: SEM's release/cleanup state.
@@ -346,7 +346,7 @@ SEM release is triggered when AI-PM decides that the corresponding Run/attempt n
 2. Runner authorization: which AI-PM-issued scope/allow-list proves a Runner may receive a given execution request without exposing Task semantics to SEM?
 3. Harness MCP principal and credential provisioning model.
 4. Runner selection policy when multiple Runners satisfy infrastructure constraints.
-5. Execution epoch allocation and persistence across SEM restart/reconnect.
+5. Binding projection and callback persistence across SEM restart/reconnect; D-1 V1 fixes the first actual binding at epoch 1 and uses delivery_id to distinguish safe pre-claim allocation replacements.
 6. Graceful stop deadline, forced termination policy and handling of a Runner that never reconnects.
 7. Whether infrastructure reporting is pushed to an AI-PM endpoint, returned synchronously, or both.
 8. Retention policy for prompt bodies, process observations and infrastructure logs.
@@ -360,7 +360,7 @@ No implementation or migration is authorized until these questions are reviewed 
 
 The detailed companion contract defines the proposed two-stage Runner-bound credential bootstrap, AI-PM grant claims and per-call authorization, the AI-PM Run ↔ SEM Execution correlation, durable inbox/outbox and event ordering, Runner process identity evidence, disconnect quarantine, release/start races, resource reservation and remote Git delivery evidence.
 
-The canonical SEM fencing identifier in this draft is binding_epoch. It is allocated when a Runner binding is established, not when SEM first accepts the request. Therefore the synchronous acceptance response contains no epoch. AI-PM learns the epoch from the authenticated execution.binding_established event (or an explicit reconciliation response). Release must use the expected binding_epoch; if AI-PM does not know the current epoch, it must reconcile by execution_id before issuing a fenced release.
+The canonical SEM fencing identifier in this draft is binding_epoch. In D-1 V1, the queued delivery carries provisional epoch 1 so the existing non-null delivery schema remains valid; this provisional token is not an execution binding. The execution binding is established only when Runner claim commits and writes the execution's runner_id/binding_epoch. Therefore the synchronous acceptance response contains no epoch. AI-PM learns the actual binding from the authenticated execution.binding_established event (or an explicit reconciliation response). Release must use the expected binding_epoch; if AI-PM does not know the current binding, it must reconcile by execution_id before issuing a fenced release.
 
 The credential bootstrap described in the companion contract is a design proposal, not an approved implementation choice. It requires review of the Runner registration trust chain and the cryptographic binding of the one-time ticket to the selected Runner key. No reusable human credential or MCP bearer token may be carried in the prompt body.
 
@@ -371,7 +371,7 @@ The following examples make the direction and minimum fields explicit. They are 
 
 ### 13.1 SEM → AI-PM: binding established
 
-This event is emitted only after SEM has selected a Runner and durably reserved capacity. The binding_epoch is assigned here, not at request acceptance.
+This event is emitted only after the Runner's authenticated poll claim transaction commits the formal execution binding. A prior queued delivery allocation is provisional and MUST NOT emit this event.
 
 ~~~json
 {

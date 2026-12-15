@@ -4,8 +4,9 @@ use axum::{routing::get, Json, Router};
 use serde::Serialize;
 use tokio::net::TcpListener;
 
+use crate::allocator;
 use crate::execution_api;
-use crate::identity::{self, RunnerChannelState};
+use crate::identity::{self, ChannelMode, RunnerChannelState};
 use crate::state::SemState;
 
 #[derive(Serialize)]
@@ -28,8 +29,20 @@ pub async fn serve(
     let app = Router::new()
         .route("/health/live", get(live))
         .merge(execution_api::router(state))
-        .merge(identity::router(runner_state));
+        .merge(identity::router(runner_state.clone()));
     let listener = TcpListener::bind(bind_addr).await?;
+    let allocator_worker = if runner_state.mode != ChannelMode::Disabled {
+        Some(allocator::spawn_allocator_worker(
+            runner_state.pool.clone(),
+            runner_state.dispatch,
+        ))
+    } else {
+        None
+    };
     tracing::info!(%bind_addr, "SEM server listening");
-    axum::serve(listener, app).await
+    let result = axum::serve(listener, app).await;
+    if let Some(worker) = allocator_worker {
+        worker.abort();
+    }
+    result
 }

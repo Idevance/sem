@@ -23,6 +23,7 @@ use idevance_sem_protocol::{
     MESSAGE_TYPE_EXECUTION_RELEASE_REQUESTED, MESSAGE_TYPE_EXECUTION_REQUESTED, SCHEMA_VERSION_V1,
 };
 use idevance_sem_sdk::{HttpRequestVerifier, IncomingRequestContext, OutgoingResponseContext};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use std::sync::Arc;
@@ -161,6 +162,16 @@ fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
 // POST /internal/sem/v1/executions — Inbox 幂等受理
 // ---------------------------------------------------------------------------
 
+fn canonical_payload_hash(value: &serde_json::Value) -> Result<Vec<u8>, SemApiError> {
+    let canonical = sem_protocol::canonical::canonical_json(value).map_err(|error| {
+        SemApiError::validation(&format!(
+            "execution payload canonicalization failed: {}",
+            error.0
+        ))
+    })?;
+    Ok(Sha256::digest(canonical).to_vec())
+}
+
 async fn submit_execution(
     State(state): State<Arc<SemState>>,
     body: Bytes,
@@ -175,61 +186,188 @@ async fn submit_execution(
         ));
     }
     let payload = &envelope.payload;
+    let payload_value = serde_json::to_value(payload)
+        .map_err(|error| SemApiError::validation(&error.to_string()))?;
+    let payload_hash = canonical_payload_hash(&payload_value)?;
 
-    // Inbox 幂等：request_id 冲突 = duplicate（返回原受理形态）。
+    // Inbox + execution + allocation intent are one durable acceptance transaction.
     let mut tx = state.pool.begin().await.map_err(SemApiError::storage)?;
     let inserted = sqlx::query_scalar::<_, bool>(
-        "INSERT INTO inbox (request_id, message_id, execution_id) \
-         VALUES ($1, $2, $3) ON CONFLICT (request_id) DO NOTHING \
+        "INSERT INTO inbox (request_id, message_id, execution_id, payload_hash) \
+         VALUES ($1, $2, $3, $4) ON CONFLICT (request_id) DO NOTHING \
          RETURNING true",
     )
     .bind(envelope.request_id)
     .bind(envelope.message_id)
     .bind(payload.execution_id)
+    .bind(payload_hash.as_slice())
     .fetch_optional(&mut *tx)
     .await
     .map_err(SemApiError::storage)?;
-    let acceptance = if inserted.is_some() {
-        let exists =
-            sqlx::query_scalar::<_, i64>("SELECT 1 FROM execution WHERE execution_id = $1")
-                .bind(payload.execution_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(SemApiError::storage)?;
-        if exists.is_none() {
-            sqlx::query(
-                "INSERT INTO execution (execution_id, infrastructure_state, \
-                 prompt_content_type, prompt_body, harness_profile, \
-                 runner_requirements, correlation_id) \
-                 VALUES ($1, 'accepted', $2, $3, $4, $5, $6)",
-            )
-            .bind(payload.execution_id)
-            .bind(&payload.prompt.content_type)
-            .bind(&payload.prompt.body)
-            .bind(&payload.harness_profile)
-            .bind(
-                serde_json::to_value(&payload.runner_requirements)
-                    .map_err(|e| SemApiError::validation(&format!("runner_requirements: {e}")))?,
-            )
-            .bind(envelope.correlation_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(SemApiError::storage)?;
-        }
-        Acceptance::Accepted
-    } else {
-        Acceptance::Duplicate
-    };
-    tx.commit().await.map_err(SemApiError::storage)?;
 
+    let (message_id, execution_id, acceptance, accepted_at) = if inserted.is_some() {
+        let created = sqlx::query_scalar::<_, Uuid>(
+            "INSERT INTO execution (execution_id, infrastructure_state, \
+             prompt_content_type, prompt_body, harness_profile, runner_requirements, correlation_id) \
+             VALUES ($1, 'accepted', $2, $3, $4, $5, $6) \
+             ON CONFLICT (execution_id) DO NOTHING RETURNING execution_id",
+        )
+        .bind(payload.execution_id)
+        .bind(&payload.prompt.content_type)
+        .bind(&payload.prompt.body)
+        .bind(&payload.harness_profile)
+        .bind(
+            serde_json::to_value(&payload.runner_requirements)
+                .map_err(|e| SemApiError::validation(&format!("runner_requirements: {e}")))?,
+        )
+        .bind(envelope.correlation_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(SemApiError::storage)?;
+        if created.is_none() {
+            return Err(SemApiError::idempotency_conflict());
+        }
+        sqlx::query(
+            "WITH candidate AS ( \
+             SELECT e.execution_id, EXISTS (SELECT 1 FROM execution_delivery d \
+                 WHERE d.execution_id = e.execution_id \
+                   AND d.state IN ('queued', 'delivered', 'receipt_accepted')) AS has_delivery \
+             FROM execution e \
+             WHERE e.execution_id = $1 AND e.infrastructure_state = 'accepted' \
+               AND e.binding_epoch IS NULL AND e.runner_id IS NULL AND e.release_id IS NULL \
+             FOR UPDATE OF e SKIP LOCKED \
+         ) \
+         INSERT INTO execution_allocation_outbox (execution_id, state, completed_at) \
+         SELECT execution_id, CASE WHEN has_delivery THEN 'completed' ELSE 'pending' END, \
+             CASE WHEN has_delivery THEN now() ELSE NULL END \
+         FROM candidate \
+         ON CONFLICT (execution_id) DO NOTHING",
+        )
+        .bind(payload.execution_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(SemApiError::storage)?;
+        let accepted_at = sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+            "SELECT accepted_at FROM inbox WHERE request_id = $1",
+        )
+        .bind(envelope.request_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(SemApiError::storage)?;
+        (
+            envelope.message_id,
+            payload.execution_id,
+            Acceptance::Accepted,
+            accepted_at,
+        )
+    } else {
+        // Legacy rows created before migration 0009 have a NULL hash. Reconstruct
+        // the semantic payload from the immutable execution row once, then persist
+        // the canonical hash so old retries remain idempotent.
+        let existing = sqlx::query_as::<
+            _,
+            (
+                Uuid,
+                Uuid,
+                Option<Vec<u8>>,
+                chrono::DateTime<chrono::Utc>,
+                String,
+                String,
+                String,
+                serde_json::Value,
+            ),
+        >(
+            "SELECT i.message_id, i.execution_id, i.payload_hash, i.accepted_at, \
+             e.prompt_content_type, e.prompt_body, e.harness_profile, e.runner_requirements \
+             FROM inbox i JOIN execution e ON e.execution_id = i.execution_id \
+             WHERE i.request_id = $1 FOR UPDATE OF i",
+        )
+        .bind(envelope.request_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(SemApiError::storage)?;
+        let Some((
+            original_message_id,
+            original_execution_id,
+            stored_hash,
+            accepted_at,
+            prompt_content_type,
+            prompt_body,
+            harness_profile,
+            runner_requirements,
+        )) = existing
+        else {
+            return Err(SemApiError::idempotency_conflict());
+        };
+        let effective_hash = match stored_hash {
+            Some(hash) => hash,
+            None => {
+                let legacy_payload = serde_json::json!({
+                    "execution_id": original_execution_id,
+                    "prompt": {
+                        "content_type": prompt_content_type,
+                        "body": prompt_body
+                    },
+                    "harness_profile": harness_profile,
+                    "runner_requirements": runner_requirements
+                });
+                let hash = canonical_payload_hash(&legacy_payload)?;
+                sqlx::query("UPDATE inbox SET payload_hash = $2 WHERE request_id = $1")
+                    .bind(envelope.request_id)
+                    .bind(hash.as_slice())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(SemApiError::storage)?;
+                hash
+            }
+        };
+        if effective_hash.as_slice() != payload_hash.as_slice() {
+            return Err(SemApiError::idempotency_conflict());
+        }
+        // Repair a missing legacy allocation row without changing the accepted
+        // execution identity. Released/bound executions are deliberately excluded.
+        // An execution that already carries an active delivery (queued/delivered/
+        // receipt_accepted) is repaired as completed — the same semantics as
+        // reconcile_one_missing_outbox — so the allocator never creates a second
+        // delivery for it. SKIP LOCKED defers to a concurrent release/claim; the
+        // allocator's reconciliation pass is the durable backstop.
+        sqlx::query(
+            "WITH candidate AS ( \
+             SELECT e.execution_id, EXISTS (SELECT 1 FROM execution_delivery d \
+                 WHERE d.execution_id = e.execution_id \
+                   AND d.state IN ('queued', 'delivered', 'receipt_accepted')) AS has_delivery \
+             FROM execution e \
+             WHERE e.execution_id = $1 AND e.infrastructure_state = 'accepted' \
+               AND e.binding_epoch IS NULL AND e.runner_id IS NULL AND e.release_id IS NULL \
+             FOR UPDATE OF e SKIP LOCKED \
+         ) \
+         INSERT INTO execution_allocation_outbox (execution_id, state, completed_at) \
+         SELECT execution_id, CASE WHEN has_delivery THEN 'completed' ELSE 'pending' END, \
+             CASE WHEN has_delivery THEN now() ELSE NULL END \
+         FROM candidate \
+         ON CONFLICT (execution_id) DO NOTHING",
+        )
+        .bind(original_execution_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(SemApiError::storage)?;
+        (
+            original_message_id,
+            original_execution_id,
+            Acceptance::Duplicate,
+            accepted_at,
+        )
+    };
+
+    tx.commit().await.map_err(SemApiError::storage)?;
     Ok((
         StatusCode::ACCEPTED,
         Json(ExecutionAcceptanceEnvelope {
-            message_id: envelope.message_id,
+            message_id,
             request_id: envelope.request_id,
-            execution_id: payload.execution_id,
+            execution_id,
             acceptance,
-            accepted_at: chrono::Utc::now(),
+            accepted_at,
         }),
     )
         .into_response())
@@ -396,6 +534,19 @@ async fn request_release(
     //   release_requested_at，Runner 下一次 poll 恰一次取到 release 指令。
     // - claim 先赢：queued 已不在，delivered 打标路径不变。
     // 无投递时为空操作（unbound release 场景，Runner 从未收到执行）。
+    // Global lock order for D-1: execution (already FOR UPDATE) → allocation outbox → delivery.
+    // Cancel the durable allocation intent before touching queued delivery rows so
+    // no worker can resurrect a release-fenced execution.
+    sqlx::query(
+        "UPDATE execution_allocation_outbox SET state = 'cancelled', completed_at = NULL, \
+         lease_owner = NULL, lease_expires_at = NULL, updated_at = now() \
+         WHERE execution_id = $1 AND state <> 'cancelled'",
+    )
+    .bind(execution_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(SemApiError::storage)?;
+
     let _ = sqlx::query(
         "UPDATE execution_delivery SET state = 'retracted' \
          WHERE execution_id = $1 AND release_requested_at IS NULL AND state = 'queued'",
@@ -495,6 +646,14 @@ impl SemApiError {
         );
         e.envelope.error.execution_id = Some(execution_id);
         e
+    }
+    fn idempotency_conflict() -> Self {
+        Self::error(
+            StatusCode::CONFLICT,
+            "IDEMPOTENCY_CONFLICT",
+            ProtocolErrorClass::Conflict,
+            "request_id was already used with a different semantic execution payload",
+        )
     }
     fn dispatch_wins(actual_binding_epoch: u64, execution_id: Uuid) -> Self {
         let mut e = Self::error(
