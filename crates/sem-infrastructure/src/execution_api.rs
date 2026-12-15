@@ -485,6 +485,19 @@ async fn request_release(
     //   release_requested_at，Runner 下一次 poll 恰一次取到 release 指令。
     // - claim 先赢：queued 已不在，delivered 打标路径不变。
     // 无投递时为空操作（unbound release 场景，Runner 从未收到执行）。
+    // Global lock order for D-1: execution (already FOR UPDATE) → allocation outbox → delivery.
+    // Cancel the durable allocation intent before touching queued delivery rows so
+    // no worker can resurrect a release-fenced execution.
+    sqlx::query(
+        "UPDATE execution_allocation_outbox SET state = 'cancelled', completed_at = NULL, \
+         lease_owner = NULL, lease_expires_at = NULL, updated_at = now() \
+         WHERE execution_id = $1 AND state <> 'cancelled'",
+    )
+    .bind(execution_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(SemApiError::storage)?;
+
     let _ = sqlx::query(
         "UPDATE execution_delivery SET state = 'retracted' \
          WHERE execution_id = $1 AND release_requested_at IS NULL AND state = 'queued'",
