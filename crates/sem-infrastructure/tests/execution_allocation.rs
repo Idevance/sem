@@ -9,7 +9,8 @@ async fn seed_execution(pool: &PgPool, execution_id: Uuid) {
     sqlx::query(
         "INSERT INTO execution (execution_id, infrastructure_state, prompt_content_type, \
          prompt_body, harness_profile, runner_requirements) \
-         VALUES ($1, 'accepted', 'text/plain; charset=utf-8', 'opaque prompt', 'codex', '{}'::jsonb)",
+         VALUES ($1, 'accepted', 'text/plain; charset=utf-8', 'opaque prompt', 'codex',
+         '{"capabilities":["not-installed"],"supervision_mode":"supervised"}'::jsonb)",
     )
     .bind(execution_id)
     .execute(pool)
@@ -215,4 +216,57 @@ async fn retired_preclaim_candidate_is_retracted_and_reallocated_with_first_bind
     .await
     .unwrap();
     assert_eq!(binding, (None, None));
+}
+
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn concurrent_workers_do_not_duplicate_one_execution_delivery(pool: PgPool) {
+    let execution_id = Uuid::new_v4();
+    seed_eligible_runner(&pool).await;
+    seed_execution(&pool, execution_id).await;
+
+    let (first, second) = tokio::join!(
+        allocate_one(&pool, DataDispatchPolicy::default(), Uuid::new_v4()),
+        allocate_one(&pool, DataDispatchPolicy::default(), Uuid::new_v4())
+    );
+    first.unwrap();
+    second.unwrap();
+
+    let delivery_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM execution_delivery WHERE execution_id = $1 AND state = 'queued'",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(delivery_count, 1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn expired_allocator_lease_is_recovered_after_worker_crash(pool: PgPool) {
+    let execution_id = Uuid::new_v4();
+    seed_eligible_runner(&pool).await;
+    seed_execution(&pool, execution_id).await;
+
+    sqlx::query(
+        "UPDATE execution_allocation_outbox SET state = 'leased', lease_owner = $2, \
+         lease_expires_at = now() - interval '1 second' WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .bind(Uuid::new_v4())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert!(allocate_one(&pool, DataDispatchPolicy::default(), Uuid::new_v4())
+        .await
+        .unwrap());
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM execution_allocation_outbox WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "completed");
 }
