@@ -7,6 +7,10 @@
 
 Standalone Server Execution Management (SEM) service for the Idevance platform.
 
+## Central Idevance Protocol Registry
+
+Cross-repository communication contracts are indexed in the [Idevance Protocol Registry](https://github.com/Idevance/dev-ai-om/tree/main/protocol). Before implementing or changing an integration, consult the [Protocol Catalog](https://github.com/Idevance/dev-ai-om/blob/main/protocol/catalog/README.md), use its Protocol ID, and follow the repository's AGENTS.md protocol-first rule. Local OpenAPI/schema files remain linked implementation artifacts; the central registry records the bilateral behavioral contract and lifecycle.
+
 ## Repository boundary
 
 This repository owns the execution infrastructure:
