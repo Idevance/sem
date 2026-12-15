@@ -68,6 +68,14 @@ pub async fn allocate_one(
     Ok(true)
 }
 
+/// Lease exactly one leaseable outbox item. Attempt-counting rule (BUG-05):
+/// `attempt_count` increments exactly once per successful lease acquisition
+/// here — including the takeover of an expired lease left by a crashed worker,
+/// because every takeover begins a real processing attempt. Lease-contention
+/// losers never touch the row (`FOR UPDATE SKIP LOCKED`), and `dead`,
+/// `completed` and `cancelled` items are never leased again, so those states
+/// can never double-increment. Backoff delay and the dead-letter terminal state
+/// are derived from this counter in `schedule_retry`.
 async fn lease_next(pool: &PgPool, worker_id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let execution_id = sqlx::query_scalar::<_, Uuid>(

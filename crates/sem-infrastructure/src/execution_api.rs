@@ -326,12 +326,26 @@ async fn submit_execution(
         }
         // Repair a missing legacy allocation row without changing the accepted
         // execution identity. Released/bound executions are deliberately excluded.
+        // An execution that already carries an active delivery (queued/delivered/
+        // receipt_accepted) is repaired as completed — the same semantics as
+        // reconcile_one_missing_outbox — so the allocator never creates a second
+        // delivery for it. SKIP LOCKED defers to a concurrent release/claim; the
+        // allocator's reconciliation pass is the durable backstop.
         sqlx::query(
-            "INSERT INTO execution_allocation_outbox (execution_id, state) \
-             SELECT execution_id, 'pending' FROM execution \
-             WHERE execution_id = $1 AND infrastructure_state = 'accepted' \
-               AND binding_epoch IS NULL AND runner_id IS NULL AND release_id IS NULL \
-             ON CONFLICT (execution_id) DO NOTHING",
+            "WITH candidate AS ( \
+             SELECT e.execution_id, EXISTS (SELECT 1 FROM execution_delivery d \
+                 WHERE d.execution_id = e.execution_id \
+                   AND d.state IN ('queued', 'delivered', 'receipt_accepted')) AS has_delivery \
+             FROM execution e \
+             WHERE e.execution_id = $1 AND e.infrastructure_state = 'accepted' \
+               AND e.binding_epoch IS NULL AND e.runner_id IS NULL AND e.release_id IS NULL \
+             FOR UPDATE OF e SKIP LOCKED \
+         ) \
+         INSERT INTO execution_allocation_outbox (execution_id, state, completed_at) \
+         SELECT execution_id, CASE WHEN has_delivery THEN 'completed' ELSE 'pending' END, \
+             CASE WHEN has_delivery THEN now() ELSE NULL END \
+         FROM candidate \
+         ON CONFLICT (execution_id) DO NOTHING",
         )
         .bind(original_execution_id)
         .execute(&mut *tx)

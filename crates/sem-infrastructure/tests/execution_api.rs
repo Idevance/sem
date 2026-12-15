@@ -167,6 +167,272 @@ async fn duplicate_retry_repairs_missing_legacy_allocation_intent(pool: PgPool) 
     assert_eq!(state, "pending");
 }
 
+// BUG-03/BUG-04 回归：upgrade 窗口内已存在有效投递（queued/delivered/
+// receipt_accepted）但 Outbox 意图行丢失的 Execution，重复受理重试必须把
+// 意图补齐为 completed（镜像 reconcile_one_missing_outbox 的语义），绝不
+// 能补成 pending——否则 allocator 会对同一 Execution 创建第二条投递。
+#[sqlx::test(migrations = "../../migrations")]
+async fn duplicate_retry_never_requeues_execution_with_active_delivery(pool: PgPool) {
+    use sem_infrastructure::allocator::allocate_one;
+    use sem_infrastructure::identity::DataDispatchPolicy;
+
+    let pool_for_assert = pool.clone();
+    let base = spawn_server(pool).await;
+    let client = client(&base);
+    let execution_id = uuid::Uuid::new_v4();
+    let request_id = uuid::Uuid::new_v4();
+    let request = submit_request(execution_id, request_id);
+
+    client
+        .submit_execution(request.clone())
+        .await
+        .expect("initial submit");
+    // 一台有资格的 Computer/Runner + 心跳/资源快照，使 allocator 能创建投递。
+    let computer_id = uuid::Uuid::new_v4();
+    let runner_id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO computer (computer_id, status, display_name) VALUES ($1, 'active', 'dup-retry-it')",
+    )
+    .bind(computer_id)
+    .execute(&pool_for_assert)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO runner (runner_id, computer_id, status, current_key_version) \
+         VALUES ($1, $2, 'active', 1)",
+    )
+    .bind(runner_id)
+    .bind(computer_id)
+    .execute(&pool_for_assert)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO runner_heartbeat_state (runner_id, last_beat_at, supervisor_state, \
+         accepting_work, draining, active_execution_count, transport) \
+         VALUES ($1, now(), 'healthy', true, false, 0, 'internal-http')",
+    )
+    .bind(runner_id)
+    .execute(&pool_for_assert)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO runner_resource_report (resource_report_id, runner_id, sampled_at, payload) \
+         VALUES ($1, $2, now(), '{}'::jsonb)",
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(runner_id)
+    .execute(&pool_for_assert)
+    .await
+    .unwrap();
+    // Allocator 创建 provisional queued 投递并将意图置 completed。
+    assert!(allocate_one(
+        &pool_for_assert,
+        DataDispatchPolicy::default(),
+        uuid::Uuid::new_v4()
+    )
+    .await
+    .expect("first allocation"));
+    let seeded_delivery: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM execution_delivery WHERE execution_id = $1 AND state = 'queued'",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
+    assert_eq!(
+        seeded_delivery, 1,
+        "test setup must have one queued delivery"
+    );
+    // 模拟升级窗口中的意图行丢失（历史/运维不一致状态）。
+    sqlx::query("DELETE FROM execution_allocation_outbox WHERE execution_id = $1")
+        .bind(execution_id)
+        .execute(&pool_for_assert)
+        .await
+        .unwrap();
+
+    let retry = client
+        .submit_execution(request)
+        .await
+        .expect("duplicate retry with active delivery");
+    assert_eq!(retry.acceptance, Acceptance::Duplicate);
+
+    let (state, delivery_count): (String, i64) = sqlx::query_as(
+        "SELECT o.state, \
+         (SELECT count(*) FROM execution_delivery d WHERE d.execution_id = o.execution_id) \
+         FROM execution_allocation_outbox o WHERE o.execution_id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
+    assert_eq!(
+        (state.as_str(), delivery_count),
+        ("completed", 1),
+        "repair must reflect the existing queued delivery, not requeue it"
+    );
+    // 修复后的意图不得触发第二次分配。
+    assert!(!allocate_one(
+        &pool_for_assert,
+        DataDispatchPolicy::default(),
+        uuid::Uuid::new_v4()
+    )
+    .await
+    .expect("second allocation must be a no-op"));
+    let delivery_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution_delivery WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool_for_assert)
+            .await
+            .unwrap();
+    assert_eq!(delivery_count, 1);
+}
+
+// BUG-01/BUG-02 回归：缺失意图巡检与真实签名 release 并发（tokio::join! 两个
+// 顺序都可能赢）。不变量：release 必 202 受理；无论交错顺序如何，最终
+// release_id 已持久，意图要么不存在要么为 cancelled，绝不残留 pending/
+// completed 等可派发状态，allocator 不得为已释放执行创建任何投递。
+#[sqlx::test(migrations = "../../migrations")]
+async fn reconciliation_race_with_real_release_never_redispatches(pool: PgPool) {
+    use sem_infrastructure::allocator::reconcile_one_missing_outbox;
+
+    let pool_for_assert = pool.clone();
+    let base = spawn_server(pool).await;
+    let client = client(&base);
+    let execution_id = uuid::Uuid::new_v4();
+    client
+        .submit_execution(submit_request(execution_id, uuid::Uuid::new_v4()))
+        .await
+        .expect("submit");
+    // 制造 upgrade 窗口缺口：意图行丢失。
+    sqlx::query("DELETE FROM execution_allocation_outbox WHERE execution_id = $1")
+        .bind(execution_id)
+        .execute(&pool_for_assert)
+        .await
+        .unwrap();
+
+    let release_request_id = uuid::Uuid::new_v4();
+    let (release, repaired) = tokio::join!(
+        client.request_release(ReleaseExecutionRequest {
+            request_id: release_request_id,
+            message_id: uuid::Uuid::new_v4(),
+            correlation_id: None,
+            payload: ExecutionReleaseRequest::Unbound(UnboundReleaseRequest {
+                execution_id,
+                release_id: uuid::Uuid::new_v4(),
+                expected_binding: ExpectedBindingUnbound,
+            }),
+        }),
+        reconcile_one_missing_outbox(&pool_for_assert)
+    );
+    let release = release.expect("release must be accepted");
+    assert_eq!(release.acceptance, Acceptance::Accepted);
+    assert_eq!(
+        release.release_disposition,
+        ReleaseDisposition::UnboundReleaseFenced
+    );
+    repaired.expect("reconcile must not error");
+
+    let released: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT release_id FROM execution WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool_for_assert)
+            .await
+            .unwrap();
+    assert!(released.is_some(), "release must have committed");
+
+    let (intent_count, dispatchable): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE state IN ('pending', 'retry_wait', 'leased')) \
+         FROM execution_allocation_outbox WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
+    assert_eq!(
+        dispatchable, 0,
+        "no dispatchable intent may survive a released execution"
+    );
+    assert!(
+        intent_count == 0 || intent_count == 1,
+        "at most one reconciled intent row may exist"
+    );
+    if intent_count == 1 {
+        let state: String = sqlx::query_scalar(
+            "SELECT state FROM execution_allocation_outbox WHERE execution_id = $1",
+        )
+        .bind(execution_id)
+        .fetch_one(&pool_for_assert)
+        .await
+        .unwrap();
+        assert_eq!(
+            state, "cancelled",
+            "release must fence the reconciled intent"
+        );
+    }
+
+    assert!(!sem_infrastructure::allocator::allocate_one(
+        &pool_for_assert,
+        sem_infrastructure::identity::DataDispatchPolicy::default(),
+        uuid::Uuid::new_v4(),
+    )
+    .await
+    .expect("allocator must be a no-op for released execution"));
+    let delivery_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution_delivery WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool_for_assert)
+            .await
+            .unwrap();
+    assert_eq!(delivery_count, 0);
+}
+
+// BUG-04/BUG-19 回归：release 已把意图置 cancelled 后，重复受理重试不得把
+// cancelled 意图复活为 pending（ON CONFLICT DO NOTHING 只补缺失行）。
+#[sqlx::test(migrations = "../../migrations")]
+async fn duplicate_retry_after_release_keeps_outbox_cancelled(pool: PgPool) {
+    let pool_for_assert = pool.clone();
+    let base = spawn_server(pool).await;
+    let client = client(&base);
+    let execution_id = uuid::Uuid::new_v4();
+    let request_id = uuid::Uuid::new_v4();
+    let request = submit_request(execution_id, request_id);
+
+    client
+        .submit_execution(request.clone())
+        .await
+        .expect("initial submit");
+    let release = client
+        .request_release(ReleaseExecutionRequest {
+            request_id: uuid::Uuid::new_v4(),
+            message_id: uuid::Uuid::new_v4(),
+            correlation_id: None,
+            payload: ExecutionReleaseRequest::Unbound(UnboundReleaseRequest {
+                execution_id,
+                release_id: uuid::Uuid::new_v4(),
+                expected_binding: ExpectedBindingUnbound,
+            }),
+        })
+        .await
+        .expect("release");
+    assert_eq!(release.acceptance, Acceptance::Accepted);
+
+    let retry = client
+        .submit_execution(request)
+        .await
+        .expect("duplicate retry after release");
+    assert_eq!(retry.acceptance, Acceptance::Duplicate);
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM execution_allocation_outbox WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool_for_assert)
+            .await
+            .unwrap();
+    assert_eq!(
+        state, "cancelled",
+        "cancelled intent must never be resurrected"
+    );
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn submit_is_idempotent_per_request_id(pool: PgPool) {
     let pool_for_assert = pool.clone();

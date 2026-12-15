@@ -71,3 +71,120 @@ D-1 cross-table order is **execution → allocation outbox → delivery**.
 - Review whether the deployment environment starts the SEM server with Runner channel enabled; allocator is intentionally disabled when the channel mode is Disabled.
 - Dedicated metrics/exporter and authenticated operator retry command remain follow-up work; current operational evidence is structured tracing plus the allocation outbox runbook.
 - No production migration or deployment has been performed.
+
+## 6. Fix round 2026-12-15 (bug-fix task, this branch HEAD)
+
+### 6.1 Defect found and fixed — duplicate-acceptance repair ignored active deliveries
+
+`submit_execution`'s duplicate-retry repair path inserted a missing allocation
+intent as `pending` unconditionally. For an execution that already carries an
+active delivery (`queued`/`delivered`/`receipt_accepted`) but lost its intent
+row, this requeued allocation work: the allocator would then create a second
+provisional delivery for the same execution. Reproduced by integration test
+(duplicate retry against a queued delivery produced intent `pending` with one
+existing delivery) and fixed:
+
+- `execution_api.rs` duplicate-repair now uses the same `has_delivery`-aware
+  insert as `reconcile_one_missing_outbox` (active delivery → intent
+  `completed`; only terminal deliveries leave the execution allocatable).
+  `FOR UPDATE OF e SKIP LOCKED` defers to a concurrent release/claim; the
+  allocator reconciliation pass is the durable backstop.
+- `migrations/0009_execution_allocation_outbox.sql` upgrade backfill had the
+  same defect class and now applies the identical `has_delivery`-aware CASE.
+  Note: 0009 exists only on this unmerged feature branch, so the in-place
+  revision affects no applied environment; every test database is provisioned
+  from the migration chain per run.
+
+No lifecycle or protocol semantics were changed: the fix aligns two repair
+paths with the already-reviewed reconciliation semantics (BUG-03 answer:
+`queued`/`delivered`/`receipt_accepted` are valid-delivery states repairing to
+`completed`; `retracted`/`failed` are terminal and allow a safe reallocation
+under a new `delivery_id`).
+
+### 6.2 BUG-05 attempt-counting rule (explicit)
+
+`attempt_count` increments exactly once per successful lease acquisition in
+`lease_next` — including takeover of an expired lease left by a crashed worker,
+because every takeover begins a real processing attempt. `FOR UPDATE SKIP
+LOCKED` losers never touch the row; `dead`/`completed`/`cancelled` items are
+never leased again, so those states can never double-increment. Backoff delay
+is capped at 60s (`min(2^min(attempts,6), 60)`); terminal state `dead` is
+entered at `attempt_count >= 100` (MAX_ATTEMPTS) or age > 24h (MAX_AGE_HOURS)
+and is never auto-retried by the ordinary worker loop (operator runbook §3/§4
+is the only requeue path).
+
+### 6.3 Migration 0009 review conclusion
+
+- `ADD COLUMN inbox.payload_hash` (nullable + octet CHECK) is metadata-only in
+  PostgreSQL 11+; no table rewrite at production scale.
+- Backfill is a single indexed pass over `idx_execution_allocation_candidates`
+  with `ON CONFLICT DO NOTHING`; idempotent; creates no delivery and no binding.
+  Cost is proportional to currently accepted-unbound-unreleased executions,
+  which is bounded in steady state.
+- Constraints: state CHECK set, `attempt_count >= 0`, lease-consistency CHECK
+  (`leased` ⇔ owner+expiry present), completed ⇔ `completed_at` NOT NULL — all
+  hold for every writer path (verified per writer below).
+- Privileges match the 0005 runtime-role shape: `sem_app` gets exactly
+  SELECT/INSERT/UPDATE/DELETE; write privileges revoked from PUBLIC.
+- Indexes cover both allocator queries (pending/retry partial index ordered by
+  `next_attempt_at, created_at`; expired-lease partial index) and bounded
+  reconciliation (partial candidate index on `execution`).
+- Downgrade boundary: no automatic downgrade is provided (repo convention:
+  forward-only sqlx migrations). Rollback is documented in the operator runbook
+  §5: stop/disable the worker, retain rows, never delete deliveries or reset
+  binding fields; any destructive schema rollback requires a separate reviewed
+  migration.
+- Operational note: indexes are created without CONCURRENTLY (sqlx migrations
+  run inside a transaction). On a production-scale `execution` table the
+  candidate partial index build takes a write-blocking share lock for its
+  duration; schedule the migration window accordingly.
+- Transition legality is enforced by application discipline (each state change
+  names its precondition under row locks), not by DB triggers; the CHECK
+  constraints remain the structural floor. Release cancelling a `dead` intent
+  is intentional: the platform abandoned the execution, so the dead-letter is
+  closed rather than resurrected.
+
+### 6.4 Lock-order proof (supplementary to §2/§3)
+
+Global order: **execution → allocation outbox → delivery**, with runner /
+computer row locks only ever taken as FK KEY SHARE locks at leaf-insert
+positions.
+
+1. `submit_execution`: Inbox insert/lock → execution insert/lock → outbox
+   insert. Only writer touching Inbox; no other transaction takes Inbox after
+   execution, so the Inbox-first prefix cannot close a cycle.
+2. `request_release`: execution FOR UPDATE (fencing anchor) → outbox cancel →
+   delivery retract/handover-mark → release ledger → execution state.
+3. `lease_next`: outbox row only, commits immediately; it never waits for an
+   execution lock while holding an outbox lock, so no outbox→execution edge
+   exists. A lease granted against a concurrently-releasing execution loses
+   cleanly: `request_release` cancels the leased row (lease owner cleared), and
+   `process_leased` re-validates state=leased ∧ owner=self under the execution
+   lock before any effect.
+4. `process_leased`: execution FOR UPDATE → outbox FOR UPDATE → candidate read
+   → delivery INSERT (FK KEY SHARE on runner row at leaf) → outbox completion.
+5. `reconcile_one_missing_outbox`: execution FOR UPDATE SKIP LOCKED → outbox
+   insert (new row; ON CONFLICT DO NOTHING for the concurrent-insert race).
+   Single execution lock plus a new-row insert cannot cycle.
+6. `reconcile_one_stale_queued`: execution FOR UPDATE → outbox FOR UPDATE →
+   delivery FOR UPDATE, with full re-validation under the locks.
+7. Runner claim (`claim_once`): session/runner/computer FOR SHARE → execution
+   FOR UPDATE (binding linearization point) → delivery UPDATE with the full
+   eligibility predicate re-run. Claim never touches the outbox.
+8. Receipt / observation: delivery-row locks only; they never wait for
+   execution or outbox locks afterwards (observation FKs point only at the
+   delivery row it already holds), so they cannot close a cycle with
+   execution-first transactions.
+
+Pairwise outcomes proven by integration tests at this HEAD: claim×release,
+claim×stale-reallocation (both orders), reconcile×release (real signed
+release), reconcile×allocator, two reconcile workers, two allocator workers,
+computer slot contention, expired-lease recovery, attempt boundaries,
+terminal-intent and terminal-delivery preservation, concurrent duplicate
+acceptance (one Inbox row + one execution + one intent).
+
+### 6.5 Gates still open
+
+- Independent review of this fix round and the revised migration (checksum
+  changes only for environments that applied the pre-revision 0009; none exist).
+- CI run at the final head of this branch.

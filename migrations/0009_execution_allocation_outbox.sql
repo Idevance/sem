@@ -44,14 +44,26 @@ CREATE INDEX idx_execution_allocation_candidates
       AND release_id IS NULL;
 
 -- Upgrade backfill: every currently accepted, unbound and unreleased execution
--- must enter the durable allocation queue. No delivery is created by migration.
-INSERT INTO execution_allocation_outbox (execution_id, state)
-SELECT execution_id, 'pending'
-FROM execution
-WHERE infrastructure_state = 'accepted'
-  AND binding_epoch IS NULL
-  AND runner_id IS NULL
-  AND release_id IS NULL
+-- must enter the durable allocation queue. An execution that already carries an
+-- active delivery (queued/delivered/receipt_accepted) is backfilled as
+-- completed so the allocator never duplicates its delivery; only terminal
+-- deliveries (retracted/failed) leave the execution allocatable again.
+-- No delivery is created by migration.
+INSERT INTO execution_allocation_outbox (execution_id, state, completed_at)
+SELECT e.execution_id,
+       CASE WHEN EXISTS (SELECT 1 FROM execution_delivery d
+           WHERE d.execution_id = e.execution_id
+             AND d.state IN ('queued', 'delivered', 'receipt_accepted'))
+       THEN 'completed' ELSE 'pending' END,
+       CASE WHEN EXISTS (SELECT 1 FROM execution_delivery d
+           WHERE d.execution_id = e.execution_id
+             AND d.state IN ('queued', 'delivered', 'receipt_accepted'))
+       THEN now() ELSE NULL END
+FROM execution e
+WHERE e.infrastructure_state = 'accepted'
+  AND e.binding_epoch IS NULL
+  AND e.runner_id IS NULL
+  AND e.release_id IS NULL
 ON CONFLICT (execution_id) DO NOTHING;
 
 -- 0005's dynamic privilege sweep ran before this table existed. Apply its exact
