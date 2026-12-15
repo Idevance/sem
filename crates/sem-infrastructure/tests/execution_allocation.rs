@@ -218,7 +218,6 @@ async fn retired_preclaim_candidate_is_retracted_and_reallocated_with_first_bind
     assert_eq!(binding, (None, None));
 }
 
-
 #[sqlx::test(migrations = "../../migrations")]
 async fn concurrent_workers_do_not_duplicate_one_execution_delivery(pool: PgPool) {
     let execution_id = Uuid::new_v4();
@@ -258,15 +257,16 @@ async fn expired_allocator_lease_is_recovered_after_worker_crash(pool: PgPool) {
     .await
     .unwrap();
 
-    assert!(allocate_one(&pool, DataDispatchPolicy::default(), Uuid::new_v4())
-        .await
-        .unwrap());
-    let state: String = sqlx::query_scalar(
-        "SELECT state FROM execution_allocation_outbox WHERE execution_id = $1",
-    )
-    .bind(execution_id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    assert!(
+        allocate_one(&pool, DataDispatchPolicy::default(), Uuid::new_v4())
+            .await
+            .unwrap()
+    );
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM execution_allocation_outbox WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(state, "completed");
 }
