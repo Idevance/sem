@@ -1,0 +1,54 @@
+-- 0009: durable Platform acceptance → Runner delivery allocation bridge.
+-- Outbox is SEM infrastructure state only. A queued delivery is provisional;
+-- execution.binding_epoch/runner_id remain NULL until Runner claim commits.
+
+ALTER TABLE inbox
+    ADD COLUMN payload_hash BYTEA
+    CHECK (payload_hash IS NULL OR octet_length(payload_hash) = 32);
+
+CREATE TABLE execution_allocation_outbox (
+    execution_id UUID PRIMARY KEY REFERENCES execution(execution_id),
+    state TEXT NOT NULL DEFAULT 'pending'
+        CHECK (state IN ('pending', 'leased', 'retry_wait', 'completed', 'cancelled', 'dead')),
+    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    lease_owner UUID,
+    lease_expires_at TIMESTAMPTZ,
+    last_error_code TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    completed_at TIMESTAMPTZ,
+    CONSTRAINT ck_allocation_outbox_lease CHECK (
+        (state = 'leased' AND lease_owner IS NOT NULL AND lease_expires_at IS NOT NULL)
+        OR
+        (state <> 'leased' AND lease_owner IS NULL AND lease_expires_at IS NULL)
+    ),
+    CONSTRAINT ck_allocation_outbox_completed CHECK (
+        (state = 'completed') = (completed_at IS NOT NULL)
+    )
+);
+
+CREATE INDEX idx_allocation_outbox_pending
+    ON execution_allocation_outbox(next_attempt_at, created_at)
+    WHERE state IN ('pending', 'retry_wait');
+
+CREATE INDEX idx_allocation_outbox_expired_lease
+    ON execution_allocation_outbox(lease_expires_at, created_at)
+    WHERE state = 'leased';
+
+-- Upgrade backfill: every currently accepted, unbound and unreleased execution
+-- must enter the durable allocation queue. No delivery is created by migration.
+INSERT INTO execution_allocation_outbox (execution_id, state)
+SELECT execution_id, 'pending'
+FROM execution
+WHERE infrastructure_state = 'accepted'
+  AND binding_epoch IS NULL
+  AND runner_id IS NULL
+  AND release_id IS NULL
+ON CONFLICT (execution_id) DO NOTHING;
+
+-- 0005's dynamic privilege sweep ran before this table existed. Apply its exact
+-- runtime business-table privilege shape to the newly introduced table.
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE execution_allocation_outbox TO sem_app;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER
+    ON TABLE execution_allocation_outbox FROM PUBLIC;
