@@ -36,6 +36,13 @@ CREATE INDEX idx_allocation_outbox_expired_lease
     ON execution_allocation_outbox(lease_expires_at, created_at)
     WHERE state = 'leased';
 
+CREATE INDEX idx_execution_allocation_candidates
+    ON execution(observed_at, execution_id)
+    WHERE infrastructure_state = 'accepted'
+      AND binding_epoch IS NULL
+      AND runner_id IS NULL
+      AND release_id IS NULL;
+
 -- Upgrade backfill: every currently accepted, unbound and unreleased execution
 -- must enter the durable allocation queue. No delivery is created by migration.
 INSERT INTO execution_allocation_outbox (execution_id, state)
