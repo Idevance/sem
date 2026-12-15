@@ -289,7 +289,16 @@ pub async fn reconcile_one_stale_queued(
                  AND h.accepting_work AND NOT h.draining \
                  AND h.last_beat_at > $1 AND h.supervisor_state IN ('healthy', 'degraded') \
                  AND EXISTS (SELECT 1 FROM runner_resource_report rr \
-                     WHERE rr.runner_id = r.runner_id AND rr.received_at > $2)) \
+                     WHERE rr.runner_id = r.runner_id AND rr.received_at > $2) \
+                 AND NOT EXISTS (SELECT 1 FROM execution_delivery ad \
+                     JOIN execution_observation u ON u.delivery_id = ad.delivery_id \
+                         AND u.observation_type = 'uncertain' \
+                     WHERE ad.runner_id = r.runner_id \
+                       AND ad.state IN ('delivered', 'receipt_accepted') \
+                       AND NOT EXISTS (SELECT 1 FROM execution_observation res \
+                           WHERE res.delivery_id = ad.delivery_id \
+                             AND res.observation_type IN ('started', 'exited') \
+                             AND (res.received_at, res.observation_id) > (u.received_at, u.observation_id)))) \
          ORDER BY d.created_at LIMIT 1",
     )
     .bind(liveness_floor)
