@@ -71,9 +71,11 @@ async fn allocator_creates_provisional_delivery_without_binding(pool: PgPool) {
     let (computer_id, runner_id) = seed_eligible_runner(&pool).await;
     seed_execution(&pool, execution_id).await;
 
-    assert!(allocate_one(&pool, DataDispatchPolicy::default(), worker_id)
-        .await
-        .unwrap());
+    assert!(
+        allocate_one(&pool, DataDispatchPolicy::default(), worker_id)
+            .await
+            .unwrap()
+    );
 
     let delivery = sqlx::query_as::<_, (Uuid, Uuid, Uuid, i64, String)>(
         "SELECT delivery_id, execution_id, runner_id, binding_epoch, state \
@@ -97,13 +99,12 @@ async fn allocator_creates_provisional_delivery_without_binding(pool: PgPool) {
     .unwrap();
     assert_eq!(binding, (None, None));
 
-    let outbox_state: String = sqlx::query_scalar(
-        "SELECT state FROM execution_allocation_outbox WHERE execution_id = $1",
-    )
-    .bind(execution_id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let outbox_state: String =
+        sqlx::query_scalar("SELECT state FROM execution_allocation_outbox WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(outbox_state, "completed");
 
     let computer_slot: i64 = sqlx::query_scalar(
@@ -121,30 +122,32 @@ async fn no_eligible_runner_keeps_durable_retry_work(pool: PgPool) {
     let execution_id = Uuid::new_v4();
     seed_execution(&pool, execution_id).await;
 
-    assert!(allocate_one(&pool, DataDispatchPolicy::default(), Uuid::new_v4())
-        .await
-        .unwrap());
+    assert!(
+        allocate_one(&pool, DataDispatchPolicy::default(), Uuid::new_v4())
+            .await
+            .unwrap()
+    );
 
-    let state: String = sqlx::query_scalar(
-        "SELECT state FROM execution_allocation_outbox WHERE execution_id = $1",
-    )
-    .bind(execution_id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM execution_allocation_outbox WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(state, "retry_wait");
-    let delivery_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM execution_delivery WHERE execution_id = $1",
-    )
-    .bind(execution_id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let delivery_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution_delivery WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(delivery_count, 0);
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn retired_preclaim_candidate_is_retracted_and_reallocated_with_first_binding_epoch(pool: PgPool) {
+async fn retired_preclaim_candidate_is_retracted_and_reallocated_with_first_binding_epoch(
+    pool: PgPool,
+) {
     let execution_id = Uuid::new_v4();
     let first_worker = Uuid::new_v4();
     let (first_computer, first_runner) = seed_eligible_runner(&pool).await;
@@ -169,16 +172,17 @@ async fn retired_preclaim_candidate_is_retracted_and_reallocated_with_first_bind
     .await
     .unwrap();
 
-    assert!(reconcile_one_stale_queued(&pool, DataDispatchPolicy::default())
-        .await
-        .unwrap());
-    let old_state: String = sqlx::query_scalar(
-        "SELECT state FROM execution_delivery WHERE delivery_id = $1",
-    )
-    .bind(old_delivery)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    assert!(
+        reconcile_one_stale_queued(&pool, DataDispatchPolicy::default())
+            .await
+            .unwrap()
+    );
+    let old_state: String =
+        sqlx::query_scalar("SELECT state FROM execution_delivery WHERE delivery_id = $1")
+            .bind(old_delivery)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(old_state, "retracted");
 
     let (_second_computer, second_runner) = seed_eligible_runner(&pool).await;
