@@ -214,6 +214,22 @@ async fn unbound_release_is_fenced_and_idempotent(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(outbox_state, "cancelled");
+    let allocated = sem_infrastructure::allocator::allocate_one(
+        &pool_for_assert,
+        sem_infrastructure::identity::DataDispatchPolicy::default(),
+        uuid::Uuid::new_v4(),
+    )
+    .await
+    .unwrap();
+    assert!(!allocated, "cancelled outbox must never be leased again");
+    let delivery_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM execution_delivery WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
+    assert_eq!(delivery_count, 0);
 
     // 重复 release（新 request_id，同一执行）→ duplicate echo 原 disposition。
     let retry = release(uuid::Uuid::new_v4()).await.expect("repeat release");
