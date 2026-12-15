@@ -101,12 +101,11 @@ async fn concurrent_duplicate_submissions_create_one_execution_and_outbox(pool: 
     let second = second.expect("second concurrent submit");
     assert_ne!(first.acceptance, second.acceptance);
 
-    let inbox_count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM inbox WHERE request_id = $1")
-            .bind(request_id)
-            .fetch_one(&pool_for_assert)
-            .await
-            .unwrap();
+    let inbox_count: i64 = sqlx::query_scalar("SELECT count(*) FROM inbox WHERE request_id = $1")
+        .bind(request_id)
+        .fetch_one(&pool_for_assert)
+        .await
+        .unwrap();
     let execution_count: i64 =
         sqlx::query_scalar("SELECT count(*) FROM execution WHERE execution_id = $1")
             .bind(execution_id)
@@ -160,13 +159,12 @@ async fn duplicate_retry_repairs_missing_legacy_allocation_intent(pool: PgPool) 
             .await
             .unwrap();
     assert_eq!(hash_length, 32);
-    let state: String = sqlx::query_scalar(
-        "SELECT state FROM execution_allocation_outbox WHERE execution_id = $1",
-    )
-    .bind(execution_id)
-    .fetch_one(&pool_for_assert)
-    .await
-    .unwrap();
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM execution_allocation_outbox WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool_for_assert)
+            .await
+            .unwrap();
     assert_eq!(state, "pending");
 }
 
