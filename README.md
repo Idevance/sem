@@ -88,3 +88,10 @@ SEM-02E–02J and the original V1 domain/state/security/recovery designs are his
 Architecture and transaction contracts must be reviewed before implementation. The initial service should be a modular monolith, not a fleet of microservices.
 
 **Security review gate:** The protocol and companion contract drafts cover delegated Harness identity, a proposed Runner-bound bootstrap, independent Idevance authorization-generation vs SEM binding-epoch fencing, uncertain-Runner quarantine, idempotent lifecycle messaging, and the distinction between delivery submission and Task completion. These are review requirements, not implemented features.
+
+
+## Owner-directed V1 target — concurrent Runs per Computer (2026-12-16)
+
+The Owner selected multiple independent Task/Run executions concurrently on one Computer, subject to resource-aware admission and atomic reservations. See [DEV-DECISION-008](https://github.com/Idevance/dev-ai-om/blob/main/docs/dev/decisions/DEV-DECISION-008-multi-task-parallel-execution.md) and [ADR-SEM-26 Owner reaffirmation](https://github.com/Idevance/ai-pm/blob/master/docs/architecture/server-execution-management/adr-sem-26-owner-reaffirmation-multi-run-2026-12-16.md).
+
+The current central HTTP V1 protocol is still Draft. Its former single-slot exclusion has been removed in the central draft, and an owner-directed amendment now records the logical requirements. SEM provider-owned work remains: define/reconcile HTTP resource telemetry and atomic per-Run+Generation reservation semantics, fairness/default profiles/thresholds, and conformance tests. This README records the target only; it does not claim provider implementation or protocol ratification is complete.
