@@ -130,18 +130,20 @@ async fn require_data_session(
             i64,
             chrono::DateTime<chrono::Utc>,
             bool,
+            bool,
             Option<chrono::DateTime<chrono::Utc>>,
         ),
     >(
         "SELECT s.session_id, s.runner_id, s.computer_id, s.key_version, s.expires_at, \
-         (r.status = 'active'), s.revoked_at \
+         (r.status = 'active'), (c.status = 'active'), s.revoked_at \
          FROM runner_data_session s JOIN runner r ON r.runner_id = s.runner_id \
+         JOIN computer c ON c.computer_id = s.computer_id \
          WHERE s.session_id = $1",
     )
     .bind(session_id)
     .fetch_optional(&state.pool)
     .await;
-    let Ok(Some((sid, runner_id, computer_id, key_version, expires_at, runner_active, revoked_at))) =
+    let Ok(Some((sid, runner_id, computer_id, key_version, expires_at, runner_active, computer_active, revoked_at))) =
         row
     else {
         return data_error(
@@ -155,6 +157,13 @@ async fn require_data_session(
             StatusCode::FORBIDDEN,
             rd_code::SESSION_REVOKED,
             "runner registration is not active",
+        );
+    }
+    if !computer_active {
+        return data_error(
+            StatusCode::FORBIDDEN,
+            rd_code::SESSION_REVOKED,
+            "computer registration is not active",
         );
     }
     // 撤销即失效：revoked_at 一经置位（轮换事务/管理撤销），任何后续使用
@@ -895,18 +904,20 @@ async fn claim_once(
             i64,
             bool,
             Option<i64>,
+            bool,
         ),
     >(
         "SELECT s.revoked_at, s.expires_at, s.key_version, (r.status = 'active'), \
-         r.current_key_version \
+         r.current_key_version, (c.status = 'active') \
          FROM runner_data_session s JOIN runner r ON r.runner_id = s.runner_id \
+         JOIN computer c ON c.computer_id = s.computer_id \
          WHERE s.session_id = $1 \
-         FOR SHARE OF s FOR SHARE OF r",
+         FOR SHARE OF s FOR SHARE OF r FOR SHARE OF c",
     )
     .bind(session.session_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((revoked_at, expires_at, key_version, runner_active, current_version)) = revalidated
+    let Some((revoked_at, expires_at, key_version, runner_active, current_version, computer_active)) = revalidated
     else {
         tx.rollback().await.ok();
         return Ok(ClaimOutcome::SessionInvalid(data_error(
@@ -921,6 +932,14 @@ async fn claim_once(
             StatusCode::FORBIDDEN,
             rd_code::SESSION_REVOKED,
             "runner registration is not active",
+        )));
+    }
+    if !computer_active {
+        tx.rollback().await.ok();
+        return Ok(ClaimOutcome::SessionInvalid(data_error(
+            StatusCode::FORBIDDEN,
+            rd_code::SESSION_REVOKED,
+            "computer registration is not active",
         )));
     }
     if revoked_at.is_some() {
