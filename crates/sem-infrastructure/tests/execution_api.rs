@@ -181,6 +181,7 @@ async fn get_returns_snapshot_and_304(pool: PgPool) {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn unbound_release_is_fenced_and_idempotent(pool: PgPool) {
+    let pool_for_assert = pool.clone();
     let base = spawn_server(pool).await;
     let client = client(&base);
     let execution_id = uuid::Uuid::new_v4();
@@ -207,6 +208,14 @@ async fn unbound_release_is_fenced_and_idempotent(pool: PgPool) {
         first.release_disposition,
         ReleaseDisposition::UnboundReleaseFenced
     );
+    let outbox_state: String = sqlx::query_scalar(
+        "SELECT state FROM execution_allocation_outbox WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
+    assert_eq!(outbox_state, "cancelled");
 
     // 重复 release（新 request_id，同一执行）→ duplicate echo 原 disposition。
     let retry = release(uuid::Uuid::new_v4()).await.expect("repeat release");
