@@ -157,7 +157,11 @@ async fn process_leased(
         return Ok(());
     }
 
-    if release_id.is_some() || binding_epoch.is_some() || infrastructure_state != "accepted" {
+    if release_id.is_some()
+        || binding_epoch.is_some()
+        || _runner_id.is_some()
+        || infrastructure_state != "accepted"
+    {
         sqlx::query(
             "UPDATE execution_allocation_outbox SET state = 'cancelled', lease_owner = NULL, \
              lease_expires_at = NULL, updated_at = now() WHERE execution_id = $1",
@@ -333,7 +337,7 @@ pub async fn reconcile_one_stale_queued(
         "SELECT d.execution_id, d.delivery_id FROM execution_delivery d \
          JOIN execution e ON e.execution_id = d.execution_id \
          WHERE d.state = 'queued' AND e.infrastructure_state = 'accepted' \
-           AND e.binding_epoch IS NULL AND e.release_id IS NULL \
+           AND e.binding_epoch IS NULL AND e.runner_id IS NULL AND e.release_id IS NULL \
            AND NOT EXISTS (SELECT 1 FROM computer c JOIN runner r ON r.computer_id = c.computer_id \
                JOIN runner_heartbeat_state h ON h.runner_id = r.runner_id \
                WHERE c.computer_id = d.computer_id AND r.runner_id = d.runner_id \
@@ -364,14 +368,14 @@ pub async fn reconcile_one_stale_queued(
     };
 
     let mut tx = pool.begin().await?;
-    let execution = sqlx::query_as::<_, (Option<i64>, Option<Uuid>, String)>(
-        "SELECT binding_epoch, release_id, infrastructure_state FROM execution \
+    let execution = sqlx::query_as::<_, (Option<i64>, Option<Uuid>, Option<Uuid>, String)>(
+        "SELECT binding_epoch, release_id, runner_id, infrastructure_state FROM execution \
          WHERE execution_id = $1 FOR UPDATE",
     )
     .bind(execution_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((binding_epoch, release_id, state)) = execution else {
+    let Some((binding_epoch, release_id, runner_id, state)) = execution else {
         tx.rollback().await.ok();
         return Ok(false);
     };
@@ -392,6 +396,7 @@ pub async fn reconcile_one_stale_queued(
     .fetch_optional(&mut *tx)
     .await?;
     if binding_epoch.is_some()
+        || runner_id.is_some()
         || release_id.is_some()
         || state != "accepted"
         || outbox_state != "completed"
