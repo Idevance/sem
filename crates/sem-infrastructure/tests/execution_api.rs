@@ -141,6 +141,12 @@ async fn duplicate_retry_repairs_missing_legacy_allocation_intent(pool: PgPool) 
         .execute(&pool_for_assert)
         .await
         .unwrap();
+    // Simulate a pre-0009 Inbox row that has not yet had its canonical hash backfilled.
+    sqlx::query("UPDATE inbox SET payload_hash = NULL WHERE request_id = $1")
+        .bind(request_id)
+        .execute(&pool_for_assert)
+        .await
+        .unwrap();
 
     let retry = client
         .submit_execution(request)
