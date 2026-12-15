@@ -340,16 +340,22 @@ async fn schedule_retry(
 /// already-deliverable executions.
 pub async fn reconcile_one_missing_outbox(pool: &PgPool) -> Result<bool, sqlx::Error> {
     let inserted = sqlx::query_scalar::<_, Uuid>(
-        "INSERT INTO execution_allocation_outbox (execution_id, state) \\
-         SELECT e.execution_id, 'pending' FROM execution e \\
-         WHERE e.infrastructure_state = 'accepted' \\
-           AND e.binding_epoch IS NULL AND e.runner_id IS NULL AND e.release_id IS NULL \\
-           AND NOT EXISTS (SELECT 1 FROM execution_allocation_outbox o \\
-               WHERE o.execution_id = e.execution_id) \\
-           AND NOT EXISTS (SELECT 1 FROM execution_delivery d \\
-               WHERE d.execution_id = e.execution_id \\
-                 AND d.state IN ('queued', 'delivered', 'receipt_accepted')) \\
-         ORDER BY e.observed_at, e.execution_id LIMIT 1 \\
+        "INSERT INTO execution_allocation_outbox (execution_id, state, completed_at) \
+         SELECT e.execution_id, \
+           CASE WHEN EXISTS (SELECT 1 FROM execution_delivery d \
+               WHERE d.execution_id = e.execution_id \
+                 AND d.state IN ('queued', 'delivered', 'receipt_accepted')) \
+             THEN 'completed' ELSE 'pending' END, \
+           CASE WHEN EXISTS (SELECT 1 FROM execution_delivery d \
+               WHERE d.execution_id = e.execution_id \
+                 AND d.state IN ('queued', 'delivered', 'receipt_accepted')) \
+             THEN now() ELSE NULL END \
+         FROM execution e \
+         WHERE e.infrastructure_state = 'accepted' \
+           AND e.binding_epoch IS NULL AND e.runner_id IS NULL AND e.release_id IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM execution_allocation_outbox o \
+               WHERE o.execution_id = e.execution_id) \
+         ORDER BY e.observed_at, e.execution_id LIMIT 1 \
          ON CONFLICT (execution_id) DO NOTHING RETURNING execution_id",
     )
     .fetch_optional(pool)
