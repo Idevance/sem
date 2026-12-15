@@ -153,6 +153,13 @@ async fn duplicate_retry_repairs_missing_legacy_allocation_intent(pool: PgPool) 
         .await
         .expect("duplicate retry repairs outbox");
     assert_eq!(retry.acceptance, Acceptance::Duplicate);
+    let hash_length: i32 =
+        sqlx::query_scalar("SELECT octet_length(payload_hash) FROM inbox WHERE request_id = $1")
+            .bind(request_id)
+            .fetch_one(&pool_for_assert)
+            .await
+            .unwrap();
+    assert_eq!(hash_length, 32);
     let state: String = sqlx::query_scalar(
         "SELECT state FROM execution_allocation_outbox WHERE execution_id = $1",
     )
