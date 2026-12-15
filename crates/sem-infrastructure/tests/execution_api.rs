@@ -84,6 +84,79 @@ fn submit_request(execution_id: uuid::Uuid, request_id: uuid::Uuid) -> SubmitExe
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+#[sqlx::test(migrations = "../../migrations")]
+async fn concurrent_duplicate_submissions_create_one_execution_and_outbox(pool: PgPool) {
+    let pool_for_assert = pool.clone();
+    let base = spawn_server(pool).await;
+    let first_client = client(&base);
+    let second_client = client(&base);
+    let execution_id = uuid::Uuid::new_v4();
+    let request_id = uuid::Uuid::new_v4();
+
+    let (first, second) = tokio::join!(
+        first_client.submit_execution(submit_request(execution_id, request_id)),
+        second_client.submit_execution(submit_request(execution_id, request_id))
+    );
+    let first = first.expect("first concurrent submit");
+    let second = second.expect("second concurrent submit");
+    assert_ne!(first.acceptance, second.acceptance);
+
+    let inbox_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM inbox WHERE request_id = $1")
+            .bind(request_id)
+            .fetch_one(&pool_for_assert)
+            .await
+            .unwrap();
+    let execution_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool_for_assert)
+            .await
+            .unwrap();
+    let outbox_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM execution_allocation_outbox WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
+    assert_eq!((inbox_count, execution_count, outbox_count), (1, 1, 1));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn duplicate_retry_repairs_missing_legacy_allocation_intent(pool: PgPool) {
+    let pool_for_assert = pool.clone();
+    let base = spawn_server(pool).await;
+    let client = client(&base);
+    let execution_id = uuid::Uuid::new_v4();
+    let request_id = uuid::Uuid::new_v4();
+    let request = submit_request(execution_id, request_id);
+
+    client
+        .submit_execution(request.clone())
+        .await
+        .expect("initial submit");
+    sqlx::query("DELETE FROM execution_allocation_outbox WHERE execution_id = $1")
+        .bind(execution_id)
+        .execute(&pool_for_assert)
+        .await
+        .unwrap();
+
+    let retry = client
+        .submit_execution(request)
+        .await
+        .expect("duplicate retry repairs outbox");
+    assert_eq!(retry.acceptance, Acceptance::Duplicate);
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM execution_allocation_outbox WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
+    assert_eq!(state, "pending");
+}
+
 async fn submit_is_idempotent_per_request_id(pool: PgPool) {
     let pool_for_assert = pool.clone();
     let base = spawn_server(pool).await;
@@ -430,6 +503,14 @@ async fn unbound_release_retracts_queued_delivery(pool: PgPool) {
 
     let (computer_id, runner_id) = seed_runner_minimal(&pool).await;
     let delivery_id = seed_queued_delivery(&pool, execution_id, runner_id, computer_id).await;
+    sqlx::query(
+        "UPDATE execution_allocation_outbox SET state = 'completed', completed_at = now() \
+         WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     let release = client
         .request_release(ReleaseExecutionRequest {
