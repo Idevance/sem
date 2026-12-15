@@ -29,7 +29,7 @@ pub async fn serve(
     let app = Router::new()
         .route("/health/live", get(live))
         .merge(execution_api::router(state))
-        .merge(identity::router(runner_state));
+        .merge(identity::router(runner_state.clone()));
     let listener = TcpListener::bind(bind_addr).await?;
     let allocator_worker = if runner_state.mode != ChannelMode::Disabled {
         Some(allocator::spawn_allocator_worker(
