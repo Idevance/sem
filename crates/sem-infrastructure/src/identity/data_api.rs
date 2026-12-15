@@ -143,8 +143,16 @@ async fn require_data_session(
     .bind(session_id)
     .fetch_optional(&state.pool)
     .await;
-    let Ok(Some((sid, runner_id, computer_id, key_version, expires_at, runner_active, computer_active, revoked_at))) =
-        row
+    let Ok(Some((
+        sid,
+        runner_id,
+        computer_id,
+        key_version,
+        expires_at,
+        runner_active,
+        computer_active,
+        revoked_at,
+    ))) = row
     else {
         return data_error(
             StatusCode::UNAUTHORIZED,
@@ -917,7 +925,14 @@ async fn claim_once(
     .bind(session.session_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((revoked_at, expires_at, key_version, runner_active, current_version, computer_active)) = revalidated
+    let Some((
+        revoked_at,
+        expires_at,
+        key_version,
+        runner_active,
+        current_version,
+        computer_active,
+    )) = revalidated
     else {
         tx.rollback().await.ok();
         return Ok(ClaimOutcome::SessionInvalid(data_error(
