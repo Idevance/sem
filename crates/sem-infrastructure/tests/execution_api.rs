@@ -83,7 +83,6 @@ fn submit_request(execution_id: uuid::Uuid, request_id: uuid::Uuid) -> SubmitExe
     }
 }
 
-#[sqlx::test(migrations = "../../migrations")]
 #[sqlx::test]
 async fn concurrent_duplicate_submissions_create_one_execution_and_outbox(pool: PgPool) {
     let pool_for_assert = pool.clone();
@@ -168,6 +167,7 @@ async fn duplicate_retry_repairs_missing_legacy_allocation_intent(pool: PgPool) 
     assert_eq!(state, "pending");
 }
 
+#[sqlx::test(migrations = "../../migrations")]
 async fn submit_is_idempotent_per_request_id(pool: PgPool) {
     let pool_for_assert = pool.clone();
     let base = spawn_server(pool).await;
