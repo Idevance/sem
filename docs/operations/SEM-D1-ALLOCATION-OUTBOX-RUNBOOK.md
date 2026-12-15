@@ -80,14 +80,14 @@ Never requeue cancelled, bound, released, uncertain, or terminal execution work.
 
 ## 4. Controlled retry transaction
 
-After the safety gate is independently reviewed, requeue only the existing outbox item. The statement below is a template for an authorized operator transaction; it is not an automated endpoint and must not be run without the checks above.
+After the safety gate is independently reviewed, bind the target execution UUID as PostgreSQL parameter $1 and requeue only the existing outbox item. The statement below is a template for an authorized operator transaction; it is not an automated endpoint and must not be run without the checks above.
 
 ~~~sql
 BEGIN;
 
 SELECT execution_id
 FROM execution
-WHERE execution_id = :execution_id
+WHERE execution_id = $1
   AND infrastructure_state = 'accepted'
   AND runner_id IS NULL
   AND binding_epoch IS NULL
@@ -96,7 +96,7 @@ FOR UPDATE;
 
 SELECT state
 FROM execution_allocation_outbox
-WHERE execution_id = :execution_id
+WHERE execution_id = $1
 FOR UPDATE;
 
 UPDATE execution_allocation_outbox
@@ -108,7 +108,7 @@ SET state = 'pending',
     completed_at = NULL,
     last_error_code = NULL,
     updated_at = now()
-WHERE execution_id = :execution_id
+WHERE execution_id = $1
   AND state = 'dead';
 
 COMMIT;
