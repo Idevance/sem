@@ -271,7 +271,6 @@ async fn expired_allocator_lease_is_recovered_after_worker_crash(pool: PgPool) {
     assert_eq!(state, "completed");
 }
 
-
 #[sqlx::test(migrations = "../../migrations")]
 async fn concurrent_executions_cannot_overbook_one_computer_slot(pool: PgPool) {
     let (computer_id, _) = seed_eligible_runner(&pool).await;
