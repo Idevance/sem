@@ -35,7 +35,7 @@
    - SEM 只传递和管理执行消息及运行时事实，不解释任务正文、不决定专业工作方法、不读取或写入 AI-PM/知识服务数据库，也不把业务 Task 状态镜像为 SEM 权威状态。
    - Runner 按 SEM 契约执行基础设施命令，并在本机启动/监督外部成熟 Agent 工具；Agent 自行通过 smark-mcp 获取 AI-PM 授权的任务上下文并提交进度与成果。SEM 不代替 Agent 调用业务 MCP，也不提供业务 Task API。
    - 任务可以是编码、架构设计、技术领域调查/比较/讨论、测试验证、审查或文档研究；这些是 AI-PM 的业务 Task 类型，不是 SEM 内部 Agent 类型。SEM 对任务内容保持不透明。
-   - 外部 Agent 提交的结果由 AI-PM 分类为附件/交付物、KB、Product Cognition、Project Cognition 或其他正式业务对象；SEM 只处理自身契约范围内的投递/运行时观察，不决定知识权威性或发布状态。
+   - AI-PM 管理 Task、Delivery、附件及 Requirement、Design/ADR、Review 等业务流程。认知更新通过 CUT：每条用户确认的 CUT 默认同时分发给 KB、PC、ProjC，由各服务独立判断和维护自身权威事实；AI-PM 不预选认知目标，也不做全局知识分类、去重或冲突解决。SEM 只处理自身契约范围内的投递/运行时观察，不决定知识权威性或发布状态。
 
 
 ## Central Idevance documentation authority (mandatory)
