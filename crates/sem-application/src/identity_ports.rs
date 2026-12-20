@@ -131,6 +131,8 @@ pub mod audit_actions {
     pub const RUNNER_AUTHENTICATED: &str = "runner.authenticated";
     pub const RUNNER_KEY_ROTATED: &str = "runner.key_rotated";
     pub const RUNNER_KEY_RECOVERED: &str = "runner.key_recovered";
+    /// Runner 身份撤销（0006 扩展 action CHECK；协议 IVP-SEM-RUNNER-IDENTITY-001 §9）。
+    pub const RUNNER_REVOKED: &str = "runner.revoked";
     /// 数据通道会话签发（0007 扩展 action CHECK；协议草案 §6）。
     pub const DATA_SESSION_ISSUED: &str = "data_session.issued";
     /// 数据通道会话管理撤销（0008 扩展 action CHECK；草案 §6.2 admin revoke）。
@@ -202,13 +204,20 @@ impl IdentityPorts {
 // ---------------------------------------------------------------------------
 
 /// 单个身份事务内的存储操作面。实现方（PostgreSQL）必须保证：
-/// - `*_lock` 带 `FOR UPDATE` 语义（并发串行化锚点）；
+/// - 每个 lock 方法严格采用其方法注释指定的 PostgreSQL 行锁模式；
+/// - redeem/rotation 的实体锁使用 `FOR UPDATE`，revoke 的 Computer 锚点使用
+///   `FOR NO KEY UPDATE`，以兼容 Runner 插入时 FK 隐式取得的 `FOR KEY SHARE`；
 /// - 唯一约束冲突映射为 [`IdentityError::StoreConflict`] 或
 ///   [`IdentityError::ComputerOccupied`]；
 /// - 其余 SQL 失败映射为 [`IdentityError::StoreFailure`]，不泄漏 SQL 细节。
 #[async_trait]
 pub trait IdentityTx: Send {
     async fn computer_get(
+        &mut self,
+        computer_id: Uuid,
+    ) -> Result<Option<ComputerRow>, IdentityError>;
+    /// Revoke serialization anchor. PostgreSQL implementation MUST use FOR NO KEY UPDATE.
+    async fn computer_lock_for_revoke(
         &mut self,
         computer_id: Uuid,
     ) -> Result<Option<ComputerRow>, IdentityError>;
@@ -224,6 +233,11 @@ pub trait IdentityTx: Send {
         &mut self,
         random_code_hash: [u8; 32],
     ) -> Result<Option<EnrollmentRow>, IdentityError>;
+    /// Lock all still-outstanding codes for a Computer in deterministic ID order.
+    async fn enrollment_lock_outstanding_for_computer(
+        &mut self,
+        computer_id: Uuid,
+    ) -> Result<Vec<EnrollmentRow>, IdentityError>;
     async fn enrollment_get(
         &mut self,
         enrollment_code_id: Uuid,
@@ -260,6 +274,12 @@ pub trait IdentityTx: Send {
         &mut self,
         computer_id: Uuid,
     ) -> Result<Option<RunnerRow>, IdentityError>;
+    /// Compare-and-set active -> revoked; false means the expected state was not present.
+    async fn runner_revoke(
+        &mut self,
+        runner_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool, IdentityError>;
     async fn runner_get(&mut self, runner_id: Uuid) -> Result<Option<RunnerRow>, IdentityError>;
     async fn runner_touch_authenticated(
         &mut self,
@@ -316,16 +336,10 @@ pub trait IdentityTx: Send {
 
     async fn audit_insert(&mut self, row: AuditEventRow) -> Result<(), IdentityError>;
 
-    /// 丢钥恢复的 SEM 自身账本观测：处于 `accepted`（尚未 release_requested）
-    /// 的执行槽位数。恢复不释放这些槽位（那是 release 通道的职责），但必须
-    /// 在审计事件中如实快照，供事后核对操作员的账本对账证据。
-    /// 跨域读取（platform 通道表）仅此一个只读快照，避免身份域对执行域
-    /// 产生写入耦合。
-    ///
-    /// **作用域如实声明**：数据通道 claim 已按协议草案 §8.1 在同一事务内
-    /// 填充 `execution.runner_id` / `binding_epoch`，但本计数统计的是全部
-    /// 尚未 release_requested 的 accepted 执行，仍无法按 runner 归属（含
-    /// 其他 runner 的槽位）。它不是"该 runner 的未决执行数"，也不能用来
-    /// 判定该 runner 是否仍持有执行槽位；逐执行归属见 `execution` 行本身。
-    async fn accepted_executions_pending_release(&mut self) -> Result<u64, IdentityError>;
+    /// Read the immutable receipt for one exact ComputerId/RunnerId generation.
+    async fn audit_find_runner_revoked(
+        &mut self,
+        computer_id: Uuid,
+        runner_id: Uuid,
+    ) -> Result<Option<AuditEventRow>, IdentityError>;
 }
