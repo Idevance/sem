@@ -2,8 +2,8 @@
 
 - Status: **DRAFT / ARCHITECTURE REVIEW — NOT IMPLEMENTATION-AUTHORIZING**
 - Owner: `cognivance-sem` (cognivance-sem provides and owns the SDK)
-- Consumer: browser frontends (first consumer: Cognivance `ai-frontend`); Node ≥ 18 supported for tooling/tests
-- Surface baseline: [SEM Ops Read API design](./sem-ops-read-api-design-draft.md) (D-13); [OpenAPI draft](../protocol/openapi/sem-ops-v1-draft.yaml)
+- Consumer: browser frontends (first consumer: Idevance `ai-pm-frontend` SEM ops console; the former `ai-frontend` reference predates the 1.0-alpha frontend consolidation); Node ≥ 18 supported for tooling/tests
+- Surface baseline: [SEM Ops Read API design](./sem-ops-read-api-design-draft.md) (D-13); [OpenAPI draft](../protocol/openapi/sem-ops-v1-draft.yaml); write-surface companion: [SEM ops write API design draft](./sem-ops-write-api-design-draft.md) (D-15 — its operations extend this SDK; the transport-only hard requirements below are unchanged)
 - Rust sibling: D-12 — *SEM Rust SDK Public API Design (Draft)* on PR #4
   (`docs/architecture/sem-sdk-public-api-design-draft.md` at
   `docs/sem-sdk-consumer-contract`, head `68464b5`) covers the Platform→SEM

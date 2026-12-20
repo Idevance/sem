@@ -2,11 +2,11 @@
 
 - Status: **DRAFT / ARCHITECTURE REVIEW — NOT IMPLEMENTATION-AUTHORIZING**
 - Owner: `cognivance-sem`
-- Consumers: frontend applications (via `@cognivance-sem/ops-client`); no Platform backend dependency
+- Consumers: frontend applications (via `@cognivance-sem/ops-client`); no Platform backend dependency. First concrete consumer: Idevance `ai-pm-frontend` SEM ops console (central direction baseline: DEV-PLAN-012 in `Idevance/dev-ai-om`, Owner rulings 2026-12-20)
 - Authority baseline: [SEM-AUTHORITY-BOUNDARY-AND-EXECUTION-MESSAGE-MODEL](./SEM-AUTHORITY-BOUNDARY-AND-EXECUTION-MESSAGE-MODEL.md), [CROSS-REPOSITORY-CODE-OWNERSHIP](./CROSS-REPOSITORY-CODE-OWNERSHIP.md)
 - Field authority for status dimensions: [runner-enrollment-and-cryptographic-identity-draft §4.1](./runner-enrollment-and-cryptographic-identity-draft.md) (operational status model)
 - Wire artifacts: [OpenAPI draft](../protocol/openapi/sem-ops-v1-draft.yaml), [JSON Schema](../protocol/json-schema/sem-ops-v1.schema.yaml)
-- Companion: [SEM frontend SDK design draft](./sem-sdk-frontend-design-draft.md)
+- Companion: [SEM frontend SDK design draft](./sem-sdk-frontend-design-draft.md); [SEM ops write API design draft](./sem-ops-write-api-design-draft.md) (D-15 — operator-authenticated mutations on this surface)
 
 This document proposes the first browser-facing SEM read surface. It does not
 ratify any wire schema, authorize implementation, or authorize merging any PR.
@@ -77,10 +77,13 @@ yet ineligible for dispatch.
 ## 5. Authentication and browser exposure
 
 - **Bearer JWT, short-lived, asymmetric signature** (style of ADR-SEM-22),
-  audience `sem-ops-read`. SEM validates signature, audience and expiry per
-  request; expired or foreign-audience tokens fail closed. Issuer and key
-  distribution are deployment decisions; this draft does not pick a federation
-  mechanism with the Platform IAM.
+  audience `sem-ops`. SEM validates signature, audience and expiry per
+  request; expired or foreign-audience tokens fail closed.
+  *Revision (2026-12-20, still Draft):* the audience was unified from
+  `sem-ops-read` to `sem-ops` so one console token serves the read and write
+  surfaces; least privilege is enforced by per-operation scope checks, and the
+  operator chain is Platform IAM per D-15 §3 (Owner ruling). Issuer and key
+  distribution are deployment decisions.
 - Token scope must include `sem-ops-read`; the frontend obtains the token from
   its own deployment's authorization service. The embedding application owns
   token lifecycle; the SDK only transports it (see companion SDK doc).
