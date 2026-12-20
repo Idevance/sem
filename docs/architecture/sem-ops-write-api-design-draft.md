@@ -1,6 +1,6 @@
 # D-15 — SEM Ops Write API Design (Draft)
 
-- Status: **DRAFT / ARCHITECTURE REVIEW — NOT IMPLEMENTATION-AUTHORIZING**
+- Status: **APPROVED (direction & security model) — Owner 2026-12-20, recorded in central DEV-PLAN-012 §1; detail finalization (conflict enumeration vs CLI §9, OpenAPI/schema) continues in T1 / DEV-TASK-088; this document still does not authorize implementation by itself**
 - Owner: `cognivance-sem` (SEM provides and owns the ops surface)
 - Consumers: browser frontends (first concrete consumer: Idevance `ai-pm-frontend`
   SEM ops console) via the `@cognivance-sem/ops-client` SDK; no Platform backend dependency
