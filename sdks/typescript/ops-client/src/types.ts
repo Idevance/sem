@@ -1,8 +1,9 @@
 /**
- * Wire types for the SEM Ops Read API (D-13 draft).
+ * Wire types for the SEM Ops API (read + write; protocol IVP-SEM-OPS-001
+ * Approved v0.2.0).
  *
  * Field-for-field mirror of
- * `docs/protocol/json-schema/sem-ops-v1.schema.yaml` (draft, not ratified).
+ * `docs/protocol/json-schema/sem-ops-v1.schema.yaml` (draft.2).
  *
  * Hard rules carried from the design docs:
  * - SEM exposes infrastructure facts only: no Claim/Lease/Run/Generation/
@@ -143,3 +144,103 @@ export type RunnerDetail = RunnerSummary & {
   active_execution_count: number;
   process_registry_state: ProcessRegistryState;
 };
+
+// ---------------------------------------------------------------------------
+// Write surface (D-15; conflict/idempotency semantics = D-15 §4.4)
+// ---------------------------------------------------------------------------
+
+/** `GET /ops/sem/v1/computers` item: SEM-owned identity facts per machine. */
+export interface ComputerSummary {
+  computer_id: string;
+  display_name: string;
+  state: 'active' | 'retired';
+  /** null when never enrolled. */
+  current_runner_id?: string | null;
+  /** null when never enrolled. */
+  current_runner_state?: 'active' | 'revoked' | null;
+  /** Active key version of the current runner; null when none. */
+  key_version?: number | null;
+  last_authenticated_at?: string | null;
+  unconsumed_code_count: number;
+  created_at: string;
+}
+
+/** `GET /ops/sem/v1/computers` response. */
+export interface ComputerList {
+  computers: ComputerSummary[];
+}
+
+/** One append-only identity audit event; detail is metadata only (no secrets). */
+export interface AuditEvent {
+  event_id: string;
+  occurred_at: string;
+  /** computer.created | enrollment.issued | enrollment.redeemed | runner.enrolled | enrollment.revoked | runner.revoked | data_session.* */
+  action: string;
+  computer_id?: string | null;
+  runner_id?: string | null;
+  enrollment_code_id?: string | null;
+  key_version?: number | null;
+  operator?: string;
+  detail?: Record<string, unknown>;
+}
+
+/** `GET /ops/sem/v1/computers/{computer_id}/audit` response (ascending). */
+export interface AuditTimeline {
+  computer_id: string;
+  events: AuditEvent[];
+  /** Pass as `after` for the next page; null when exhausted. */
+  next_after?: string | null;
+}
+
+/** `POST /ops/sem/v1/enrollments` request. `display_name` is required when
+ * `computer_id` is absent; `ttl_seconds` clamps to 60–3600 (default 600). */
+export interface IssueEnrollmentRequest {
+  display_name?: string;
+  computer_id?: string;
+  ttl_seconds?: number;
+}
+
+/** `POST /ops/sem/v1/enrollments` 201 response.
+ *
+ * PROTOCOL §5.4: `code` is a PLAINTEXT ONE-TIME CODE. It appears exactly once
+ * in this response and nowhere else; SEM persists only its SHA-256 hash. The
+ * embedding application must render it once (with expiry and a save
+ * confirmation), deliver it over a trusted channel, and never persist or log
+ * it. */
+export interface IssueEnrollmentResult {
+  computer_id: string;
+  enrollment_code_id: string;
+  code: string;
+  expires_at: string;
+}
+
+/** `POST /ops/sem/v1/enrollments/{id}/revocation` request body. */
+export interface RevokeReason {
+  reason?: string;
+}
+
+/** `POST /ops/sem/v1/enrollments/{id}/revocation` 200 response. */
+export interface RevocationResult {
+  enrollment_code_id: string;
+  revoked_at: string;
+  /** JWT `sub` of the revoking operator; recorded verbatim in the audit event. */
+  operator: string;
+}
+
+/** `POST /ops/sem/v1/computers/{computer_id}/runners/revocation` request. */
+export interface RunnerRevocationRequest {
+  expected_runner_id: string;
+  reason: string;
+}
+
+/** `POST /ops/sem/v1/computers/{computer_id}/runners/revocation` 200 response.
+ *
+ * `replay=true` means a prior receipt for (computer_id, expected_runner_id)
+ * was returned generation-scoped; no new audit was written. Safe to retry. */
+export interface RunnerRevocationResult {
+  computer_id: string;
+  runner_id: string;
+  revocation_event_id: string;
+  invalidated_enrollment_codes: number;
+  replay: boolean;
+}

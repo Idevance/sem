@@ -59,6 +59,26 @@ export class SemOpsNotFoundError extends SemOpsApiError {
   }
 }
 
+/** 409: deterministic state conflict (consumed/revoked code, occupied computer, CAS mismatch). */
+export class SemOpsConflictError extends SemOpsApiError {
+  readonly kind = 'conflict';
+  readonly status = 409;
+  constructor(public readonly problem: Problem | null, public readonly rawBody: string) {
+    super(problem?.title ?? 'conflict');
+    this.name = 'SemOpsConflictError';
+  }
+}
+
+/** 422: request body failed server-side validation (e.g. ttl out of bounds). */
+export class SemOpsValidationError extends SemOpsApiError {
+  readonly kind = 'validation';
+  readonly status = 422;
+  constructor(public readonly problem: Problem | null, public readonly rawBody: string) {
+    super(problem?.title ?? 'invalid body');
+    this.name = 'SemOpsValidationError';
+  }
+}
+
 /** 429: rate limited. The SDK does not honor Retry-After on the caller's behalf. */
 export class SemOpsRateLimitedError extends SemOpsApiError {
   readonly kind = 'rate_limited';
