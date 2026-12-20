@@ -602,5 +602,5 @@ components:
         runner_id: { type: string, format: uuid }
         revocation_event_id: { type: string, format: uuid, description: Audit id of the runner.revoked receipt; reused verbatim on generation-scoped replay. }
         invalidated_enrollment_codes: { type: integer, minimum: 0 }
-        replay: { type: boolean, description: true when the prior receipt for (computer_id, expected_runner_id) was returned; no new audit written. }
+        replay: { type: boolean, description: "true when the prior receipt for (computer_id, expected_runner_id) was returned; no new audit written." }
       additionalProperties: false
