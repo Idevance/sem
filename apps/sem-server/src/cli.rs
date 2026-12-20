@@ -12,8 +12,7 @@
 
 use sem_application::identity::{
     issue_enrollment, revoke_data_session, revoke_enrollment, revoke_runner,
-    IssueEnrollmentCommand, RevokeDataSessionCommand, RevokeEnrollmentCommand,
-    RevokeRunnerCommand,
+    IssueEnrollmentCommand, RevokeDataSessionCommand, RevokeEnrollmentCommand, RevokeRunnerCommand,
 };
 use sem_application::identity_ports::{IdentityPorts, RunnerKeyVerifier, ServiceKeySigner};
 use sem_domain::IdentityError;
