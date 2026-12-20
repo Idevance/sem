@@ -1,26 +1,39 @@
 /**
- * Implementation. GET-only; bearer injection; problem+json error mapping;
- * no retries; fail-closed body shape checks on 2xx.
+ * Implementation. Bearer injection; problem+json error mapping; no retries;
+ * fail-closed body shape checks on 2xx. Write methods (D-15) validate
+ * arguments client-side where the OpenAPI schema is decisive, and never
+ * retry or cache.
  */
-import type { ListRunnersParams } from './index.js';
+import type { ListComputersParams, ListRunnersParams } from './index.js';
 import {
   SemOpsAuthError,
+  SemOpsConflictError,
   SemOpsForbiddenError,
   SemOpsNetworkError,
   SemOpsNotFoundError,
   SemOpsProtocolError,
   SemOpsRateLimitedError,
+  SemOpsValidationError,
   SemOpsServerError,
 } from './error.js';
 import type {
+  AuditTimeline,
+  ComputerList,
+  IssueEnrollmentRequest,
+  IssueEnrollmentResult,
   Problem,
+  RevocationResult,
   RunnerDetail,
+  RunnerRevocationRequest,
+  RunnerRevocationResult,
   RunnerSummary,
   SemHealth,
 } from './types.js';
 
 const HEALTH_PATH = '/ops/sem/v1/health';
 const RUNNERS_PATH = '/ops/sem/v1/runners';
+const COMPUTERS_PATH = '/ops/sem/v1/computers';
+const ENROLLMENTS_PATH = '/ops/sem/v1/enrollments';
 
 export class SemOpsClientImpl {
   constructor(
@@ -57,6 +70,123 @@ export class SemOpsClientImpl {
       throw new SemOpsProtocolError(`invalid runner_id: ${runnerId}`);
     }
     return await this.getJson<RunnerDetail>(`${RUNNERS_PATH}/${encodeURIComponent(runnerId)}`);
+  }
+
+  /** `GET /ops/sem/v1/computers` */
+  async listComputers(params?: ListComputersParams): Promise<ComputerList> {
+    const query = new URLSearchParams();
+    if (params?.limit !== undefined) query.set('limit', String(params.limit));
+    const qs = query.toString();
+    const body = await this.getJson<ComputerList>(COMPUTERS_PATH + (qs ? `?${qs}` : ''));
+    assertObject(body, 'computers response');
+    assertArray(body.computers, 'computers');
+    return body;
+  }
+
+  /** `GET /ops/sem/v1/computers/{computer_id}/audit` */
+  async getComputerAudit(
+    computerId: string,
+    params?: { limit?: number; after?: string },
+  ): Promise<AuditTimeline> {
+    assertUuid(computerId, 'computer_id');
+    const query = new URLSearchParams();
+    if (params?.limit !== undefined) query.set('limit', String(params.limit));
+    if (params?.after !== undefined) query.set('after', params.after);
+    const qs = query.toString();
+    return await this.getJson<AuditTimeline>(
+      `${COMPUTERS_PATH}/${encodeURIComponent(computerId)}/audit` + (qs ? `?${qs}` : ''),
+    );
+  }
+
+  /** `POST /ops/sem/v1/enrollments` — the plaintext one-time `code` in the
+   * result appears exactly once; the SDK does not log or persist it. */
+  async issueEnrollment(request: IssueEnrollmentRequest): Promise<IssueEnrollmentResult> {
+    if (request.computer_id === undefined && (request.display_name ?? '').trim() === '') {
+      throw new SemOpsProtocolError('display_name is required when computer_id is absent');
+    }
+    if (
+      request.ttl_seconds !== undefined &&
+      (request.ttl_seconds < 60 || request.ttl_seconds > 3600)
+    ) {
+      throw new SemOpsProtocolError('ttl_seconds must be within 60..=3600');
+    }
+    return await this.postJson<IssueEnrollmentResult>(ENROLLMENTS_PATH, request, 201);
+  }
+
+  /** `POST /ops/sem/v1/enrollments/{id}/revocation` — non-idempotent
+   * (already-revoked is 409, per D-15 §4.2). */
+  async revokeEnrollmentCode(codeId: string, reason?: string): Promise<RevocationResult> {
+    assertUuid(codeId, 'enrollment_code_id');
+    return await this.postJson<RevocationResult>(
+      `${ENROLLMENTS_PATH}/${encodeURIComponent(codeId)}/revocation`,
+      { reason },
+    );
+  }
+
+  /** `POST /ops/sem/v1/computers/{computer_id}/runners/revocation` — CAS;
+   * generation-scoped replay is idempotent (replay=true), per D-15 §4.3. */
+  async revokeRunner(
+    computerId: string,
+    request: RunnerRevocationRequest,
+  ): Promise<RunnerRevocationResult> {
+    assertUuid(computerId, 'computer_id');
+    assertUuid(request.expected_runner_id, 'expected_runner_id');
+    if ((request.reason ?? '').trim() === '') {
+      throw new SemOpsProtocolError('reason is required and must not be empty');
+    }
+    return await this.postJson<RunnerRevocationResult>(
+      `${COMPUTERS_PATH}/${encodeURIComponent(computerId)}/runners/revocation`,
+      request,
+    );
+  }
+
+  private async postJson<T>(
+    path: string,
+    bodyValue: unknown,
+    expectedStatus = 200,
+  ): Promise<T> {
+    const token = await this.tokenProvider();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
+    let response: Response;
+    try {
+      response = await this.fetchImpl(this.baseUrl + path, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(bodyValue ?? {}),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      clearTimeout(timer);
+      throw new SemOpsNetworkError(error);
+    }
+    clearTimeout(timer);
+
+    if (!response.ok) {
+      throw await this.mapError(response);
+    }
+    if (response.status !== expectedStatus) {
+      throw new SemOpsProtocolError(`expected HTTP ${expectedStatus}, got ${response.status}`);
+    }
+
+    const raw = await response.text();
+    if (raw.length > this.maxResponseBytes) {
+      throw new SemOpsProtocolError(`response exceeds maxResponseBytes (${this.maxResponseBytes})`);
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new SemOpsProtocolError(`2xx response body is not JSON: ${raw.slice(0, 200)}`);
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new SemOpsProtocolError('2xx response body must be a JSON object');
+    }
+    return parsed as T;
   }
 
   private async getJson<T>(path: string): Promise<T> {
@@ -128,6 +258,8 @@ export class SemOpsClientImpl {
     if (status === 401) throw new SemOpsAuthError(problem, rawBody);
     if (status === 403) throw new SemOpsForbiddenError(problem, rawBody);
     if (status === 404) throw new SemOpsNotFoundError(problem, rawBody);
+    if (status === 409) throw new SemOpsConflictError(problem, rawBody);
+    if (status === 422) throw new SemOpsValidationError(problem, rawBody);
     if (status === 429) throw new SemOpsRateLimitedError(retryAfterSeconds, problem, rawBody);
     if (status >= 500) throw new SemOpsServerError(status, problem, rawBody);
     throw new SemOpsServerError(status, problem, rawBody);
@@ -143,6 +275,14 @@ function assertObject(value: unknown, what: string): void {
 function assertArray(value: unknown, what: string): void {
   if (!Array.isArray(value)) {
     throw new SemOpsProtocolError(`${what} must be a JSON array`);
+  }
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function assertUuid(value: string, what: string): void {
+  if (!UUID_RE.test(value)) {
+    throw new SemOpsProtocolError(`${what} must be a UUID`);
   }
 }
 
