@@ -1,11 +1,15 @@
 $schema: https://json-schema.org/draft/2020-12/schema
-$id: https://schemas.internal.example/sem/ops/v1/read.schema.json
-title: SEM Ops Read API response schemas
+$id: https://schemas.internal.example/sem/ops/v1/ops.schema.json
+title: SEM Ops API (read + write) payload schemas
 description: >-
-  Draft JSON Schema definitions for the SEM ops read surface (frontend
-  display). Infrastructure facts only; no Claim/Lease/Run/Generation/HIR/Task
-  semantics. Status dimensions must never be collapsed into a single boolean;
-  display_summary is the only derived convenience value.
+  Draft JSON Schema definitions for the SEM ops surface (frontend display and
+  operator-authenticated enrollment lifecycle mutations). Infrastructure facts
+  only; no Claim/Lease/Run/Generation/HIR/Task semantics. Status dimensions
+  must never be collapsed into a single boolean; display_summary is the only
+  derived convenience value. Write-side semantics mirror the OpenAPI draft and
+  D-15 §4.4 (evidence-aligned conflict/idempotency table). The enrollment
+  `code` is one-time plaintext: exactly one occurrence in the issue response,
+  never persisted in cleartext.
 $defs:
   Problem:
     type: object
@@ -156,8 +160,105 @@ $defs:
           resource_snapshot: { $ref: '#/$defs/ResourceSnapshot' }
           active_execution_count: { type: integer, minimum: 0 }
           process_registry_state: { $ref: '#/$defs/ProcessRegistryState' }
+  ComputerSummary:
+    type: object
+    required: [computer_id, display_name, state, created_at, unconsumed_code_count]
+    properties:
+      computer_id: { type: string, format: uuid }
+      display_name: { type: string, maxLength: 128 }
+      state: { enum: [active, retired] }
+      current_runner_id: { type: [string, 'null'], format: uuid }
+      current_runner_state: { type: [string, 'null'], enum: [active, revoked] }
+      key_version: { type: [integer, 'null'], minimum: 1 }
+      last_authenticated_at: { type: [string, 'null'], format: date-time }
+      unconsumed_code_count: { type: integer, minimum: 0 }
+      created_at: { type: string, format: date-time }
+    additionalProperties: false
+  ComputerListResponse:
+    type: object
+    required: [computers]
+    properties:
+      computers:
+        type: array
+        items: { $ref: '#/$defs/ComputerSummary' }
+    additionalProperties: false
+  AuditEvent:
+    type: object
+    required: [event_id, occurred_at, action, operator]
+    properties:
+      event_id: { type: string, format: uuid }
+      occurred_at: { type: string, format: date-time }
+      action: { type: string, maxLength: 64 }
+      computer_id: { type: [string, 'null'], format: uuid }
+      runner_id: { type: [string, 'null'], format: uuid }
+      enrollment_code_id: { type: [string, 'null'], format: uuid }
+      key_version: { type: [integer, 'null'], minimum: 1 }
+      operator: { type: string, maxLength: 128 }
+      detail: { type: object, additionalProperties: true }
+    additionalProperties: false
+  AuditTimelineResponse:
+    type: object
+    required: [computer_id, events]
+    properties:
+      computer_id: { type: string, format: uuid }
+      events:
+        type: array
+        items: { $ref: '#/$defs/AuditEvent' }
+      next_after: { type: [string, 'null'], format: uuid }
+    additionalProperties: false
+  IssueEnrollmentRequest:
+    type: object
+    properties:
+      display_name: { type: string, minLength: 1, maxLength: 128 }
+      computer_id: { type: string, format: uuid }
+      ttl_seconds: { type: integer, minimum: 60, maximum: 3600 }
+    additionalProperties: false
+  IssueEnrollmentResult:
+    type: object
+    required: [computer_id, enrollment_code_id, code, expires_at]
+    properties:
+      computer_id: { type: string, format: uuid }
+      enrollment_code_id: { type: string, format: uuid }
+      code: { type: string, minLength: 1, maxLength: 256 }
+      expires_at: { type: string, format: date-time }
+    additionalProperties: false
+  RevokeReason:
+    type: object
+    properties:
+      reason: { type: string, maxLength: 256 }
+    additionalProperties: false
+  RevocationResult:
+    type: object
+    required: [enrollment_code_id, revoked_at, operator]
+    properties:
+      enrollment_code_id: { type: string, format: uuid }
+      revoked_at: { type: string, format: date-time }
+      operator: { type: string, maxLength: 128 }
+    additionalProperties: false
+  RunnerRevocationRequest:
+    type: object
+    required: [expected_runner_id, reason]
+    properties:
+      expected_runner_id: { type: string, format: uuid }
+      reason: { type: string, minLength: 1, maxLength: 256 }
+    additionalProperties: false
+  RunnerRevocationResult:
+    type: object
+    required: [computer_id, runner_id, revocation_event_id, invalidated_enrollment_codes, replay]
+    properties:
+      computer_id: { type: string, format: uuid }
+      runner_id: { type: string, format: uuid }
+      revocation_event_id: { type: string, format: uuid }
+      invalidated_enrollment_codes: { type: integer, minimum: 0 }
+      replay: { type: boolean }
+    additionalProperties: false
 oneOf:
   - $ref: '#/$defs/SemHealth'
   - $ref: '#/$defs/RunnerListResponse'
   - $ref: '#/$defs/RunnerDetail'
+  - $ref: '#/$defs/ComputerListResponse'
+  - $ref: '#/$defs/AuditTimelineResponse'
+  - $ref: '#/$defs/IssueEnrollmentResult'
+  - $ref: '#/$defs/RevocationResult'
+  - $ref: '#/$defs/RunnerRevocationResult'
   - $ref: '#/$defs/Problem'

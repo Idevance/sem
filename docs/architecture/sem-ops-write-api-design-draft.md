@@ -1,6 +1,6 @@
 # D-15 — SEM Ops Write API Design (Draft)
 
-- Status: **APPROVED (direction & security model) — Owner 2026-12-20, recorded in central DEV-PLAN-012 §1; detail finalization (conflict enumeration vs CLI §9, OpenAPI/schema) continues in T1 / DEV-TASK-088; this document still does not authorize implementation by itself**
+- Status: **FINALIZED (T1 / DEV-TASK-088, evidence-aligned 2026-12-20) — direction & security model APPROVED by Owner 2026-12-20 (central DEV-PLAN-012 §1); implementation authorization remains a separate Owner gate (T2 / DEV-TASK-089)**
 - Owner: `cognivance-sem` (SEM provides and owns the ops surface)
 - Consumers: browser frontends (first concrete consumer: Idevance `ai-pm-frontend`
   SEM ops console) via the `@cognivance-sem/ops-client` SDK; no Platform backend dependency
@@ -115,42 +115,97 @@ Request body:
 |---|---|---|---|
 | `display_name` | string | yes iff `computer_id` absent | New computer display name |
 | `computer_id` | UUID | no | Issue an **additional** code for an existing computer |
-| `ttl_seconds` | integer | no | Default 600 (CLI parity); max 86400 |
+| `ttl_seconds` | integer | no | Default 600; clamp bounds **min 60 / max 3600** (domain constants `ENROLLMENT_TTL_MIN/MAX/DEFAULT_SECONDS`, `crates/sem-domain/src/identity.rs:141-143`); out of bounds → 422 |
 
 - `computer_id` absent → creates a new computer row + code (audit
-  `computer.created` + `enrollment.issued`), CLI parity.
-- `computer_id` present → allowed only while the computer has **no active
-  runner**: never enrolled, or its prior runner is revoked (the §7 B-same
-  re-enrollment path). An active runner → `409` conflict; re-enrollment of an
-  active computer requires runner revocation first (explicit, audited).
-  Multiple unconsumed codes for one computer may coexist (e.g. after an
-  expired-unconsumed code, the known alpha incident of 2026-12-20
-  `dev-windows`); issuance never silently revokes sibling codes.
+  `computer.created` + `enrollment.issued`), CLI parity with
+  `issue_enrollment` (`crates/sem-application/src/identity.rs:224`).
+- `computer_id` present → **NEW operator-facing semantics introduced by this
+  design** (T2 implements a dedicated application command; the CLI has no
+  such path today — `issue_enrollment` always creates a new computer row).
+  Validation order, aligned with the identity domain: computer unknown → 404
+  `ComputerUnknown`; computer retired → 409 `ComputerRetired`; computer has
+  an **active** runner → 409 `ComputerOccupied` (re-enrollment of an active
+  machine requires explicit runner revocation first). A computer whose prior
+  runner is revoked (the §7 B-same state) or that was never enrolled is
+  eligible. Multiple unconsumed codes for one computer may coexist (e.g. an
+  expired-unconsumed code — the 2026-12-20 `dev-windows` alpha incident);
+  issuance never silently revokes sibling codes. This closes the known gap:
+  the redeem side already accepts a fresh code for a computer with a revoked
+  runner (DB constraint `uq_runner_active_per_computer`,
+  `migrations/0002_computer_identity.sql:47`; app-layer B-same tests fabricate
+  the second code at store level, `crates/sem-application/src/identity.rs:1707`)
+  — only the operator-facing issuance command is missing.
 - **Response 201** — `code` (the plaintext one-time code) appears **exactly
-  once**, here and nowhere else; SEM persists only its SHA-256 hash
-  (existing store invariant, unchanged). Response also carries `computer_id`,
+  once**, here and nowhere else; SEM persists only its SHA-256 hash (existing
+  store invariant). The code string embeds the computer id
+  (`format_enrollment_code(computer_id, random)`), which redeem validates via
+  `CodeComputerMismatch`. Response also carries `computer_id`,
   `enrollment_code_id`, `expires_at`.
 - Issuance is intentionally **not** idempotent (each call is a new code by
   design); `Idempotency-Key` support is out of scope for V1.
 
 ### 4.2 Revoke enrollment code — `POST /enrollments/{id}/revocation`
 
-Body `{ "reason": string? }`. Only unconsumed codes can be revoked.
+Body `{ "reason": string? }`. Mirrors `revoke_enrollment`
+(`crates/sem-application/src/identity.rs:290`) — **non-idempotent**:
 
-- Unconsumed → revoked (audited `enrollment.revoked`), 200.
-- Already revoked → 200 idempotent no-op with current state (keeps the UI
-  simple; the event log already records the original revocation).
-- Already consumed → `409`, no state change.
+- Unknown code id → 404 `CodeUnknown`.
+- Already revoked → **409 `CodeRevoked`** (the CLI/application returns the
+  error, not a no-op success — *revision*: the earlier draft said idempotent
+  200; implementation evidence wins).
+- Already consumed → 409 `CodeAlreadyConsumed` (also the deterministic loser
+  outcome of the `enrollment_revoke` CAS compare).
+- Success → audited `enrollment.revoked` with `reason` in `detail`.
 
 ### 4.3 Revoke runner (CAS) — `POST /computers/{id}/runners/revocation`
 
-Body `{ "expected_runner_id": UUID, "reason": string? }` — the §9 CAS
-transaction over HTTP: mismatched `expected_runner_id` → `409` with no state
-change; success revokes the runner and, transactionally, all unconsumed
-enrollment codes (§9 semantics, audit `runner.revoked` + per-code
-`enrollment.revoked` children). Exact conflict-status enumeration mirrors the
-implemented CLI transactions and is fixed (not guessed) in the OpenAPI at
-design finalization.
+Body `{ "expected_runner_id": UUID, "reason": string }` — `reason` and the
+operator identity are required non-empty (empty `reason` → 422; empty `sub`
+is already rejected at authentication). Mirrors `revoke_runner`
+(`crates/sem-application/src/identity.rs:376`):
+
+- Unknown computer → 404 `ComputerUnknown`; retired computer → 409
+  `ComputerRetired`.
+- **Generation-scoped replay is idempotent**: if a `runner.revoked` receipt
+  already exists for `(computer_id, expected_runner_id)`, the transaction
+  returns the original outcome (`replay: true`, original `revocation_event_id`
+  and invalidated-code count) with 200 — safe retries after uncertain
+  responses converge, no duplicate audit.
+- Active runner id ≠ `expected_runner_id` → 409 `RunnerIdMismatch`, zero
+  state change (CAS).
+- Success revokes the runner + its active key and **all outstanding
+  (unconsumed, unrevoked) enrollment codes** in one transaction (§9
+  semantics), appending `runner.revoked` (with invalidated-code receipt in
+  `detail`) plus per-code `enrollment.revoked` children.
+
+### 4.4 Conflict & idempotency enumeration (finalized)
+
+Provider normative mapping for the ops write surface. "Identity variant" is
+`sem_domain::error::IdentityError`; the runner-facing wire codes cited are the
+existing reference mapping (`crates/sem-infrastructure/src/identity/runner_api.rs:621+`),
+the ops surface re-expresses them as RFC 9457 problem types.
+
+| Operation & condition | Ops status | Problem type | Identity variant (evidence) |
+|---|---|---|---|
+| Issue: `ttl_seconds` outside 60–3600 | 422 | `InvalidBody` | `TtlOutOfBounds` (`clamp_enrollment_ttl`) |
+| Issue: `computer_id` unknown | 404 | `NotFound` | `ComputerUnknown` |
+| Issue: computer retired | 409 | `Conflict` | `ComputerRetired` |
+| Issue: computer has active runner | 409 | `Conflict` | `ComputerOccupied` (new pre-check command; DB backstop `uq_runner_active_per_computer`) |
+| Revoke code: unknown id | 404 | `NotFound` | `CodeUnknown` (`revoke_enrollment:296`) |
+| Revoke code: already revoked | 409 | `Conflict` | `CodeRevoked` (`revoke_enrollment:302`) |
+| Revoke code: already consumed | 409 | `Conflict` | `CodeAlreadyConsumed` (`revoke_enrollment:305`, CAS loser) |
+| Revoke runner: computer unknown | 404 | `NotFound` | `ComputerUnknown` (`revoke_runner:393`) |
+| Revoke runner: computer retired | 409 | `Conflict` | `ComputerRetired` (`revoke_runner:396`) |
+| Revoke runner: prior receipt for `(computer, expected_runner)` | 200 | — | replay outcome (`audit_find_runner_revoked`, `replay: true`) |
+| Revoke runner: active runner ≠ expected | 409 | `Conflict` | `RunnerIdMismatch` (`revoke_runner:440`) |
+| Revoke runner: empty `reason` | 422 | `InvalidBody` | `StoreConflict("reason required")` (`revoke_runner:381`) |
+| Any mutation: audit append fails | — | 500, mutation rolled back | transaction rule (§4 preamble) |
+
+Idempotency summary: revoke-runner is replay-idempotent (generation-scoped);
+revoke-code and issue are **not** idempotent (errors are deterministic and
+safe to surface); redeem-side idempotency (`request_id` payload hash) is
+untouched by this surface.
 
 ## 5. Read additions
 

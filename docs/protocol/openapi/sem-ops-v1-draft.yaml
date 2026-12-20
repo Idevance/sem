@@ -1,14 +1,17 @@
 openapi: 3.1.0
 info:
-  title: SEM Ops Read API
-  version: 1.0.0-draft.1
+  title: SEM Ops API (read + write)
+  version: 1.0.0-draft.2
   description: >-
-    Draft read-only HTTP surface for frontend display of SEM infrastructure
-    facts (Runner status, health). This API exposes SEM-owned infrastructure
-    state only; it must never carry Claim, Lease, Run, Generation, HIR or Task
-    business semantics, and no operation may mutate SEM state (GET only).
-    Status dimensions are never collapsed into a single boolean; see the
-    runner-enrollment operational status model (§4.1) for the field authority.
+    Draft HTTP surface for frontend display of SEM infrastructure facts
+    (Runner status, health) and operator-authenticated enrollment lifecycle
+    mutations (issue code, revoke code, CAS runner revoke). This API exposes
+    SEM-owned infrastructure state only; it must never carry Claim, Lease,
+    Run, Generation, HIR or Task business semantics. Status dimensions are
+    never collapsed into a single boolean; see the runner-enrollment
+    operational status model (§4.1) for the field authority. Write-side
+    conflict/idempotency semantics are finalized against the implemented
+    identity transactions in D-15 §4.4 (sem-ops-write-api-design-draft.md).
 servers:
   - url: https://sem.internal.example
     description: HTTPS with explicitly configured trust; HTTP deployment may override the scheme.
@@ -17,6 +20,8 @@ security:
 tags:
   - name: Health
   - name: Runners
+  - name: Computers
+  - name: Enrollments
 paths:
   /ops/sem/v1/health:
     get:
@@ -96,6 +101,158 @@ paths:
         '404': { description: Runner identifier is unknown to SEM. }
         '429': { $ref: '#/components/responses/RateLimited' }
         '500': { $ref: '#/components/responses/ServerError' }
+  /ops/sem/v1/computers:
+    get:
+      tags: [Computers]
+      operationId: listComputers
+      summary: List computers with identity/enrollment facts
+      description: >-
+        SEM-owned identity facts per computer: identity state, current runner
+        binding, unconsumed-code count. Six-dimension runner status stays on
+        /runners; this endpoint answers "which machines exist and how are they
+        enrolled".
+      security:
+        - opsBearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Computers ordered by computer_id.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ComputerList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/ServerError' }
+  /ops/sem/v1/computers/{computer_id}/audit:
+    get:
+      tags: [Computers]
+      operationId: getComputerAudit
+      summary: Append-only identity audit timeline for one computer
+      description: >-
+        Chronological (ascending occurred_at) identity audit events with keyset
+        cursor pagination. Detail payloads never contain plaintext enrollment
+        codes or key material.
+      security:
+        - opsBearerJwt: []
+      parameters:
+        - { name: computer_id, in: path, required: true, schema: { type: string, format: uuid } }
+        - $ref: '#/components/parameters/AuditLimit'
+        - $ref: '#/components/parameters/AuditAfter'
+      responses:
+        '200':
+          description: Audit page in ascending order.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuditTimeline' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/ServerError' }
+  /ops/sem/v1/enrollments:
+    post:
+      tags: [Enrollments]
+      operationId: issueEnrollment
+      summary: Issue a one-time enrollment code (new or existing computer)
+      description: >-
+        Creates a new computer + code when computer_id is absent, or an
+        additional code for an existing computer when eligible (never enrolled,
+        or prior runner revoked — the B-same state). The plaintext code appears
+        exactly once, in this response; SEM stores only its SHA-256 hash.
+        Not idempotent: every call mints a new code. Subject to the shared
+        rate limit plus a stricter per-principal issuance cap (default 10/hour).
+      security:
+        - opsBearerJwt: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IssueEnrollmentRequest' }
+      responses:
+        '201':
+          description: Enrollment code issued; code is one-time plaintext.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IssueEnrollmentResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidBody' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/ServerError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /ops/sem/v1/enrollments/{enrollment_code_id}/revocation:
+    post:
+      tags: [Enrollments]
+      operationId: revokeEnrollmentCode
+      summary: Revoke an unconsumed enrollment code (non-idempotent)
+      description: >-
+        Mirrors the admin CLI transaction exactly: unknown id 404; already
+        revoked 409 (CodeRevoked); already consumed 409
+        (CodeAlreadyConsumed). Success appends an enrollment.revoked audit
+        event in the same transaction, with operator = JWT sub.
+      security:
+        - opsBearerJwt: []
+      parameters:
+        - { name: enrollment_code_id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RevokeReason' }
+      responses:
+        '200':
+          description: Code revoked; audited.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RevocationResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidBody' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/ServerError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /ops/sem/v1/computers/{computer_id}/runners/revocation:
+    post:
+      tags: [Enrollments]
+      operationId: revokeRunner
+      summary: CAS-revoke a runner (enables B-same re-enrollment)
+      description: >-
+        expected_runner_id must match the active runner; mismatch is 409 with
+        zero state change. Generation-scoped replay is idempotent: a prior
+        receipt for (computer_id, expected_runner_id) returns the original
+        outcome with replay=true and no new audit. Success revokes the runner,
+        its active key and all outstanding enrollment codes in one
+        transaction, appending runner.revoked plus per-code
+        enrollment.revoked children.
+      security:
+        - opsBearerJwt: []
+      parameters:
+        - { name: computer_id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RunnerRevocationRequest' }
+      responses:
+        '200':
+          description: Runner revoked (or generation-scoped replay of the original outcome).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RunnerRevocationResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/InvalidBody' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/ServerError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
 components:
   securitySchemes:
     opsBearerJwt:
@@ -103,11 +260,16 @@ components:
       scheme: bearer
       bearerFormat: JWT
       description: >-
-        Short-lived asymmetrically signed JWT with audience `sem-ops-read`,
-        issued by the deployment's authorization service. SEM validates
-        signature, audience and expiry per request; expired or foreign-audience
-        tokens are rejected fail-closed. Exact issuer and key distribution are
-        deployment decisions recorded in the ops read API design document.
+        Short-lived (<=10 min) asymmetrically signed JWT with audience
+        `sem-ops`, issued by the Platform authorization service. Scope carries
+        the read/write distinction: `sem-ops-read` for GET operations,
+        `sem-ops-write` for POST operations. SEM validates signature (JWKS,
+        `kid` rotation, algorithm allowlist), audience and expiry per request;
+        expired or foreign-audience tokens are rejected fail-closed, and an
+        unavailable JWKS source answers 503 `sem-ops-auth-source-unavailable`,
+        never fail-open (applies to every authenticated ops operation). Exact
+        issuer and key distribution are deployment decisions; D-15 §3 records
+        the operator identity (`sub`) to audit `operator` binding.
   parameters:
     RunnerStateFilter:
       name: transport_state
@@ -119,6 +281,16 @@ components:
       in: query
       required: false
       schema: { type: integer, minimum: 1, maximum: 200, default: 100 }
+    AuditLimit:
+      name: limit
+      in: query
+      required: false
+      schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+    AuditAfter:
+      name: after
+      in: query
+      required: false
+      schema: { type: string, format: uuid, description: Keyset cursor — event_id of the last item of the previous page. }
   responses:
     Unauthorized:
       description: Missing, malformed, expired or wrong-audience bearer token.
@@ -138,6 +310,26 @@ components:
           schema: { $ref: '#/components/schemas/Problem' }
     ServerError:
       description: Transient server failure; clients must not auto-retry.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    NotFound:
+      description: Identifier unknown to SEM (post-authentication only).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Conflict:
+      description: Deterministic state conflict (consumed/revoked code, occupied computer, CAS mismatch); zero state change.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    InvalidBody:
+      description: Request body failed validation (422).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    ServiceUnavailable:
+      description: Auth source (JWKS) unavailable; fail-closed 503, never fail-open.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Problem' }
@@ -295,3 +487,120 @@ components:
             resource_snapshot: { $ref: '#/components/schemas/ResourceSnapshot' }
             active_execution_count: { type: integer, minimum: 0 }
             process_registry_state: { enum: [consistent, inconsistent, recovering, unknown] }
+    ComputerSummary:
+      type: object
+      description: SEM-owned identity facts for one computer; runner status dimensions live on /runners.
+      required: [computer_id, display_name, state, created_at, unconsumed_code_count]
+      properties:
+        computer_id: { type: string, format: uuid }
+        display_name: { type: string, maxLength: 128 }
+        state: { enum: [active, retired] }
+        current_runner_id: { type: [string, 'null'], format: uuid }
+        current_runner_state:
+          type: [string, 'null']
+          enum: [active, revoked]
+          description: null when never enrolled.
+        key_version: { type: [integer, 'null'], minimum: 1, description: Active key version of the current runner; null when none. }
+        last_authenticated_at: { type: [string, 'null'], format: date-time }
+        unconsumed_code_count: { type: integer, minimum: 0 }
+        created_at: { type: string, format: date-time }
+      additionalProperties: false
+    ComputerList:
+      type: object
+      required: [computers]
+      properties:
+        computers:
+          type: array
+          items: { $ref: '#/components/schemas/ComputerSummary' }
+      additionalProperties: false
+    AuditEvent:
+      type: object
+      description: One append-only identity audit event; detail is metadata only (never plaintext codes or key material).
+      required: [event_id, occurred_at, action, operator]
+      properties:
+        event_id: { type: string, format: uuid }
+        occurred_at: { type: string, format: date-time }
+        action:
+          type: string
+          maxLength: 64
+          description: 'computer.created | enrollment.issued | enrollment.redeemed | runner.enrolled | enrollment.revoked | runner.revoked (append-only action set).'
+        computer_id: { type: [string, 'null'], format: uuid }
+        runner_id: { type: [string, 'null'], format: uuid }
+        enrollment_code_id: { type: [string, 'null'], format: uuid }
+        key_version: { type: [integer, 'null'], minimum: 1 }
+        operator: { type: string, maxLength: 128 }
+        detail:
+          type: object
+          additionalProperties: true
+          description: Implementation-defined metadata (e.g. expiry timestamps, invalidation counts); no secrets.
+      additionalProperties: false
+    AuditTimeline:
+      type: object
+      required: [computer_id, events]
+      properties:
+        computer_id: { type: string, format: uuid }
+        events:
+          type: array
+          items: { $ref: '#/components/schemas/AuditEvent' }
+        next_after:
+          type: [string, 'null']
+          format: uuid
+          description: Pass as the `after` cursor for the next page; null when exhausted.
+      additionalProperties: false
+    IssueEnrollmentRequest:
+      type: object
+      description: display_name is required when computer_id is absent; ttl_seconds defaults to 600 (clamp bounds 60–3600).
+      properties:
+        display_name: { type: string, minLength: 1, maxLength: 128 }
+        computer_id: { type: string, format: uuid }
+        ttl_seconds: { type: integer, minimum: 60, maximum: 3600 }
+      additionalProperties: false
+    IssueEnrollmentResult:
+      type: object
+      description: 201 payload. The code string embeds the computer id and is validated at redeem (CodeComputerMismatch).
+      required: [computer_id, enrollment_code_id, code, expires_at]
+      properties:
+        computer_id: { type: string, format: uuid }
+        enrollment_code_id: { type: string, format: uuid }
+        code:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: >-
+            PLAINTEXT ONE-TIME CODE. Appears exactly once, in this response and
+            nowhere else; SEM persists only its SHA-256 hash. Deliver over a
+            trusted channel; never logs, tickets or chat. Frontend must render
+            it once with the expiry time and a save confirmation (protocol
+            §5.4 discipline).
+        expires_at: { type: string, format: date-time }
+      additionalProperties: false
+    RevokeReason:
+      type: object
+      properties:
+        reason: { type: string, maxLength: 256 }
+      additionalProperties: false
+    RevocationResult:
+      type: object
+      required: [enrollment_code_id, revoked_at, operator]
+      properties:
+        enrollment_code_id: { type: string, format: uuid }
+        revoked_at: { type: string, format: date-time }
+        operator: { type: string, maxLength: 128, description: JWT sub of the revoking operator; recorded verbatim in the audit event. }
+      additionalProperties: false
+    RunnerRevocationRequest:
+      type: object
+      required: [expected_runner_id, reason]
+      properties:
+        expected_runner_id: { type: string, format: uuid }
+        reason: { type: string, minLength: 1, maxLength: 256 }
+      additionalProperties: false
+    RunnerRevocationResult:
+      type: object
+      required: [computer_id, runner_id, revocation_event_id, invalidated_enrollment_codes, replay]
+      properties:
+        computer_id: { type: string, format: uuid }
+        runner_id: { type: string, format: uuid }
+        revocation_event_id: { type: string, format: uuid, description: Audit id of the runner.revoked receipt; reused verbatim on generation-scoped replay. }
+        invalidated_enrollment_codes: { type: integer, minimum: 0 }
+        replay: { type: boolean, description: true when the prior receipt for (computer_id, expected_runner_id) was returned; no new audit written. }
+      additionalProperties: false
