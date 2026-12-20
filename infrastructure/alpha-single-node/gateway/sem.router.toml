@@ -1,0 +1,30 @@
+# SEM 浏览器运维面路由（协议 IVP-SEM-OPS-001 已批准 v0.2.0）。
+# 装配：复制到 infra 部署单元 config/api-gateway/routes/sem.router.toml
+# （gateway 以 `serve --routes <dir>` 加载目录内全部 *.router.toml）。
+# 非 public：全部路由经网关 JWT 验证（token-service JWKS，issuer
+# superpowers-token-service）；SEM 侧仍逐请求自验（ops::auth，防御纵深）。
+
+[[route]]
+upstream   = "/v1/sem/ops/health"
+downstream = "/ops/sem/v1/health"
+service    = "sem-server"
+
+[[route]]
+upstream   = "/v1/sem/ops/computers"
+downstream = "/ops/sem/v1/computers"
+service    = "sem-server"
+
+[[route]]
+upstream   = "/v1/sem/ops/computers/{rest}"
+downstream = "/ops/sem/v1/computers/{rest}"
+service    = "sem-server"
+
+[[route]]
+upstream   = "/v1/sem/ops/enrollments"
+downstream = "/ops/sem/v1/enrollments"
+service    = "sem-server"
+
+[[route]]
+upstream   = "/v1/sem/ops/enrollments/{rest}"
+downstream = "/ops/sem/v1/enrollments/{rest}"
+service    = "sem-server"

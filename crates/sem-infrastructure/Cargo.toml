@@ -22,15 +22,18 @@ rand.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 idevance-sem-sdk.workspace = true
+idevance_common_jwt.workspace = true
+tower-http.workspace = true
+reqwest.workspace = true
 idevance-sem-protocol.workspace = true
 sem-application = { path = "../sem-application" }
 sem-domain = { path = "../sem-domain" }
 sem-protocol = { path = "../sem-protocol" }
 
 [dev-dependencies]
+jsonwebtoken = "9"
+rsa = "0.9"
 sqlx = { workspace = true }
 tokio.workspace = true
 tower = { version = "0.5", features = ["util"] }
-# Phase-E live-socket 集成测试专用（真实回环 HTTP 客户端；非产品依赖）。
-reqwest = { workspace = true, default-features = false }
 url.workspace = true

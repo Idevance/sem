@@ -20,16 +20,21 @@ async fn live() -> Json<Liveness> {
 
 /// Starts the SEM HTTP process: liveness + the signed Platform↔SEM execution
 /// channel under `/internal/sem/v1` + the Runner identity channel under
-/// `/internal/runner/v1`（受 `SEM_RUNNER_CHANNEL_MODE` 门禁）。
+/// `/internal/runner/v1`（受 `SEM_RUNNER_CHANNEL_MODE` 门禁）+ 浏览器运维面
+/// `/ops/sem/v1`（`Some(router)` 时挂载，认证见 ops::auth）。
 pub async fn serve(
     bind_addr: SocketAddr,
     state: std::sync::Arc<SemState>,
     runner_state: std::sync::Arc<RunnerChannelState>,
+    ops_router: Option<Router>,
 ) -> Result<(), std::io::Error> {
-    let app = Router::new()
+    let mut app = Router::new()
         .route("/health/live", get(live))
         .merge(execution_api::router(state))
         .merge(identity::router(runner_state.clone()));
+    if let Some(ops) = ops_router {
+        app = app.merge(ops);
+    }
     let listener = TcpListener::bind(bind_addr).await?;
     let allocator_worker = if runner_state.mode != ChannelMode::Disabled {
         Some(allocator::spawn_allocator_worker(
