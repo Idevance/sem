@@ -52,6 +52,26 @@ pub struct RevokeEnrollmentCommand {
     pub reason: Option<String>,
 }
 
+/// 撤销回执（ops 写面响应体来源；与审计事件同一事务产生）。
+#[derive(Debug, Clone)]
+pub struct EnrollmentRevocation {
+    pub enrollment_code_id: Uuid,
+    pub computer_id: Uuid,
+    pub revoked_at: DateTime<Utc>,
+}
+
+/// 为既有 Computer 追加注册码（ops 写面 D-15 §4.1；CLI 无此路径——
+/// `issue_enrollment` 总是新建 Computer 行）。资格：Computer 存在且 Active，
+/// 且无 Active Runner（从未注册或旧 Runner 已撤销，即 B-same 态）；有活跃
+/// Runner 时拒绝（`ComputerOccupied`），先显式撤销 Runner 再签发。
+/// 未消费的历史码不受影响（不过期即仍可兑换）；并发签发允许共存。
+#[derive(Debug, Clone)]
+pub struct IssueEnrollmentForComputerCommand {
+    pub computer_id: Uuid,
+    pub operator: String,
+    pub ttl_seconds: Option<i64>,
+}
+
 /// 数据通道会话管理撤销（草案 §6.2：admin `revoke-session`；R2-OD-02）。
 #[derive(Debug, Clone)]
 pub struct RevokeDataSessionCommand {
@@ -291,7 +311,7 @@ pub async fn revoke_enrollment(
     tx: &mut dyn IdentityTx,
     ports: &IdentityPorts,
     cmd: RevokeEnrollmentCommand,
-) -> Result<(), IdentityError> {
+) -> Result<EnrollmentRevocation, IdentityError> {
     let now = ports.db_now();
     let row = tx
         .enrollment_get(cmd.enrollment_code_id)
@@ -326,7 +346,70 @@ pub async fn revoke_enrollment(
         serde_json::json!({ "reason": cmd.reason }),
     ))
     .await?;
-    Ok(())
+    Ok(EnrollmentRevocation {
+        enrollment_code_id: cmd.enrollment_code_id,
+        computer_id: row.computer_id,
+        revoked_at: now,
+    })
+}
+
+/// 为既有 Computer 追加注册码（见 [`IssueEnrollmentForComputerCommand`]）。
+/// 审计只追加 `enrollment.issued`（Computer 行已存在，不再写 `computer.created`）。
+pub async fn issue_enrollment_for_computer(
+    tx: &mut dyn IdentityTx,
+    ports: &IdentityPorts,
+    cmd: IssueEnrollmentForComputerCommand,
+) -> Result<IssuedEnrollment, IdentityError> {
+    let now = ports.db_now();
+    let ttl = clamp_enrollment_ttl(cmd.ttl_seconds)?;
+    let computer = tx
+        .computer_get(cmd.computer_id)
+        .await?
+        .ok_or(IdentityError::ComputerUnknown)?;
+    if computer.status != ComputerStatus::Active {
+        return Err(IdentityError::ComputerRetired);
+    }
+    if tx
+        .runner_lock_active_by_computer(cmd.computer_id)
+        .await?
+        .is_some()
+    {
+        return Err(IdentityError::ComputerOccupied);
+    }
+    let random = ports.random.random_32();
+    let hash = ports.hasher.hash(&random);
+    let enrollment_code_id = ports.ids.new_id();
+    let expires_at = now + chrono::Duration::seconds(ttl);
+    tx.enrollment_insert(EnrollmentRow {
+        enrollment_code_id,
+        computer_id: cmd.computer_id,
+        random_code_hash: hash,
+        created_by: cmd.operator.clone(),
+        created_at: now,
+        expires_at,
+        consumed_at: None,
+        revoked_at: None,
+    })
+    .await?;
+    tx.audit_insert(audit(
+        ports.ids.as_ref(),
+        now,
+        audit_actions::ENROLLMENT_ISSUED,
+        Some(cmd.computer_id),
+        None,
+        Some(enrollment_code_id),
+        None,
+        Some(&cmd.operator),
+        serde_json::json!({ "expires_at": expires_at, "mode": "existing_computer" }),
+    ))
+    .await?;
+    let code = format_enrollment_code(cmd.computer_id, &random);
+    Ok(IssuedEnrollment {
+        computer_id: cmd.computer_id,
+        enrollment_code_id,
+        code,
+        expires_at,
+    })
 }
 
 /// admin 撤销一条数据通道会话（R2-OD-02）。幂等：对已撤销会话返回

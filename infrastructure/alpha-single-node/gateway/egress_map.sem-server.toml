@@ -1,0 +1,10 @@
+# 草案 —— T5/DEV-TASK-092 部署时装配；未经部署评审不得直接用于生产。
+#
+# 用途：装配网关主配置时追加到 infra 部署单元 config/api-gateway/api-gateway.toml
+#       的 [egress_map] 表末尾（pm-api 条目同款先例，见 ai-pm 仓库
+#       infrastructure/alpha-single-node/gateway/egress_map.pm-api.toml）。
+#
+# 跨网络注意：api-gateway 运行在 superpowers-full compose 网络，sem-server
+# 运行在 ai-pm-alpha compose 网络——docker DNS 跨网络解析需要把 gateway
+# 容器接入 ai-pm-alpha 网络或等价方案。此为 T5 部署决策项，本文件不预判。
+"sem-server" = { host = "sem-server", port = 18080 }

@@ -195,6 +195,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // 建议默认值）。非法配置一律拒绝启动。
     let dispatch = sem_infrastructure::identity::DataDispatchPolicy::from_env()
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    // 浏览器运维面（IVP-SEM-OPS-001）：SEM_OPS_JWKS_URL 未设置时不挂载。
+    let ops_router = sem_infrastructure::ops::ops_state_from_env(pool.clone(), ports.clone())
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+        .map(|ops_state| Arc::new(ops_state).router());
     let runner_state = sem_infrastructure::identity::RunnerChannelState {
         mode,
         trusted_ingress_token,
@@ -204,7 +209,13 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         dispatch,
     };
 
-    sem_infrastructure::http::serve(bind_addr, Arc::new(state), Arc::new(runner_state)).await?;
+    sem_infrastructure::http::serve(
+        bind_addr,
+        Arc::new(state),
+        Arc::new(runner_state),
+        ops_router,
+    )
+    .await?;
     Ok(())
 }
 
