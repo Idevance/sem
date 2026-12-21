@@ -257,7 +257,7 @@ pub async fn list_runners(
     let rows: Result<Vec<RunnerRuntimeRow>, _> = sqlx::query_as(&format!(
         "{RUNNER_RUNTIME_SQL} ORDER BY r.runner_id LIMIT $1"
     ))
-    .bind(i64::from(limit))
+    .bind(limit)
     .fetch_all(&state.pool)
     .await;
     let Ok(rows) = rows else {
