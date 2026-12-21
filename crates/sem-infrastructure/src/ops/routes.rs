@@ -142,7 +142,7 @@ pub async fn auth_middleware(
     next.run(request).await
 }
 
-fn require_scope(principal: &OpPrincipal, scope: &str) -> Option<Response> {
+pub(crate) fn require_scope(principal: &OpPrincipal, scope: &str) -> Option<Response> {
     if principal.has_scope(scope) {
         None
     } else {
@@ -150,7 +150,7 @@ fn require_scope(principal: &OpPrincipal, scope: &str) -> Option<Response> {
     }
 }
 
-async fn rate_check(state: &OpsState, principal: &OpPrincipal, kind: RateKind) -> Option<Response> {
+pub(crate) async fn rate_check(state: &OpsState, principal: &OpPrincipal, kind: RateKind) -> Option<Response> {
     state
         .rate
         .check(&principal.subject, kind)
@@ -597,7 +597,7 @@ pub async fn revoke_runner_handler(
 
 type LimitCheck = Result<i64, Box<Response>>;
 
-fn parsed_limit(params: &HashMap<String, String>, default: i64, max: i64) -> LimitCheck {
+pub(crate) fn parsed_limit(params: &HashMap<String, String>, default: i64, max: i64) -> LimitCheck {
     let Some(raw) = params.get("limit") else {
         return Ok(default);
     };

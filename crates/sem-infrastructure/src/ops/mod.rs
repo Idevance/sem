@@ -16,6 +16,7 @@ pub mod auth;
 pub mod problem;
 pub mod rate;
 pub mod routes;
+pub mod runners;
 
 use std::sync::Arc;
 
@@ -171,6 +172,14 @@ impl OpsState {
             .route(
                 &format!("{OPS_API_PREFIX}/computers"),
                 get(routes::list_computers),
+            )
+            .route(
+                &format!("{OPS_API_PREFIX}/runners"),
+                get(runners::list_runners),
+            )
+            .route(
+                &format!("{OPS_API_PREFIX}/runners/{{runner_id}}"),
+                get(runners::get_runner),
             )
             .route(
                 &format!("{OPS_API_PREFIX}/computers/{{computer_id}}/audit"),

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: SEM Ops API (read + write)
-  version: 1.0.0-draft.2
+  version: 1.0.0-draft.3
   description: >-
     Draft HTTP surface for frontend display of SEM infrastructure facts
     (Runner status, health) and operator-authenticated enrollment lifecycle
@@ -376,8 +376,11 @@ components:
       description: Heartbeat freshness as judged by SEM server receive time; never Runner-asserted.
     AdmissionState:
       type: string
-      enum: [accepting, draining, disabled, quarantined]
-      description: Admission/dispatch posture; orthogonal to transport and liveness.
+      enum: [accepting, draining, disabled, quarantined, unknown]
+      description: >-
+        Admission/dispatch posture; orthogonal to transport and liveness.
+        V1 mapping (draft.3): `unknown` when no heartbeat exists yet;
+        `disabled`/`quarantined` reserved (no SEM-side admin state source in V1).
     CapacityState:
       type: string
       enum: [available, constrained, unknown]
@@ -412,11 +415,11 @@ components:
         sample_seq: { type: integer, minimum: 1 }
         cpu:
           type: object
-          required: [logical_cores]
           properties:
-            logical_cores: { type: integer, minimum: 1 }
+            logical_cores: { type: [integer, 'null'], minimum: 1 }
             utilization_ratio: { type: [number, 'null'], minimum: 0, maximum: 1 }
-          additionalProperties: false
+          additionalProperties: true
+          description: V1 payload is free-form JSON; structured fields are reserved.
         memory:
           type: object
           required: [total_bytes, available_bytes]
@@ -453,8 +456,8 @@ components:
           type: [string, 'null']
           format: uuid
           description: Null while disconnected.
-        connection_epoch: { type: integer, minimum: 1 }
-        supervision_mode: { enum: [unattended, supervised] }
+        connection_epoch: { type: integer, minimum: 0, description: V1 = ordinal of the active data session by issue time; 0 when the runner has never connected. }
+        supervision_mode: { type: [string, 'null'], enum: [unattended, supervised, 'null'], description: Null in V1 (no supervision-mode source on the HTTP data channel yet). }
         connected_at:
           type: [string, 'null']
           format: date-time
@@ -487,7 +490,7 @@ components:
           required: [resource_snapshot, active_execution_count]
           properties:
             resource_snapshot: { $ref: '#/components/schemas/ResourceSnapshot' }
-            active_execution_count: { type: integer, minimum: 0 }
+            active_execution_count: { type: [integer, 'null'], minimum: 0 }
             process_registry_state: { enum: [consistent, inconsistent, recovering, unknown] }
     ComputerSummary:
       type: object
