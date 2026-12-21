@@ -38,8 +38,8 @@ use crate::identity::DataDispatchPolicy;
 use crate::ops::auth::OpPrincipal;
 use crate::ops::problem::{not_found, server_error};
 use crate::ops::rate::RateKind;
-use crate::ops::{OpsState, SCOPE_READ};
 use crate::ops::routes::{parsed_limit, rate_check, require_scope};
+use crate::ops::{OpsState, SCOPE_READ};
 
 #[derive(Debug, sqlx::FromRow)]
 #[allow(dead_code)] // SQL 行结构完整对齐查询列；部分列仅 detail 语义保留
@@ -68,17 +68,29 @@ fn dispatch_policy() -> DataDispatchPolicy {
     DataDispatchPolicy::from_env().unwrap_or_default()
 }
 
-fn freshness_class(at: Option<DateTime<Utc>>, now: DateTime<Utc>, window_secs: i64) -> &'static str {
+fn freshness_class(
+    at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    window_secs: i64,
+) -> &'static str {
     match at {
         None => "unknown",
         Some(at) => {
             let age = (now - at).num_seconds();
-            if age <= window_secs { "fresh" } else { "stale" }
+            if age <= window_secs {
+                "fresh"
+            } else {
+                "stale"
+            }
         }
     }
 }
 
-fn liveness_class(last_beat_at: Option<DateTime<Utc>>, now: DateTime<Utc>, window_secs: i64) -> &'static str {
+fn liveness_class(
+    last_beat_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    window_secs: i64,
+) -> &'static str {
     match last_beat_at {
         None => "stale",
         Some(at) => {
@@ -139,7 +151,11 @@ fn dispatch_eligibility(
 
 fn summary_view(row: &RunnerRuntimeRow, now: DateTime<Utc>, policy: &DataDispatchPolicy) -> Value {
     let has_session = row.session_id.is_some();
-    let transport = if has_session { "connected" } else { "disconnected" };
+    let transport = if has_session {
+        "connected"
+    } else {
+        "disconnected"
+    };
     let liveness = liveness_class(row.last_beat_at, now, policy.liveness_seconds);
     let admission = admission_class(row.draining, row.accepting_work);
     let supervision = supervision_class(row.supervisor_state.as_deref());
@@ -189,7 +205,10 @@ fn snapshot_view(row: &RunnerRuntimeRow, now: DateTime<Utc>, policy: &DataDispat
 fn detail_view(row: &RunnerRuntimeRow, now: DateTime<Utc>, policy: &DataDispatchPolicy) -> Value {
     let mut detail = summary_view(row, now, policy);
     let object = detail.as_object_mut().expect("summary is an object");
-    object.insert("resource_snapshot".to_owned(), snapshot_view(row, now, policy));
+    object.insert(
+        "resource_snapshot".to_owned(),
+        snapshot_view(row, now, policy),
+    );
     object.insert(
         "active_execution_count".to_owned(),
         json!(row.active_execution_count.unwrap_or(0)),
@@ -198,7 +217,8 @@ fn detail_view(row: &RunnerRuntimeRow, now: DateTime<Utc>, policy: &DataDispatch
     detail
 }
 
-const RUNNER_RUNTIME_SQL: &str = "SELECT r.runner_id, r.computer_id, r.status::text AS runner_status, \
+const RUNNER_RUNTIME_SQL: &str =
+    "SELECT r.runner_id, r.computer_id, r.status::text AS runner_status, \
     r.created_at, r.last_authenticated_at, \
     hb.last_beat_at, hb.supervisor_state, hb.accepting_work, hb.draining, \
     hb.active_execution_count, hb.boot_id, \
@@ -234,15 +254,19 @@ pub async fn list_runners(
     };
     let policy = dispatch_policy();
     let now = Utc::now();
-    let rows: Result<Vec<RunnerRuntimeRow>, _> =
-        sqlx::query_as(&format!("{RUNNER_RUNTIME_SQL} ORDER BY r.runner_id LIMIT $1"))
-            .bind(i64::from(limit))
-            .fetch_all(&state.pool)
-            .await;
+    let rows: Result<Vec<RunnerRuntimeRow>, _> = sqlx::query_as(&format!(
+        "{RUNNER_RUNTIME_SQL} ORDER BY r.runner_id LIMIT $1"
+    ))
+    .bind(i64::from(limit))
+    .fetch_all(&state.pool)
+    .await;
     let Ok(rows) = rows else {
         return server_error();
     };
-    let runners: Vec<Value> = rows.iter().map(|row| summary_view(row, now, &policy)).collect();
+    let runners: Vec<Value> = rows
+        .iter()
+        .map(|row| summary_view(row, now, &policy))
+        .collect();
     Json(json!({ "runners": runners })).into_response()
 }
 
@@ -260,11 +284,12 @@ pub async fn get_runner(
     }
     let policy = dispatch_policy();
     let now = Utc::now();
-    let row: Result<Option<RunnerRuntimeRow>, _> =
-        sqlx::query_as(&format!("{RUNNER_RUNTIME_SQL} WHERE r.runner_id = $1 LIMIT 1"))
-            .bind(runner_id)
-            .fetch_optional(&state.pool)
-            .await;
+    let row: Result<Option<RunnerRuntimeRow>, _> = sqlx::query_as(&format!(
+        "{RUNNER_RUNTIME_SQL} WHERE r.runner_id = $1 LIMIT 1"
+    ))
+    .bind(runner_id)
+    .fetch_optional(&state.pool)
+    .await;
     let Ok(Some(row)) = row else {
         return not_found("runner unknown to SEM");
     };

@@ -24,7 +24,12 @@ export type TransportState = 'connected' | 'disconnected';
 export type LivenessState = 'healthy' | 'suspect' | 'stale';
 
 /** Admission/dispatch posture; orthogonal to transport and liveness. */
-export type AdmissionState = 'accepting' | 'draining' | 'disabled' | 'quarantined';
+export type AdmissionState =
+  | 'accepting'
+  | 'draining'
+  | 'disabled'
+  | 'quarantined'
+  | 'unknown';
 
 /**
  * Derived from the latest resource snapshot; `unknown` when no fresh sample
@@ -82,8 +87,10 @@ export interface RunnerIdentityAndConnection {
   device_id?: string | null;
   /** Null while disconnected. */
   connection_id?: string | null;
+  /** V1: ordinal of the active data session by issue time; 0 when never connected. */
   connection_epoch: number;
-  supervision_mode: 'unattended' | 'supervised';
+  /** Null in V1 (no supervision-mode source on the HTTP data channel yet). */
+  supervision_mode: 'unattended' | 'supervised' | null;
   /** Null while disconnected. */
   connected_at?: string | null;
   last_seen_at: string;
@@ -109,10 +116,11 @@ export interface ResourceSnapshot {
   observed_at?: string | null;
   boot_id?: string | null;
   sample_seq?: number | null;
+  /** V1 payload is free-form JSON; structured fields are reserved. */
   cpu?: {
-    logical_cores: number;
+    logical_cores?: number | null;
     utilization_ratio?: number | null;
-  };
+  } | null;
   memory?: {
     total_bytes?: number | null;
     available_bytes?: number | null;
@@ -140,8 +148,8 @@ export type ProcessRegistryState =
 /** `GET /ops/sem/v1/runners/{runner_id}`. */
 export type RunnerDetail = RunnerSummary & {
   resource_snapshot: ResourceSnapshot;
-  /** Count of SEM dispatch operations; never a Run status list. */
-  active_execution_count: number;
+  /** Count of SEM dispatch operations; null when no heartbeat exists. */
+  active_execution_count: number | null;
   process_registry_state: ProcessRegistryState;
 };
 

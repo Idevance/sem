@@ -831,6 +831,125 @@ async fn computers_list_and_audit_timeline_with_cursor(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn runners_six_dimensions_v1_mapping(pool: PgPool) {
+    let keys = test_keys();
+    let state = ops_state(pool.clone(), &keys, 10);
+    let read = token(&keys, json!({}));
+
+    // 种子：runner + 心跳（新鲜、accepting、非 draining、healthy）+ 活跃会话 + 资源报告。
+    let runner_id = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO computer (computer_id, status, display_name) VALUES ($1, 'active', 'seed-runner')")
+        .bind(uuid::Uuid::new_v4())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO runner (runner_id, computer_id, status, current_key_version)          VALUES ($1, (SELECT computer_id FROM computer ORDER BY created_at DESC LIMIT 1), 'active', 1)",
+    )
+    .bind(runner_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let session_id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO runner_data_session (session_id, runner_id, computer_id, key_version,          expires_at, transport, request_id, payload_hash)          VALUES ($1, $2, (SELECT computer_id FROM runner WHERE runner_id = $2), 1,          now() + interval '1 hour', 'http-longpoll', $3, $4)",
+    )
+    .bind(session_id)
+    .bind(runner_id)
+    .bind(uuid::Uuid::new_v4())
+    .bind(&[1u8; 32][..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO runner_heartbeat_state (runner_id, last_beat_at, supervisor_state,          accepting_work, draining, active_execution_count, transport)          VALUES ($1, now(), 'healthy', true, false, 0, 'http-longpoll')",
+    )
+    .bind(runner_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO runner_resource_report (resource_report_id, runner_id, sampled_at, payload)          VALUES ($1, $2, now(), $3::jsonb)",
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(runner_id)
+    .bind(json!({ "cpu": { "value": { "utilization": 0.1 } } }))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (status, body, _, _) = send(
+        state.router(),
+        Method::GET,
+        "/ops/sem/v1/runners",
+        Some(&read),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let runners = body["runners"].as_array().unwrap();
+    let me = runners
+        .iter()
+        .find(|r| r["runner_id"] == json!(runner_id))
+        .expect("seeded runner present");
+    // 六维（V1 映射）：连接=活跃会话；新鲜心跳=healthy+accepting；资源新鲜但
+    // 无结构化容量=unknown；有界谓词全绿=eligible。
+    assert_eq!(me["transport"], "connected");
+    assert_eq!(me["liveness"], "healthy");
+    assert_eq!(me["admission"], "accepting");
+    assert_eq!(me["capacity"], "unknown");
+    assert_eq!(me["dispatch_eligibility"]["eligible"], true);
+    assert_eq!(me["supervisor_state"], "healthy");
+    assert_eq!(me["display_summary"], "online");
+    assert_eq!(me["connection_epoch"], 1);
+    assert_eq!(me["connection_id"], json!(session_id));
+
+    // 详情：resource_snapshot fresh + process_registry_state unknown（V1 无此字段）。
+    let (status, detail, _, _) = send(
+        state.router(),
+        Method::GET,
+        &format!("/ops/sem/v1/runners/{runner_id}"),
+        Some(&read),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["resource_snapshot"]["freshness"], "fresh");
+    assert_eq!(detail["process_registry_state"], "unknown");
+
+    // 心跳置旧（超 2×窗口）→ suspect + 不合格 reason=heartbeat_stale + degraded。
+    sqlx::query("UPDATE runner_heartbeat_state SET last_beat_at = now() - interval '10 minutes' WHERE runner_id = $1")
+        .bind(runner_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, me, _, _) = send(
+        state.router(),
+        Method::GET,
+        "/ops/sem/v1/runners",
+        Some(&read),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let me = runners_len_one(&me, runner_id);
+    assert_eq!(me["liveness"], "stale");
+    assert_eq!(me["display_summary"], "degraded");
+    assert_eq!(me["dispatch_eligibility"]["eligible"], false);
+    assert_eq!(me["dispatch_eligibility"]["reason"], "heartbeat_stale");
+}
+
+fn runners_len_one(body: &serde_json::Value, runner_id: uuid::Uuid) -> serde_json::Value {
+    body["runners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["runner_id"] == json!(runner_id))
+        .cloned()
+        .expect("runner present")
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn cors_exposes_retry_after_to_browser_js(pool: PgPool) {
     let keys = test_keys();
     // 带 CORS 白名单的状态：显式 origin 才有 CORS 层。

@@ -150,7 +150,11 @@ pub(crate) fn require_scope(principal: &OpPrincipal, scope: &str) -> Option<Resp
     }
 }
 
-pub(crate) async fn rate_check(state: &OpsState, principal: &OpPrincipal, kind: RateKind) -> Option<Response> {
+pub(crate) async fn rate_check(
+    state: &OpsState,
+    principal: &OpPrincipal,
+    kind: RateKind,
+) -> Option<Response> {
     state
         .rate
         .check(&principal.subject, kind)
