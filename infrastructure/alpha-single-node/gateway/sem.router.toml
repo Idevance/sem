@@ -10,6 +10,16 @@ downstream = "/ops/sem/v1/health"
 service    = "sem-server"
 
 [[route]]
+upstream   = "/v1/sem/ops/runners"
+downstream = "/ops/sem/v1/runners"
+service    = "sem-server"
+
+[[route]]
+upstream   = "/v1/sem/ops/runners/{rest}"
+downstream = "/ops/sem/v1/runners/{rest}"
+service    = "sem-server"
+
+[[route]]
 upstream   = "/v1/sem/ops/computers"
 downstream = "/ops/sem/v1/computers"
 service    = "sem-server"
