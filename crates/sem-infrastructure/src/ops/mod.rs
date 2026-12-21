@@ -47,8 +47,11 @@ pub struct OpsState {
 ///   即平台 token-service 内网端点（`auth::DEFAULT_JWKS_URL`）；
 /// - `SEM_OPS_ISSUER`：期望 iss，**默认 `superpowers-token-service`**（与
 ///   gateway `api-gateway.toml` 一致）；
-/// - `SEM_OPS_EXPECT_AUD`：可选，配置后逐请求校验 aud（协议 `aud=sem-ops`；
-///   平台令牌 audience 机制定案前保持未配置，见 auth.rs 顶部注记）；
+/// - `SEM_OPS_EXPECT_AUD`：期望 aud，默认 `coder-micro-services`（平台
+///   token-service 权威受众，TBD ① 已定案，见 auth.rs 顶部注记）；
+/// - `SEM_OPS_READ_ROLES`：授予 `sem-ops-read` 的平台角色（逗号分隔，
+///   `*`=任意已认证主体），默认 `*`；
+/// - `SEM_OPS_WRITE_ROLES`：授予 `sem-ops-write` 的平台角色，默认 `admin`；
 /// - `SEM_OPS_RATE_LIMIT_PER_MIN`：每主体常规限流（60s 固定窗），默认 120；
 /// - `SEM_OPS_ISSUE_CAP_PER_HOUR`：每主体签发上限（3600s 固定窗），默认 10
 ///   （D-15 §6）；
@@ -73,9 +76,22 @@ pub async fn ops_state_from_env(
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| auth::DEFAULT_EXPECTED_ISSUER.to_owned()),
     );
-    let expected_aud = std::env::var("SEM_OPS_EXPECT_AUD")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
+    let expected_aud = Some(
+        std::env::var("SEM_OPS_EXPECT_AUD")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| auth::DEFAULT_EXPECTED_AUD.to_owned()),
+    );
+    let read_roles = parse_role_list(
+        std::env::var("SEM_OPS_READ_ROLES")
+            .unwrap_or_else(|_| auth::DEFAULT_READ_ROLES.to_owned())
+            .as_str(),
+    )?;
+    let write_roles = parse_role_list(
+        std::env::var("SEM_OPS_WRITE_ROLES")
+            .unwrap_or_else(|_| auth::DEFAULT_WRITE_ROLES.to_owned())
+            .as_str(),
+    )?;
     let general_per_min = parse_u32("SEM_OPS_RATE_LIMIT_PER_MIN", 120)?;
     let issue_per_hour = parse_u32("SEM_OPS_ISSUE_CAP_PER_HOUR", 10)?;
     let cors_origins: Vec<String> = std::env::var("SEM_OPS_CORS_ORIGINS")
@@ -86,8 +102,14 @@ pub async fn ops_state_from_env(
         .map(str::to_owned)
         .collect();
 
-    let authenticator = auth::OpsAuthenticator::from_jwks_url(jwks_url, issuer, expected_aud)
-        .map_err(|e| format!("SEM ops auth config rejected: {e}"))?;
+    let authenticator = auth::OpsAuthenticator::from_jwks_url(
+        jwks_url,
+        issuer,
+        expected_aud,
+        read_roles,
+        write_roles,
+    )
+    .map_err(|e| format!("SEM ops auth config rejected: {e}"))?;
     tracing::info!(
         issuer = ?authenticator.expected_iss(),
         expect_aud = ?authenticator.expected_aud(),
@@ -177,6 +199,17 @@ impl OpsState {
             None => app,
         }
     }
+}
+
+/// 逗号分隔的角色清单；`*` 合法（任意已认证主体）。空串 → 空清单（该
+/// scope 无任何角色可得——显式收紧必须显式写 `*`）。
+fn parse_role_list(raw: &str) -> Result<Vec<String>, String> {
+    Ok(raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 fn parse_u32(name: &str, default: u32) -> Result<u32, String> {

@@ -6,9 +6,13 @@
 //!   可选 aud/iss）→ `sub` 非空 + scope 解析。
 //! - JWKS 源失败（拉取/解析/构造）→ [`AuthError::KeySourceUnavailable`] →
 //!   503，绝不 fail-open。
-//! - `aud` 语义（协议 §6 `aud=sem-ops`）：平台令牌的 audience 机制未定案
-//!   （TBD ①，T5/DEV-TASK-092），部署经 `SEM_OPS_EXPECT_AUD` 显式配置；
-//!   未配置时不校验 aud（签名 + issuer + exp 仍然逐请求强制）。
+//! - TBD ① 定案（2026-12-21，DEV-TASK-092）：平台令牌为标准形态——
+//!   issuer 权威盖写 `scope="access"`、`aud="coder-micro-services"`（业务
+//!   claims 覆盖不了，且网关拒绝 scope≠access 的令牌），操作员授权来自
+//!   iam 注入的 `roles` claim。SEM 因此：期望 aud 默认 `coder-micro-services`
+//!   （`SEM_OPS_EXPECT_AUD` 可覆盖）；有效 ops scope = **roles→scope 映射**
+//!   （`SEM_OPS_WRITE_ROLES` 默认 `admin`、`SEM_OPS_READ_ROLES` 默认 `*`
+//!   即任意已认证主体）∪ 令牌显式 `sem-ops-*` scope 声明（未来签发路径兼容）。
 //!
 //! 测试：`with_pem` 以静态 PEM 构建验证器（`from_pem`，kid=`default`），
 //! 令牌用 `idevance_common_jwt::sign_token` 签发，零 HTTP。
@@ -68,6 +72,10 @@ pub struct OpsAuthenticator {
     cache: Arc<JWKSCache>,
     expected_aud: Option<String>,
     expected_iss: Option<String>,
+    /// 拥有任一列出角色 → 授予 `sem-ops-read`；`*` = 任意已认证主体。
+    read_roles: Vec<String>,
+    /// 拥有任一列出角色 → 授予 `sem-ops-write`；`*` = 任意已认证主体。
+    write_roles: Vec<String>,
 }
 
 impl OpsAuthenticator {
@@ -77,6 +85,8 @@ impl OpsAuthenticator {
         jwks_url: String,
         issuer: Option<String>,
         expected_aud: Option<String>,
+        read_roles: Vec<String>,
+        write_roles: Vec<String>,
     ) -> Result<Self, String> {
         let config = JwksConfig {
             url: jwks_url,
@@ -91,6 +101,8 @@ impl OpsAuthenticator {
             cache: Arc::new(JWKSCache::new(config, http)),
             expected_aud,
             expected_iss: issuer,
+            read_roles,
+            write_roles,
         })
     }
 
@@ -99,11 +111,15 @@ impl OpsAuthenticator {
         public_pem: &str,
         issuer: Option<String>,
         expected_aud: Option<String>,
+        read_roles: Vec<String>,
+        write_roles: Vec<String>,
     ) -> Self {
         Self {
             cache: Arc::new(JWKSCache::from_pem(public_pem).expect("static PEM key")),
             expected_aud,
             expected_iss: issuer,
+            read_roles,
+            write_roles,
         }
     }
 
@@ -139,12 +155,35 @@ impl OpsAuthenticator {
         else {
             return Err(AuthError::MissingSubject);
         };
+        // 平台令牌 scope 由 issuer 权威盖写为 "access"（语义=网关通行），
+        // 不携带 sem-ops 粒度——有效 ops scope 从 roles 映射派生；令牌若显式
+        // 声明 sem-ops-* scope（未来签发路径）则一并并入。
         let mut scopes = HashSet::new();
         if let Some(scope) = claims.get("scope").and_then(Value::as_str) {
-            scopes.extend(scope.split_whitespace().map(str::to_owned));
+            scopes.extend(
+                scope
+                    .split_whitespace()
+                    .filter(|s| s.starts_with("sem-ops-"))
+                    .map(str::to_owned),
+            );
         }
-        if let Some(many) = claims.get("scopes").and_then(Value::as_array) {
-            scopes.extend(many.iter().filter_map(Value::as_str).map(str::to_owned));
+        let roles: Vec<String> = match claims.get("roles") {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            Some(Value::String(raw)) => raw.split_whitespace().map(str::to_owned).collect(),
+            _ => Vec::new(),
+        };
+        let has_role = |wanted: &[String]| -> bool {
+            wanted.iter().any(|r| r == "*") || roles.iter().any(|r| wanted.contains(r))
+        };
+        if has_role(&self.read_roles) {
+            scopes.insert(super::SCOPE_READ.to_owned());
+        }
+        if has_role(&self.write_roles) {
+            scopes.insert(super::SCOPE_WRITE.to_owned());
         }
         Ok(OpPrincipal { subject, scopes })
     }
@@ -153,6 +192,15 @@ impl OpsAuthenticator {
 /// 默认 issuer：平台 token-service（与 gateway `api-gateway.toml` 的
 /// `issuer = "superpowers-token-service"` 一致）。
 pub const DEFAULT_EXPECTED_ISSUER: &str = "superpowers-token-service";
+
+/// 默认期望 aud：平台用户令牌的固定受众（token-service issuer 权威值）。
+pub const DEFAULT_EXPECTED_AUD: &str = "coder-micro-services";
+
+/// 默认读角色：`*` = 任意已认证平台主体可读运维状态。
+pub const DEFAULT_READ_ROLES: &str = "*";
+
+/// 默认写角色：平台管理员（`admin`）。
+pub const DEFAULT_WRITE_ROLES: &str = "admin";
 
 /// 默认 JWKS URL（与 `JwksConfig::default()` 一致；部署用网关同款内网端点）。
 pub const DEFAULT_JWKS_URL: &str = "http://token-service:8082/.well-known/jwks.json";

@@ -75,12 +75,28 @@ fn test_keys() -> TestKeys {
 }
 
 fn authenticator(keys: &TestKeys) -> OpsAuthenticator {
-    // 协议 §6 语义：aud=sem-ops；平台 audience 机制定案前（TBD ①）测试固定
-    // 配置 aud，保证偏差在测试面暴露。
+    // 平台令牌定案语义（TBD ① 已定案）：aud=coder-micro-services（token-service
+    // 权威受众）；read=任意已认证主体（*），write=admin 角色。
     OpsAuthenticator::with_pem(
         &keys.public_pem,
         Some(ISSUER.to_owned()),
-        Some("sem-ops".to_owned()),
+        Some("coder-micro-services".to_owned()),
+        vec!["*".to_owned()],
+        vec!["admin".to_owned()],
+    )
+}
+
+fn authenticator_with_roles(
+    keys: &TestKeys,
+    read_roles: &[&str],
+    write_roles: &[&str],
+) -> OpsAuthenticator {
+    OpsAuthenticator::with_pem(
+        &keys.public_pem,
+        Some(ISSUER.to_owned()),
+        Some("coder-micro-services".to_owned()),
+        read_roles.iter().map(|s: &&str| (*s).to_owned()).collect(),
+        write_roles.iter().map(|s: &&str| (*s).to_owned()).collect(),
     )
 }
 
@@ -99,12 +115,15 @@ fn read_scope() -> &'static str {
     SCOPE_READ
 }
 
-fn token(keys: &TestKeys, scope: &str, overrides: Value) -> String {
+fn token(keys: &TestKeys, overrides: Value) -> String {
+    // 平台令牌形态（TBD ① 定案）：scope 固定 "access"（issuer 权威），授权
+    // 来自 roles；`scope` 参数现仅作为旧调用点标签保留。
     let mut claims = json!({
         "sub": "ops-operator",
-        "aud": "sem-ops",
+        "aud": "coder-micro-services",
         "iss": ISSUER,
-        "scope": scope,
+        "scope": "access",
+        "roles": ["admin"],
         "exp": (chrono::Utc::now() + chrono::Duration::minutes(10)).timestamp(),
     });
     if let (Some(base), Some(extra)) = (claims.as_object_mut(), overrides.as_object()) {
@@ -122,6 +141,22 @@ fn ops_state(pool: PgPool, keys: &TestKeys, issue_cap_per_hour: u32) -> Arc<OpsS
         authenticator(keys),
         120,
         issue_cap_per_hour,
+        vec![],
+    ))
+}
+
+fn ops_state_with_roles(
+    pool: PgPool,
+    keys: &TestKeys,
+    read_roles: &[&str],
+    write_roles: &[&str],
+) -> Arc<OpsState> {
+    Arc::new(OpsState::new(
+        pool,
+        test_ports(service_key()),
+        authenticator_with_roles(keys, read_roles, write_roles),
+        120,
+        100,
         vec![],
     ))
 }
@@ -246,7 +281,7 @@ async fn expired_wrong_audience_and_issuer_fail_distinctly(pool: PgPool) {
     let keys = test_keys();
     let app = ops_state(pool, &keys, 10).router();
 
-    let expired = token(&keys, "sem-ops-read", json!({ "exp": 1_000_000_000 }));
+    let expired = token(&keys, json!({ "exp": 1_000_000_000 }));
     let (status, body, _, _) = send(
         app.clone(),
         Method::GET,
@@ -258,7 +293,7 @@ async fn expired_wrong_audience_and_issuer_fail_distinctly(pool: PgPool) {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["type"], "expired");
 
-    let wrong_aud = token(&keys, "sem-ops-read", json!({ "aud": "other-service" }));
+    let wrong_aud = token(&keys, json!({ "aud": "other-service" }));
     let (status, body, _, _) = send(
         app.clone(),
         Method::GET,
@@ -272,7 +307,7 @@ async fn expired_wrong_audience_and_issuer_fail_distinctly(pool: PgPool) {
 
     // issuer 不匹配在 idevance_common_jwt 中归并进 Malformed 通道 → 401
     // generic unauthorized（区分度低于 aud/expired，仍 fail-closed）。
-    let wrong_iss = token(&keys, "sem-ops-read", json!({ "iss": "someone-else" }));
+    let wrong_iss = token(&keys, json!({ "iss": "someone-else" }));
     let (status, body, _, _) = send(
         app,
         Method::GET,
@@ -299,8 +334,8 @@ async fn unknown_signing_key_is_rejected(pool: PgPool) {
     let mut header = Header::new(Algorithm::RS256);
     header.kid = Some(KID.to_owned());
     let claims = json!({
-        "sub": "ops-operator", "aud": "sem-ops", "iss": ISSUER,
-        "scope": "sem-ops-read",
+        "sub": "ops-operator", "aud": "coder-micro-services", "iss": ISSUER,
+        "scope": "access", "roles": ["admin"],
         "exp": (chrono::Utc::now() + chrono::Duration::minutes(10)).timestamp(),
     });
     let forged = jsonwebtoken::encode(&header, &claims, &encoding).unwrap();
@@ -319,7 +354,8 @@ async fn unknown_signing_key_is_rejected(pool: PgPool) {
 async fn missing_write_scope_is_forbidden(pool: PgPool) {
     let keys = test_keys();
     let app = ops_state(pool, &keys, 10).router();
-    let read_only = token(&keys, "sem-ops-read", json!({}));
+    // 平台语义：无 admin 角色的已认证主体 → 读可以（*），写 403。
+    let read_only = token(&keys, json!({ "roles": ["viewer"] }));
     let (status, body, content_type, _) = send(
         app,
         Method::POST,
@@ -341,7 +377,7 @@ async fn missing_write_scope_is_forbidden(pool: PgPool) {
 async fn issue_new_computer_happy_path_audits_and_never_stores_plaintext(pool: PgPool) {
     let keys = test_keys();
     let state = ops_state(pool.clone(), &keys, 10);
-    let write = token(&keys, "sem-ops-write", json!({}));
+    let write = token(&keys, json!({}));
     let (status, body, _, _) = send(
         state.router(),
         Method::POST,
@@ -383,7 +419,7 @@ async fn issue_new_computer_happy_path_audits_and_never_stores_plaintext(pool: P
 async fn issue_ttl_out_of_bounds_is_422(pool: PgPool) {
     let keys = test_keys();
     let app = ops_state(pool, &keys, 10).router();
-    let write = token(&keys, "sem-ops-write", json!({}));
+    let write = token(&keys, json!({}));
     let (status, body, _, _) = send(
         app,
         Method::POST,
@@ -400,7 +436,7 @@ async fn issue_ttl_out_of_bounds_is_422(pool: PgPool) {
 async fn issue_for_existing_computer_state_machine(pool: PgPool) {
     let keys = test_keys();
     let state = ops_state(pool.clone(), &keys, 10);
-    let write = token(&keys, "sem-ops-write", json!({}));
+    let write = token(&keys, json!({}));
 
     // 未知 computer → 404。
     let ghost = uuid::Uuid::new_v4();
@@ -456,7 +492,7 @@ async fn issue_for_existing_computer_state_machine(pool: PgPool) {
 async fn issue_rate_limit_returns_429_with_retry_after(pool: PgPool) {
     let keys = test_keys();
     let state = ops_state(pool.clone(), &keys, 1); // 每小时 1 次
-    let write = token(&keys, "sem-ops-write", json!({}));
+    let write = token(&keys, json!({}));
     let (status, _, _, _) = send(
         state.router(),
         Method::POST,
@@ -502,7 +538,7 @@ async fn issue_via_ops(
 async fn revoke_code_paths_are_distinct_and_non_idempotent(pool: PgPool) {
     let keys = test_keys();
     let state = ops_state(pool.clone(), &keys, 100);
-    let write = token(&keys, "sem-ops-write", json!({}));
+    let write = token(&keys, json!({}));
 
     // 未知码 → 404。
     let ghost = uuid::Uuid::new_v4();
@@ -579,7 +615,7 @@ async fn revoke_code_paths_are_distinct_and_non_idempotent(pool: PgPool) {
 async fn revoke_runner_cas_mismatch_replay_and_outstanding_invalidation(pool: PgPool) {
     let keys = test_keys();
     let state = ops_state(pool.clone(), &keys, 100);
-    let write = token(&keys, "sem-ops-write", json!({}));
+    let write = token(&keys, json!({}));
 
     let (computer_id, runner_id) = seed_computer_with_active_runner(&pool).await;
     // 额外签发一个未消费码——撤 Runner 必须同事务一并作废。
@@ -688,8 +724,8 @@ async fn format_enrollment_code_for_seed(pool: &PgPool, computer_id: uuid::Uuid)
 async fn computers_list_and_audit_timeline_with_cursor(pool: PgPool) {
     let keys = test_keys();
     let state = ops_state(pool.clone(), &keys, 100);
-    let read = token(&keys, "sem-ops-read", json!({}));
-    let write = token(&keys, "sem-ops-write", json!({}));
+    let read = token(&keys, json!({}));
+    let write = token(&keys, json!({}));
 
     // 签发两台机器 + 撤销其一的码，制造审计序列。
     let (_, issued_a) = issue_via_ops(&state, &write, json!({ "display_name": "a" })).await;
@@ -806,7 +842,7 @@ async fn cors_exposes_retry_after_to_browser_js(pool: PgPool) {
         10,
         vec!["http://frontend.example".to_owned()],
     ));
-    let read = token(&keys, "sem-ops-read", json!({}));
+    let read = token(&keys, json!({}));
     let response = state
         .router()
         .oneshot(
@@ -834,10 +870,69 @@ async fn cors_exposes_retry_after_to_browser_js(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn role_mapping_grants_and_denies_write(pool: PgPool) {
+    let keys = test_keys();
+    // 显式收紧：write 仅 platform-admin；read 任意已认证。
+    let state = ops_state_with_roles(pool.clone(), &keys, &["*"], &["platform-admin"]);
+    let viewer = token(&keys, json!({ "roles": ["viewer"] }));
+    let admin = token(&keys, json!({ "roles": ["viewer", "platform-admin"] }));
+
+    // 读：任意已认证（*）→ 200。
+    let (status, _, _, _) = send(
+        state.router(),
+        Method::GET,
+        "/ops/sem/v1/computers",
+        Some(&viewer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 写：viewer 无 platform-admin → 403。
+    let (status, body, _, _) = send(
+        state.router(),
+        Method::POST,
+        "/ops/sem/v1/enrollments",
+        Some(&viewer),
+        Some(json!({ "display_name": "denied" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["type"], "forbidden");
+
+    // 写：platform-admin → 201。
+    let (status, _, _, _) = send(
+        state.router(),
+        Method::POST,
+        "/ops/sem/v1/enrollments",
+        Some(&admin),
+        Some(json!({ "display_name": "allowed" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn write_role_wildcard_grants_every_authenticated_principal(pool: PgPool) {
+    let keys = test_keys();
+    let state = ops_state_with_roles(pool.clone(), &keys, &["*"], &["*"]);
+    let anybody = token(&keys, json!({ "roles": ["just-a-user"] }));
+    let (status, _, _, _) = send(
+        state.router(),
+        Method::POST,
+        "/ops/sem/v1/enrollments",
+        Some(&anybody),
+        Some(json!({ "display_name": "open-write" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn health_reports_persistence_component(pool: PgPool) {
     let keys = test_keys();
     let app = ops_state(pool, &keys, 10).router();
-    let read = token(&keys, "sem-ops-read", json!({}));
+    let read = token(&keys, json!({}));
     let (status, body, _, _) =
         send(app, Method::GET, "/ops/sem/v1/health", Some(&read), None).await;
     assert_eq!(status, StatusCode::OK);
