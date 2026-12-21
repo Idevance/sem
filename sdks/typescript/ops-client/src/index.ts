@@ -60,8 +60,13 @@ export {
 export type TokenProvider = () => string | Promise<string>;
 
 export interface SemOpsClientConfig {
-  /** Base URL, e.g. `https://sem.internal.example`. No path suffix. */
+  /** Base URL. Either an absolute origin (`https://sem.internal.example`,
+   * no path suffix) or a same-origin relative prefix (`/gw` — requests ride
+   * the embedding application's reverse proxy to the api-gateway, DEV-TASK-092). */
   baseUrl: string;
+  /** API path prefix appended after `baseUrl`. Default `/ops/sem/v1`
+   * (direct-to-SEM binding). Gateway bindings pass `/v1/sem/ops`. */
+  apiBasePath?: string;
   /** Called per request; the embedding application owns token lifecycle. */
   tokenProvider: TokenProvider;
   /** Injectable fetch for tests/SSR. Defaults to globalThis.fetch. */
@@ -104,15 +109,32 @@ export interface SemOpsClient {
 
 export function createSemOpsClient(config: SemOpsClientConfig): SemOpsClient {
   const base = parseBaseUrl(config.baseUrl);
+  const apiBasePath = normalizeApiBasePath(config.apiBasePath ?? '/ops/sem/v1');
   const maxResponseBytes = config.maxResponseBytes ?? 1024 * 1024;
   const requestTimeoutMs = config.requestTimeoutMs ?? 10_000;
   const fetchImpl = config.fetch ?? globalThis.fetch.bind(globalThis);
-  return new SemOpsClientImpl(base, config.tokenProvider, fetchImpl, maxResponseBytes, requestTimeoutMs);
+  return new SemOpsClientImpl(
+    base,
+    apiBasePath,
+    config.tokenProvider,
+    fetchImpl,
+    maxResponseBytes,
+    requestTimeoutMs,
+  );
 }
 
 function parseBaseUrl(raw: string): string {
   if (!raw || raw.trim() === '') {
     throw new SemOpsConfigError('baseUrl must be a non-empty string');
+  }
+  // Same-origin relative prefix (starts with a single "/"): requests ride the
+  // embedding application's reverse proxy (e.g. nginx /gw → api-gateway).
+  // Trailing slashes are stripped; API paths are appended verbatim after it.
+  if (raw.startsWith('/')) {
+    if (raw.startsWith('//')) {
+      throw new SemOpsConfigError(`relative baseUrl must not start with "//": ${raw}`);
+    }
+    return raw.replace(/\/+$/, '') || '/';
   }
   let url: URL;
   try {
@@ -127,6 +149,13 @@ function parseBaseUrl(raw: string): string {
     throw new SemOpsConfigError(`baseUrl must not carry a path suffix: ${raw}`);
   }
   return url.origin;
+}
+
+function normalizeApiBasePath(raw: string): string {
+  if (!raw.startsWith('/')) {
+    throw new SemOpsConfigError(`apiBasePath must start with "/": ${raw}`);
+  }
+  return raw.replace(/\/+$/, '') || '/';
 }
 
 export * from './types.js';
