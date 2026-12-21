@@ -439,3 +439,54 @@ function assertObjectShape(value: unknown, keys: string[]): void {
     expect(value).toHaveProperty(key);
   }
 }
+
+
+describe('relative base and apiBasePath binding (DEV-TASK-092)', () => {
+  it('accepts a same-origin relative prefix and composes baseUrl+apiBasePath exactly once', async () => {
+    const calls: string[] = [];
+    const fetchImpl = (async (url: string | URL) => {
+      calls.push(String(url));
+      return jsonResponse(200, JSON.stringify({ status: 'alive', components: [], observed_at: 't' }));
+    }) as unknown as typeof fetch;
+    const client = createSemOpsClient({
+      baseUrl: '/gw',
+      apiBasePath: '/v1/sem/ops',
+      tokenProvider: () => 't',
+      fetch: fetchImpl,
+    });
+    await client.getHealth();
+    expect(calls).toEqual(['/gw/v1/sem/ops/health']);
+  });
+
+  it('keeps the direct-SEM default binding', async () => {
+    const calls: string[] = [];
+    const fetchImpl = (async (url: string | URL) => {
+      calls.push(String(url));
+      return jsonResponse(200, JSON.stringify({ computers: [] }));
+    }) as unknown as typeof fetch;
+    const client = createSemOpsClient({
+      baseUrl: 'https://sem.internal.example',
+      tokenProvider: () => 't',
+      fetch: fetchImpl,
+    });
+    await client.listComputers();
+    expect(calls).toEqual(['https://sem.internal.example/ops/sem/v1/computers']);
+  });
+
+  it('rejects a protocol-relative "//host" base', () => {
+    expect(
+      () => createSemOpsClient({ baseUrl: '//evil.example', tokenProvider: () => 't' }),
+    ).toThrow(SemOpsConfigError);
+  });
+
+  it('rejects an apiBasePath without a leading slash', () => {
+    expect(
+      () =>
+        createSemOpsClient({
+          baseUrl: '/gw',
+          apiBasePath: 'v1/sem/ops',
+          tokenProvider: () => 't',
+        }),
+    ).toThrow(SemOpsConfigError);
+  });
+});

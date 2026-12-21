@@ -30,22 +30,30 @@ import type {
   SemHealth,
 } from './types.js';
 
-const HEALTH_PATH = '/ops/sem/v1/health';
-const RUNNERS_PATH = '/ops/sem/v1/runners';
-const COMPUTERS_PATH = '/ops/sem/v1/computers';
-const ENROLLMENTS_PATH = '/ops/sem/v1/enrollments';
+// API 路径前缀由装配方注入（直连 SEM = `/ops/sem/v1`；经网关绑定 =
+// `/v1/sem/ops`），端点为相对片段。
+const HEALTH_FRAGMENT = '/health';
+const RUNNERS_FRAGMENT = '/runners';
+const COMPUTERS_FRAGMENT = '/computers';
+const ENROLLMENTS_FRAGMENT = '/enrollments';
 
 export class SemOpsClientImpl {
   constructor(
     private readonly baseUrl: string,
+    private readonly apiBasePath: string,
     private readonly tokenProvider: () => string | Promise<string>,
     private readonly fetchImpl: typeof fetch,
     private readonly maxResponseBytes: number,
     private readonly requestTimeoutMs: number,
   ) {}
 
+  private apiPath(fragment: string): string {
+    // 仅前缀+端点片段；fetch 调用点统一再拼 baseUrl（避免双前缀）。
+    return this.apiBasePath + fragment;
+  }
+
   async getHealth(): Promise<SemHealth> {
-    const body = await this.getJson<SemHealth>(HEALTH_PATH);
+    const body = await this.getJson<SemHealth>(this.apiPath(HEALTH_FRAGMENT));
     assertObject(body, 'health');
     assertEnum(body.status, ['alive', 'degraded'], 'health.status');
     assertArray(body.components, 'health.components');
@@ -58,7 +66,7 @@ export class SemOpsClientImpl {
     if (params?.limit !== undefined) query.set('limit', String(params.limit));
     const qs = query.toString();
     const body = await this.getJson<{ runners: RunnerSummary[] }>(
-      RUNNERS_PATH + (qs ? `?${qs}` : ''),
+      this.apiPath(RUNNERS_FRAGMENT) + (qs ? `?${qs}` : ''),
     );
     assertObject(body, 'runners response');
     assertArray(body.runners, 'runners');
@@ -69,7 +77,7 @@ export class SemOpsClientImpl {
     if (!runnerId || runnerId.includes('/')) {
       throw new SemOpsProtocolError(`invalid runner_id: ${runnerId}`);
     }
-    return await this.getJson<RunnerDetail>(`${RUNNERS_PATH}/${encodeURIComponent(runnerId)}`);
+    return await this.getJson<RunnerDetail>(this.apiPath(`${RUNNERS_FRAGMENT}/${encodeURIComponent(runnerId)}`));
   }
 
   /** `GET /ops/sem/v1/computers` */
@@ -77,7 +85,7 @@ export class SemOpsClientImpl {
     const query = new URLSearchParams();
     if (params?.limit !== undefined) query.set('limit', String(params.limit));
     const qs = query.toString();
-    const body = await this.getJson<ComputerList>(COMPUTERS_PATH + (qs ? `?${qs}` : ''));
+    const body = await this.getJson<ComputerList>(this.apiPath(COMPUTERS_FRAGMENT) + (qs ? `?${qs}` : ''));
     assertObject(body, 'computers response');
     assertArray(body.computers, 'computers');
     return body;
@@ -94,7 +102,7 @@ export class SemOpsClientImpl {
     if (params?.after !== undefined) query.set('after', params.after);
     const qs = query.toString();
     return await this.getJson<AuditTimeline>(
-      `${COMPUTERS_PATH}/${encodeURIComponent(computerId)}/audit` + (qs ? `?${qs}` : ''),
+      this.apiPath(`${COMPUTERS_FRAGMENT}/${encodeURIComponent(computerId)}/audit`) + (qs ? `?${qs}` : ''),
     );
   }
 
@@ -110,7 +118,7 @@ export class SemOpsClientImpl {
     ) {
       throw new SemOpsProtocolError('ttl_seconds must be within 60..=3600');
     }
-    return await this.postJson<IssueEnrollmentResult>(ENROLLMENTS_PATH, request, 201);
+    return await this.postJson<IssueEnrollmentResult>(this.apiPath(ENROLLMENTS_FRAGMENT), request, 201);
   }
 
   /** `POST /ops/sem/v1/enrollments/{id}/revocation` — non-idempotent
@@ -118,7 +126,7 @@ export class SemOpsClientImpl {
   async revokeEnrollmentCode(codeId: string, reason?: string): Promise<RevocationResult> {
     assertUuid(codeId, 'enrollment_code_id');
     return await this.postJson<RevocationResult>(
-      `${ENROLLMENTS_PATH}/${encodeURIComponent(codeId)}/revocation`,
+      this.apiPath(`${ENROLLMENTS_FRAGMENT}/${encodeURIComponent(codeId)}/revocation`),
       { reason },
     );
   }
@@ -135,7 +143,7 @@ export class SemOpsClientImpl {
       throw new SemOpsProtocolError('reason is required and must not be empty');
     }
     return await this.postJson<RunnerRevocationResult>(
-      `${COMPUTERS_PATH}/${encodeURIComponent(computerId)}/runners/revocation`,
+      this.apiPath(`${COMPUTERS_FRAGMENT}/${encodeURIComponent(computerId)}/runners/revocation`),
       request,
     );
   }
