@@ -5,6 +5,6 @@
 #       infrastructure/alpha-single-node/gateway/egress_map.pm-api.toml）。
 #
 # 跨网络注意：api-gateway 运行在 superpowers-full compose 网络，sem-server
-# 运行在 ai-pm-alpha compose 网络——docker DNS 跨网络解析需要把 gateway
-# 容器接入 ai-pm-alpha 网络或等价方案。此为 T5 部署决策项，本文件不预判。
-"sem-server" = { host = "sem-server", port = 18080 }
+# 运行在 ai-pm-alpha compose 网络——实际部署（2026-12-21，DEV-TASK-092）：sem-server 容器已接入 superpowers 网络
+# （gateway 同网），容器内端口 8080；宿主 18080 仅外网管理面。
+"sem-server" = { host = "sem-server", port = 8080 }
