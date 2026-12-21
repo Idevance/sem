@@ -260,16 +260,18 @@ components:
       scheme: bearer
       bearerFormat: JWT
       description: >-
-        Short-lived (<=10 min) asymmetrically signed JWT with audience
-        `sem-ops`, issued by the Platform authorization service. Scope carries
-        the read/write distinction: `sem-ops-read` for GET operations,
-        `sem-ops-write` for POST operations. SEM validates signature (JWKS,
-        `kid` rotation, algorithm allowlist), audience and expiry per request;
-        expired or foreign-audience tokens are rejected fail-closed, and an
-        unavailable JWKS source answers 503 `sem-ops-auth-source-unavailable`,
-        never fail-open (applies to every authenticated ops operation). Exact
-        issuer and key distribution are deployment decisions; D-15 §3 records
-        the operator identity (`sub`) to audit `operator` binding.
+        The operator token IS the platform standard login JWT: issuer
+        `superpowers-token-service`, audience `coder-micro-services`,
+        issuer-authoritative `scope=access`, plus iam-injected `roles`. SEM
+        validates signature (platform JWKS, kid-strict, cooldown refresh) and
+        expiry per request; effective `sem-ops-read`/`sem-ops-write` scopes
+        are derived from the `roles` claim via deployment config
+        (`SEM_OPS_READ_ROLES` default `*`, `SEM_OPS_WRITE_ROLES` default
+        `admin`) union explicit `sem-ops-*` scope claims. Expired or
+        foreign-audience tokens are rejected fail-closed; an unavailable JWKS
+        source answers 503 `sem-ops-auth-source-unavailable`, never fail-open.
+        D-15 §3 records the operator identity (`sub`) to audit `operator`
+        binding. TBD ① resolved 2026-12-21 (DEV-TASK-092).
   parameters:
     RunnerStateFilter:
       name: transport_state
