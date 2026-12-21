@@ -138,6 +138,10 @@ impl OpsState {
                     }
                 }
             }
+            // 跨域浏览器 JS 只能读到 Access-Control-Expose-Headers 列出的响应头；
+            // 429 的 Retry-After 是运维台倒计时提示的契约字段（IVP-SEM-OPS-001
+            // §7/D-13 §5），必须显式暴露，否则前端永远读到 null。
+            layer = layer.expose_headers([axum::http::header::RETRY_AFTER]);
             Some(layer)
         };
         let app = Router::new()

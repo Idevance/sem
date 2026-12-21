@@ -795,6 +795,45 @@ async fn computers_list_and_audit_timeline_with_cursor(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn cors_exposes_retry_after_to_browser_js(pool: PgPool) {
+    let keys = test_keys();
+    // 带 CORS 白名单的状态：显式 origin 才有 CORS 层。
+    let state = Arc::new(OpsState::new(
+        pool,
+        test_ports(service_key()),
+        authenticator(&keys),
+        120,
+        10,
+        vec!["http://frontend.example".to_owned()],
+    ));
+    let read = token(&keys, "sem-ops-read", json!({}));
+    let response = state
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/ops/sem/v1/computers")
+                .header(header::AUTHORIZATION, format!("Bearer {read}"))
+                .header(header::ORIGIN, "http://frontend.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let expose = response
+        .headers()
+        .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    assert!(
+        expose.contains("retry-after"),
+        "Access-Control-Expose-Headers must include retry-after, got {expose:?}"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn health_reports_persistence_component(pool: PgPool) {
     let keys = test_keys();
     let app = ops_state(pool, &keys, 10).router();
