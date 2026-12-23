@@ -122,6 +122,8 @@ $defs:
     required: [runner_id, transport, connection_epoch, supervision_mode, last_seen_at]
     properties:
       runner_id: { type: string, format: uuid }
+      # device_id = Runner 归属的真实 computer_id（uuid 字符串；V1 读面已回填，
+      # 不再恒 null）。仅当 computer 归属不可达时才可能为 null。
       device_id: { type: [string, 'null'], format: uuid }
       connection_id: { type: [string, 'null'], format: uuid }
       connection_epoch: { type: integer, minimum: 1 }
@@ -129,6 +131,18 @@ $defs:
       connected_at: { type: [string, 'null'], format: date-time }
       last_seen_at: { type: string, format: date-time }
       capabilities: { type: array, items: { type: string, maxLength: 64 }, uniqueItems: true }
+      # Runner 心跳上报的主机环境（原样透出，无语义校验）；null = 从未上报，
+      # 字段级 null = 该项未采集（absent→null 语义一致）。
+      host_env:
+        oneOf:
+          - type: 'null'
+          - type: object
+            properties:
+              ip: { type: [string, 'null'], maxLength: 128 }
+              os: { type: [string, 'null'], maxLength: 128 }
+              os_version: { type: [string, 'null'], maxLength: 128 }
+              arch: { type: [string, 'null'], maxLength: 128 }
+            additionalProperties: false
   RunnerStatusDimensions:
     type: object
     description: Property-group fragment; never served standalone.

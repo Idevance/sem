@@ -23,6 +23,11 @@
 //!   claim-time 裁决（0009 分配器），不在本读面重复；
 //! - `process_registry_state`：V1 心跳无此字段 → `unknown`；
 //! - `display_summary`：SEM 预计算（online ⇔ connected ∧ healthy）。
+//!
+//! host_env/device_id 修订（2026-12-23，IVP-SEM-RUNNER-DATA-001 additive）：
+//! - `device_id` = runner 归属的真实 `computer_id`（uuid 字符串；不再恒 null）；
+//! - `host_env`：心跳上报的主机环境（ip/os/os_version/arch）原样透出，
+//!   四列全 NULL（从未上报）→ null；detail 继承 summary，无需另改。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -55,6 +60,10 @@ struct RunnerRuntimeRow {
     draining: Option<bool>,
     active_execution_count: Option<i32>,
     boot_id: Option<Uuid>,
+    host_ip: Option<String>,
+    os_name: Option<String>,
+    os_version: Option<String>,
+    arch: Option<String>,
     session_id: Option<Uuid>,
     session_issued_at: Option<DateTime<Utc>>,
     session_last_seen: Option<DateTime<Utc>>,
@@ -167,9 +176,25 @@ fn summary_view(row: &RunnerRuntimeRow, now: DateTime<Utc>, policy: &DataDispatc
     } else {
         "degraded"
     };
+    // 主机环境（心跳上报，原样存储）：四列全 NULL = 从未上报 → null；
+    // 任一有值才输出对象（字段级 NULL = 该项未采集，absent→null 语义一致）。
+    let host_env = if row.host_ip.is_none()
+        && row.os_name.is_none()
+        && row.os_version.is_none()
+        && row.arch.is_none()
+    {
+        Value::Null
+    } else {
+        json!({
+            "ip": row.host_ip,
+            "os": row.os_name,
+            "os_version": row.os_version,
+            "arch": row.arch,
+        })
+    };
     json!({
         "runner_id": row.runner_id,
-        "device_id": Value::Null,
+        "device_id": row.computer_id,
         "connection_id": row.session_id,
         "connection_epoch": row.connection_epoch.unwrap_or(0),
         "supervision_mode": Value::Null,
@@ -183,6 +208,7 @@ fn summary_view(row: &RunnerRuntimeRow, now: DateTime<Utc>, policy: &DataDispatc
         "dispatch_eligibility": { "eligible": eligible, "reason": reason },
         "supervisor_state": supervision,
         "display_summary": display_summary,
+        "host_env": host_env,
     })
 }
 
@@ -221,7 +247,7 @@ const RUNNER_RUNTIME_SQL: &str =
     "SELECT r.runner_id, r.computer_id, r.status::text AS runner_status, \
     r.created_at, r.last_authenticated_at, \
     hb.last_beat_at, hb.supervisor_state, hb.accepting_work, hb.draining, \
-    hb.active_execution_count, hb.boot_id, \
+    hb.active_execution_count, hb.boot_id, hb.host_ip, hb.os_name, hb.os_version, hb.arch, \
     s.session_id, s.issued_at AS session_issued_at, s.last_seen_at AS session_last_seen, \
     (SELECT COUNT(*)::bigint FROM runner_data_session x \
       WHERE x.runner_id = r.runner_id AND x.issued_at <= s.issued_at) AS connection_epoch, \

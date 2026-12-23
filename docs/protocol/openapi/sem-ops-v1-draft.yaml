@@ -451,7 +451,15 @@ components:
       required: [runner_id, transport, connection_epoch, supervision_mode, last_seen_at]
       properties:
         runner_id: { type: string, format: uuid }
-        device_id: { type: [string, 'null'], format: uuid, description: Platform device identity when known to SEM; never a business object. }
+        device_id:
+          type: [string, 'null']
+          format: uuid
+          description: >-
+            The real computer_id of the runner's host computer, wired by the
+            server from runner.computer_id. Since the host_env additive protocol
+            revision (IVP-SEM-RUNNER-DATA-001) it is populated, not always null;
+            null only when computer attribution is unavailable. Never a business
+            object.
         connection_id:
           type: [string, 'null']
           format: uuid
@@ -464,6 +472,22 @@ components:
           description: Null while disconnected.
         last_seen_at: { type: string, format: date-time }
         capabilities: { type: array, items: { type: string, maxLength: 64 }, uniqueItems: true }
+        host_env:
+          description: >-
+            Host environment reported by the runner heartbeat (additive,
+            IVP-SEM-RUNNER-DATA-001), passed through verbatim without semantic
+            validation. Null = the runner has never reported host_env; a
+            field-level null = that field was not collected (absent maps to
+            null, consistent semantics).
+          oneOf:
+            - type: 'null'
+            - type: object
+              properties:
+                ip: { type: [string, 'null'], maxLength: 128 }
+                os: { type: [string, 'null'], maxLength: 128 }
+                os_version: { type: [string, 'null'], maxLength: 128 }
+                arch: { type: [string, 'null'], maxLength: 128 }
+              additionalProperties: false
     RunnerStatusDimensions:
       type: object
       description: Property-group fragment; never served standalone.

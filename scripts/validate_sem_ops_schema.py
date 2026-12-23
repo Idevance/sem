@@ -17,7 +17,7 @@ SCHEMA_PATH = "docs/protocol/json-schema/sem-ops-v1.schema.yaml"
 
 RUNNER_DETAIL = {
     "runner_id": "55555555-5555-4555-8555-555555555555",
-    "device_id": None,
+    "device_id": "66666666-6666-4666-8666-666666666666",
     "connection_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
     "connection_epoch": 3,
     "supervision_mode": "unattended",
@@ -31,6 +31,12 @@ RUNNER_DETAIL = {
     "dispatch_eligibility": {"eligible": False, "reason": "resource sample stale"},
     "supervisor_state": "healthy",
     "display_summary": "online",
+    "host_env": {
+        "ip": "10.0.0.8",
+        "os": "Ubuntu 22.04",
+        "os_version": "5.15.0-91-generic",
+        "arch": "x86_64",
+    },
     "resource_snapshot": {"freshness": "unknown"},
     "active_execution_count": 1,
     "process_registry_state": "consistent",

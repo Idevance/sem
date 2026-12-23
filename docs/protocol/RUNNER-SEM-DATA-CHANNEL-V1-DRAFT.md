@@ -161,7 +161,8 @@ A session authorizes infrastructure data-channel operations for its own `(comput
     "draining": false,
     "active_execution_count": 0,
     "boot_id": "<uuid or null>",
-    "runner_monotonic_uptime_ms": 1234567
+    "runner_monotonic_uptime_ms": 1234567,
+    "host_env": {"ip": "<main IPv4/IPv6>", "os": "Ubuntu 22.04", "os_version": "<kernel/build>", "arch": "x86_64"}
   }
 }
 ```
@@ -169,6 +170,7 @@ A session authorizes infrastructure data-channel operations for its own `(comput
 Response: `200 {"received_at": <unix seconds>, "session_expires_at": <unix seconds>}`.
 
 - SEM stores one replaceable heartbeat row per runner (`received_at` is server clock; runner clocks are never trusted for freshness).
+- **`host_env` (additive, 2026-12-23; `IVP-SEM-RUNNER-DATA-001`)**: optional host-environment report; all fields (`ip`, `os`, `os_version`, `arch`) are optional and absent = not collected. SEM stores the strings verbatim without semantic validation; each string, trimmed, is at most 128 characters (longer values → `422 PAYLOAD_INVALID`, nothing persisted). The heartbeat is one replaceable row, so last-write-wins covers `host_env` too: a heartbeat without `host_env` clears the stored values, and per-field absent values are never preserved from the previous beat.
 - Liveness is server-derived: `healthy` → `suspect` after `heartbeat_suspect_after_ms` (default 45 s) → `stale` after `heartbeat_stale_after_ms` (default 120 s); session expiry closes the channel independently.
 - **§4.1 applies without exception**: stale/missing heartbeats only remove dispatch eligibility; they never create process facts.
 - Heartbeats MUST NOT extend session TTL; a session near expiry is refreshed by issuing a new session.
@@ -332,7 +334,7 @@ All must hold at claim time: runner `active`; current key not revoked; session v
 ## 13. SEM-local persistence (migration 0006 sketch)
 
 - `runner_data_session(session_id PK, runner_id FK, computer_id, key_version, issued_at, expires_at, last_seen_at, revoked_at, transport)` — revocation on rotation is an UPDATE in the rotation transaction.
-- `runner_heartbeat_state(runner_id PK FK, last_beat_at, supervisor_state CHECK, accepting_work, draining, active_execution_count, boot_id, uptime_ms, transport)` — replaceable.
+- `runner_heartbeat_state(runner_id PK FK, last_beat_at, supervisor_state CHECK, accepting_work, draining, active_execution_count, boot_id, uptime_ms, transport, host_ip, os_name, os_version, arch)` — replaceable. The host-env columns (migration 0011, `IVP-SEM-RUNNER-DATA-001`) are `TEXT NULL`: NULL = not collected, and a beat without `host_env` clears them.
 - `runner_resource_report(resource_report_id PK, runner_id FK, sampled_at, received_at, payload JSONB)` — latest-per-runner view + keep-last policy.
 - `execution_delivery(delivery_id PK, execution_id FK, runner_id FK, computer_id, binding_epoch, harness_profile, prompt_content_type, prompt_body, correlation_id, state CHECK(queued|delivered|receipt_accepted|retracted|failed), created_at, delivered_at, receipt_accepted_at, release_requested_at, release_delivered_at)` + partial unique `(computer_id) WHERE state IN ('queued','delivered','receipt_accepted')`.
 - `execution_observation(observation_id PK, delivery_id FK, execution_id, runner_id, binding_epoch, observation_type CHECK(started|exited|uncertain), observed_at, received_at, exit_kind CHECK(code|signal|unknown), exit_code, exit_signal, process_identity JSONB, reason, payload_hash BYTEA)` + cross-field CHECKs per §8.4.

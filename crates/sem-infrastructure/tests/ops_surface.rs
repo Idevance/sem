@@ -950,6 +950,69 @@ fn runners_len_one(body: &serde_json::Value, runner_id: uuid::Uuid) -> serde_jso
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn runners_report_device_id_and_host_env(pool: PgPool) {
+    let keys = test_keys();
+    let state = ops_state(pool.clone(), &keys, 10);
+    let read = token(&keys, json!({}));
+
+    // Runner A：心跳带 host_env（部分采集：ip + arch，其余 = 未采集）。
+    let (computer_a, runner_a) = seed_computer_with_active_runner(&pool).await;
+    sqlx::query(
+        "INSERT INTO runner_heartbeat_state (runner_id, last_beat_at, supervisor_state, \
+         accepting_work, draining, active_execution_count, transport, host_ip, arch) \
+         VALUES ($1, now(), 'healthy', true, false, 0, 'http-longpoll', '10.0.0.8', 'x86_64')",
+    )
+    .bind(runner_a)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Runner B：旧式心跳（无 host_env 列值）→ host_env null、device_id 有值。
+    let (computer_b, runner_b) = seed_computer_with_active_runner(&pool).await;
+    sqlx::query(
+        "INSERT INTO runner_heartbeat_state (runner_id, last_beat_at, supervisor_state, \
+         accepting_work, draining, active_execution_count, transport) \
+         VALUES ($1, now(), 'healthy', true, false, 0, 'http-longpoll')",
+    )
+    .bind(runner_b)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (status, body, _, _) = send(
+        state.router(),
+        Method::GET,
+        "/ops/sem/v1/runners",
+        Some(&read),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let a = runners_len_one(&body, runner_a);
+    assert_eq!(a["device_id"], json!(computer_a));
+    assert_eq!(
+        a["host_env"],
+        json!({"ip": "10.0.0.8", "os": null, "os_version": null, "arch": "x86_64"})
+    );
+    let b = runners_len_one(&body, runner_b);
+    assert_eq!(b["device_id"], json!(computer_b));
+    assert_eq!(b["host_env"], Value::Null);
+
+    // 详情继承 summary：device_id/host_env 同形。
+    let (status, detail, _, _) = send(
+        state.router(),
+        Method::GET,
+        &format!("/ops/sem/v1/runners/{runner_a}"),
+        Some(&read),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["device_id"], json!(computer_a));
+    assert_eq!(detail["host_env"], a["host_env"]);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn cors_exposes_retry_after_to_browser_js(pool: PgPool) {
     let keys = test_keys();
     // 带 CORS 白名单的状态：显式 origin 才有 CORS 层。

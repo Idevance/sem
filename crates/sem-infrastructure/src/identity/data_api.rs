@@ -585,16 +585,25 @@ async fn heartbeat_endpoint(
     };
     let now = chrono::Utc::now();
     let payload = &envelope.payload;
+    // host_env 长度纪律（additive；IVP-SEM-RUNNER-DATA-001）：任一字段
+    // trim 后 >128 字符 → 422，整拍不入库（fail-closed，无部分写入）。
+    if let Err(detail) = validate_host_env(payload.host_env.as_ref()) {
+        return data_error(StatusCode::UNPROCESSABLE_ENTITY, "PAYLOAD_INVALID", &detail);
+    }
+    let host_env = payload.host_env.as_ref();
     let upsert = sqlx::query(
         "INSERT INTO runner_heartbeat_state \
          (runner_id, last_beat_at, supervisor_state, accepting_work, draining, \
-          active_execution_count, boot_id, runner_monotonic_uptime_ms, transport) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+          active_execution_count, boot_id, runner_monotonic_uptime_ms, transport, \
+          host_ip, os_name, os_version, arch) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
          ON CONFLICT (runner_id) DO UPDATE SET \
          last_beat_at = EXCLUDED.last_beat_at, supervisor_state = EXCLUDED.supervisor_state, \
          accepting_work = EXCLUDED.accepting_work, draining = EXCLUDED.draining, \
          active_execution_count = EXCLUDED.active_execution_count, boot_id = EXCLUDED.boot_id, \
          runner_monotonic_uptime_ms = EXCLUDED.runner_monotonic_uptime_ms, \
+         host_ip = EXCLUDED.host_ip, os_name = EXCLUDED.os_name, \
+         os_version = EXCLUDED.os_version, arch = EXCLUDED.arch, \
          transport = EXCLUDED.transport",
     )
     .bind(session.runner_id)
@@ -606,6 +615,10 @@ async fn heartbeat_endpoint(
     .bind(payload.boot_id)
     .bind(payload.runner_monotonic_uptime_ms.map(|v| v as i64))
     .bind(super::runner_api::transport_mode(state.mode))
+    .bind(host_env.and_then(|h| h.ip.clone()))
+    .bind(host_env.and_then(|h| h.os.clone()))
+    .bind(host_env.and_then(|h| h.os_version.clone()))
+    .bind(host_env.and_then(|h| h.arch.clone()))
     .execute(&state.pool)
     .await;
     if let Err(error) = upsert {
@@ -621,6 +634,28 @@ async fn heartbeat_endpoint(
         }),
     )
         .into_response()
+}
+
+/// host_env 字段长度校验（≤128 字符，trim 后裁决）；absent = 未采集，放行。
+/// 不做 IP/OS 语义校验——SEM 对上报值保持不透明，原样存储。
+fn validate_host_env(host_env: Option<&rd::HostEnv>) -> Result<(), String> {
+    const HOST_ENV_MAX_CHARS: usize = 128;
+    let Some(host_env) = host_env else {
+        return Ok(());
+    };
+    for (name, value) in [
+        ("ip", &host_env.ip),
+        ("os", &host_env.os),
+        ("os_version", &host_env.os_version),
+        ("arch", &host_env.arch),
+    ] {
+        if let Some(value) = value {
+            if value.trim().chars().count() > HOST_ENV_MAX_CHARS {
+                return Err(format!("payload.host_env.{name} exceeds 128 characters"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn supervisor_state_str(state: rd::SupervisorState) -> &'static str {

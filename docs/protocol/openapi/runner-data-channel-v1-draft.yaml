@@ -255,6 +255,19 @@ components:
             active_execution_count: { type: integer, minimum: 0 }
             boot_id: { type: [string, 'null'], format: uuid }
             runner_monotonic_uptime_ms: { type: [integer, 'null'] }
+            host_env:
+              description: >-
+                Optional host environment report (additive): all fields optional,
+                absent = not collected. Stored verbatim by SEM without semantic
+                validation; every string is trimmed and must be at most 128
+                characters (longer values are rejected with 422 PAYLOAD_INVALID).
+              type: object
+              additionalProperties: false
+              properties:
+                ip: { type: string, maxLength: 128 }
+                os: { type: string, maxLength: 128 }
+                os_version: { type: string, maxLength: 128 }
+                arch: { type: string, maxLength: 128 }
     HeartbeatResult:
       type: object
       required: [received_at, session_expires_at]

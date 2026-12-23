@@ -956,6 +956,165 @@ async fn heartbeat_resource_validation_and_replace(pool: PgPool) {
     assert_eq!(count_b, 0);
 }
 
+/// 读取心跳行中的 host_env 四列（按 computer_id 定位 Runner）。
+async fn heartbeat_host_row(
+    pool: &PgPool,
+    computer_id: Uuid,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    sqlx::query_as::<
+        _,
+        (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+    >(
+        "SELECT host_ip, os_name, os_version, arch FROM runner_heartbeat_state \
+         WHERE runner_id = (SELECT runner_id FROM runner WHERE computer_id = $1)",
+    )
+    .bind(computer_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn heartbeat_host_env_is_persisted_and_replaced(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let app = runner_router(pool.clone(), sem_key.clone());
+    let ports = test_ports(sem_key);
+    let runner_key = SigningKey::from_bytes(&[24u8; 32]);
+    let (computer_id, _runner_id) = enroll(&app, &pool, &ports, &runner_key).await;
+    let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
+
+    // 带 host_env 的心跳：原样入库（SEM 不做语义校验）。
+    heartbeat_with(
+        &app,
+        &session_id,
+        json!({
+            "supervisor_state": "healthy",
+            "accepting_work": true,
+            "draining": false,
+            "active_execution_count": 0,
+            "host_env": {
+                "ip": "192.168.1.10",
+                "os": "Ubuntu 22.04",
+                "os_version": "5.15.0-91-generic",
+                "arch": "x86_64",
+            },
+        }),
+    )
+    .await;
+    assert_eq!(
+        heartbeat_host_row(&pool, computer_id).await,
+        (
+            Some("192.168.1.10".into()),
+            Some("Ubuntu 22.04".into()),
+            Some("5.15.0-91-generic".into()),
+            Some("x86_64".into()),
+        )
+    );
+
+    // 心跳覆盖语义（§10 last-write-wins）：无 host_env 的后续心跳把四列
+    // 回置 NULL——absent = 未采集，不保留旧值。
+    heartbeat(&app, &session_id).await;
+    assert_eq!(
+        heartbeat_host_row(&pool, computer_id).await,
+        (None, None, None, None)
+    );
+
+    // 部分采集合法：仅 arch 上报，其余列 NULL（未采集 ≠ 空字符串）。
+    heartbeat_with(
+        &app,
+        &session_id,
+        json!({
+            "supervisor_state": "healthy",
+            "accepting_work": true,
+            "draining": false,
+            "active_execution_count": 0,
+            "host_env": {"arch": "aarch64"},
+        }),
+    )
+    .await;
+    assert_eq!(
+        heartbeat_host_row(&pool, computer_id).await,
+        (None, None, None, Some("aarch64".into()))
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn heartbeat_host_env_oversized_field_is_422(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let app = runner_router(pool.clone(), sem_key.clone());
+    let ports = test_ports(sem_key);
+    let runner_key = SigningKey::from_bytes(&[25u8; 32]);
+    let (computer_id, _runner_id) = enroll(&app, &pool, &ports, &runner_key).await;
+    let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
+
+    // 任一字段 trim 后 >128 字符 → 422 PAYLOAD_INVALID，整拍不入库。
+    let headers = session_header(&session_id);
+    let oversized = "x".repeat(129);
+    let (status, body) = post_json_with_headers(
+        &app,
+        "/internal/runner/v1/data/heartbeats",
+        envelope(
+            "runner.data.heartbeat",
+            json!({
+                "supervisor_state": "healthy",
+                "accepting_work": true,
+                "draining": false,
+                "active_execution_count": 0,
+                "host_env": {"os": oversized},
+            }),
+        ),
+        &headers,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], json!("PAYLOAD_INVALID"));
+    let rows: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM runner_heartbeat_state \
+         WHERE runner_id = (SELECT runner_id FROM runner WHERE computer_id = $1)",
+    )
+    .bind(computer_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.0, 0, "rejected heartbeat must not be persisted");
+
+    // 恰好 128 字符 → 放行。
+    let boundary = "y".repeat(128);
+    heartbeat_with(
+        &app,
+        &session_id,
+        json!({
+            "supervisor_state": "healthy",
+            "accepting_work": true,
+            "draining": false,
+            "active_execution_count": 0,
+            "host_env": {"os": boundary},
+        }),
+    )
+    .await;
+    let (os_name,): (Option<String>,) = sqlx::query_as(
+        "SELECT os_name FROM runner_heartbeat_state \
+         WHERE runner_id = (SELECT runner_id FROM runner WHERE computer_id = $1)",
+    )
+    .bind(computer_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(os_name.as_deref(), Some(boundary.as_str()));
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn poll_eligibility_predicate(pool: PgPool) {
     let sem_key = service_key();

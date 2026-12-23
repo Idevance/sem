@@ -132,6 +132,25 @@ pub struct HeartbeatPayload {
     pub boot_id: Option<Uuid>,
     #[serde(default)]
     pub runner_monotonic_uptime_ms: Option<u64>,
+    /// 主机环境上报（additive；IVP-SEM-RUNNER-DATA-001）。absent = 未采集；
+    /// SEM 原样存储不做语义校验，各字段 ≤128 字符（服务端 422 裁决）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_env: Option<HostEnv>,
+}
+
+/// Runner 主机环境：全字段可选（部分采集合法）；strict face（未知键拒绝，
+/// 与心跳整体一致）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HostEnv {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -398,5 +417,40 @@ mod tests {
         });
         let parsed: ExecutionObservationPayload = serde_json::from_value(obs).unwrap();
         assert_eq!(parsed.exit, Some(ExitStatus::Unknown));
+    }
+
+    #[test]
+    fn heartbeat_host_env_is_optional_and_strict() {
+        // 旧 Runner（无 host_env）向后兼容：absent → None。
+        let legacy: serde_json::Value = serde_json::json!({
+            "supervisor_state": "healthy", "accepting_work": true,
+            "draining": false, "active_execution_count": 0,
+        });
+        let parsed: HeartbeatPayload = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.host_env, None);
+
+        // 全字段可选：部分采集合法；空对象 = 四字段全 None。
+        let partial = serde_json::json!({
+            "supervisor_state": "healthy", "accepting_work": true,
+            "active_execution_count": 0, "host_env": {"arch": "x86_64"},
+        });
+        let parsed: HeartbeatPayload = serde_json::from_value(partial).unwrap();
+        assert_eq!(
+            parsed.host_env,
+            Some(HostEnv {
+                ip: None,
+                os: None,
+                os_version: None,
+                arch: Some("x86_64".into()),
+            })
+        );
+
+        // strict face：host_env 内未知键拒绝（与心跳整体纪律一致）。
+        let unknown_key = serde_json::json!({
+            "supervisor_state": "healthy", "accepting_work": true,
+            "active_execution_count": 0,
+            "host_env": {"ip": "10.0.0.1", "unexpected": 1},
+        });
+        assert!(serde_json::from_value::<HeartbeatPayload>(unknown_key).is_err());
     }
 }
