@@ -9,6 +9,7 @@ pub mod authority;
 pub mod canonical;
 pub mod runner_data;
 pub mod runner_identity;
+pub mod runner_install;
 
 pub use authority::{AuthorityError, CanonicalAuthority};
 pub use canonical::CanonicalJsonError;

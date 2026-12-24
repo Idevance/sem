@@ -63,6 +63,7 @@ fn app(pool: PgPool, mode: ChannelMode, trusted_ingress_token: Option<&str>) -> 
         ports: ports(),
         pool,
         dispatch: Default::default(),
+        install: Default::default(),
     }))
 }
 

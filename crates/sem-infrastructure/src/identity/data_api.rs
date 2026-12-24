@@ -100,7 +100,7 @@ pub(crate) fn data_routes(state: Arc<RunnerChannelState>) -> axum::Router<Arc<Ru
         .merge(protected)
 }
 
-async fn require_data_session(
+pub(crate) async fn require_data_session(
     State(state): State<Arc<RunnerChannelState>>,
     mut request: axum::extract::Request,
     next: Next,
@@ -1518,7 +1518,7 @@ mod rd_code {
     pub const POLL_WAIT_INVALID: &str = "POLL_WAIT_INVALID";
 }
 
-fn parse_envelope<T: serde::de::DeserializeOwned>(
+pub(crate) fn parse_envelope<T: serde::de::DeserializeOwned>(
     body: &Bytes,
     expected_message_type: &str,
 ) -> Result<ri::RunnerRequestEnvelope<T>, ()> {
@@ -1531,7 +1531,7 @@ fn parse_envelope<T: serde::de::DeserializeOwned>(
     Ok(envelope)
 }
 
-fn envelope_error() -> Response {
+pub(crate) fn envelope_error() -> Response {
     data_error(
         StatusCode::BAD_REQUEST,
         "PAYLOAD_INVALID",
@@ -1555,11 +1555,11 @@ fn b64(data: &[u8]) -> String {
     STANDARD.encode(data)
 }
 
-fn unix_seconds(t: chrono::DateTime<chrono::Utc>) -> u64 {
+pub(crate) fn unix_seconds(t: chrono::DateTime<chrono::Utc>) -> u64 {
     u64::try_from(t.timestamp()).unwrap_or_default()
 }
 
-fn data_error(status: StatusCode, code: &str, detail: &str) -> Response {
+pub(crate) fn data_error(status: StatusCode, code: &str, detail: &str) -> Response {
     (
         status,
         Json(idevance_sem_protocol::ProtocolErrorEnvelope {
@@ -1580,7 +1580,7 @@ fn data_error(status: StatusCode, code: &str, detail: &str) -> Response {
         .into_response()
 }
 
-fn storage_failed() -> Response {
+pub(crate) fn storage_failed() -> Response {
     data_error(
         StatusCode::INTERNAL_SERVER_ERROR,
         "INTERNAL_STORAGE_FAILED",

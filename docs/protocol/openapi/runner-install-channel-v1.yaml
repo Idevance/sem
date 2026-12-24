@@ -1,0 +1,649 @@
+openapi: 3.1.0
+info:
+  title: SEM Runner Install Channel V1 (Approved 0.2.0 — TBD-S1)
+  version: 1.1.0
+  description: >
+    Five endpoints of IVP-SEM-RUNNER-INSTALL-001 (Approved 0.2.0, 2026-12-24):
+    poll / receipts / progress / results / discovery on top of the Runner
+    identity and data-channel session model. No new credential system; the
+    data-channel session header is required on all five endpoints. Transport
+    risk identical to IVP-SEM-RUNNER-DATA-001 section 2 (internal-http
+    plaintext before trusted TLS ingress; owned by the separate TLS gate,
+    design O-9).
+    TB-013 discipline: credential.value appears ONLY in the offer payload
+    (InstallCredential.value) and guidance.setup_ticket ONLY in the guidance
+    offer body; neither MUST appear in logs, audit, ops read surface, error
+    messages, progress/result echoes, or the Runner local journal (the journal
+    stores the redacted view: kind/key_id/fingerprint/length only).
+servers:
+  - url: /internal/runner/v1
+    description: Runner install channel (session-authenticated)
+  - url: /internal/harness/v1
+    description: Harness setup-ticket redemption (bearer-ticket; O-138-5 carrier-form owner decision reported as REST-on-SEM, see TBD-S1 addendum)
+paths:
+  /install/poll:
+    post:
+      summary: Long-poll install command offers (at most one; queued→offered claim)
+      parameters:
+        - $ref: '#/components/parameters/SessionHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InstallPollRequest'
+      responses:
+        '200':
+          description: commands array (empty when idle; at-least-once until receipt)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstallPollResult'
+        '400':
+          $ref: '#/components/responses/ProtocolError'
+        '401':
+          $ref: '#/components/responses/ProtocolError'
+        '403':
+          $ref: '#/components/responses/ProtocolError'
+        '410':
+          $ref: '#/components/responses/ProtocolError'
+        '500':
+          $ref: '#/components/responses/ProtocolError'
+  /install/receipts:
+    post:
+      summary: Durable receipt (offered→receipt_accepted; 200 duplicate on replay)
+      parameters:
+        - $ref: '#/components/parameters/SessionHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InstallReceiptRequest'
+      responses:
+        '201':
+          description: receipt accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstallReceiptResult'
+        '200':
+          description: duplicate replay
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstallReceiptResult'
+        '400':
+          $ref: '#/components/responses/ProtocolError'
+        '404':
+          $ref: '#/components/responses/ProtocolError'
+        '409':
+          $ref: '#/components/responses/ProtocolError'
+  /install/progress:
+    post:
+      summary: Append-only phase progress fact (idempotent by progress_id + payload hash)
+      parameters:
+        - $ref: '#/components/parameters/SessionHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InstallProgressRequest'
+      responses:
+        '201':
+          description: fact accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstallProgressResult'
+        '200':
+          description: duplicate replay (same id + same payload)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstallProgressResult'
+        '400':
+          $ref: '#/components/responses/ProtocolError'
+        '404':
+          $ref: '#/components/responses/ProtocolError'
+        '409':
+          $ref: '#/components/responses/ProtocolError'
+  /install/results:
+    post:
+      summary: Terminal result (succeeded/failed; retry chain via new commands)
+      parameters:
+        - $ref: '#/components/parameters/SessionHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InstallResultRequest'
+      responses:
+        '201':
+          description: terminal state committed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstallResultResponse'
+        '200':
+          description: duplicate replay (same result_id + same payload)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstallResultResponse'
+        '400':
+          $ref: '#/components/responses/ProtocolError'
+        '404':
+          $ref: '#/components/responses/ProtocolError'
+        '409':
+          $ref: '#/components/responses/ProtocolError'
+  /install/discovery:
+    post:
+      summary: Discovery report upload (§5.9 dual-purpose — autonomous first checks and command-triggered)
+      parameters:
+        - $ref: '#/components/parameters/SessionHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DiscoveryReportRequest'
+      responses:
+        '201':
+          description: report accepted (first report maps a triggered command to succeeded)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscoveryReportResponse'
+        '200':
+          description: duplicate replay (same discovery_id = payload-hash idempotency anchor)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscoveryReportResponse'
+        '400':
+          $ref: '#/components/responses/ProtocolError'
+        '404':
+          $ref: '#/components/responses/ProtocolError'
+        '409':
+          description: DISCOVERY_CONFLICT — same discovery_id with a different payload hash
+          $ref: '#/components/responses/ProtocolError'
+  /setup-tickets/redeem:
+    post:
+      summary: One-shot setup_ticket redemption (guidance harness pulls its cpk_ credential here)
+      description: >
+        O-138-5 carrier-form (reported for owner decision, implemented as REST
+        on the SEM harness face): NO session header; the one-shot ticket is
+        the bearer credential. Redeem is bound (ticket↔command_id), 15min TTL,
+        and the ticket is revoked on first successful redeem. The response
+        carries the credential ONCE — this is the only endpoint where the
+        cpk_ value is disclosed after minting (TB-013: zero value in logs,
+        audit, or journal; the ticket value itself is never persisted in
+        plaintext anywhere).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetupTicketRedeemRequest'
+      responses:
+        '200':
+          description: redeemed — credential returned once, ticket revoked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SetupTicketRedeemResult'
+        '400':
+          $ref: '#/components/responses/ProtocolError'
+        '404':
+          description: TICKET_UNKNOWN (no oracle — unknown/expired/already-redeemed are indistinguishable)
+          $ref: '#/components/responses/ProtocolError'
+components:
+  parameters:
+    SessionHeader:
+      name: x-sem-runner-session
+      in: header
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: Data-channel session (same binding as IVP-SEM-RUNNER-DATA-001).
+  responses:
+    ProtocolError:
+      description: Protocol error envelope (same shape as the identity channel)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ProtocolErrorEnvelope'
+  schemas:
+    ProtocolError:
+      type: object
+      required: [code, class, retryable, detail]
+      properties:
+        code:
+          type: string
+          enum: [COMMAND_INVALID, VERSION_UNSUPPORTED, SESSION_UNKNOWN,
+                 SESSION_REVOKED, COMMAND_UNKNOWN, COMMAND_ALREADY_TERMINAL,
+                 PROGRESS_CONFLICT, SESSION_EXPIRED, INTERNAL_STORAGE_FAILED,
+                 INSTALL_SLOT_OCCUPIED, DISCOVERY_CONFLICT, TICKET_UNKNOWN]
+        class: { type: string, enum: [protocol, transport] }
+        retryable: { type: boolean }
+        detail: { type: string, maxLength: 512 }
+    ProtocolErrorEnvelope:
+      type: object
+      properties:
+        message_id: { type: [string, 'null'], format: uuid }
+        in_reply_to: { type: [string, 'null'], format: uuid }
+        error: { $ref: '#/components/schemas/ProtocolError' }
+    InstallPollRequest:
+      type: object
+      description: 'Envelope {message_type: runner.install.poll, schema_version: 1, request_id, payload}'
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type: { const: runner.install.poll }
+        schema_version: { const: 1 }
+        request_id: { type: string, format: uuid }
+        payload:
+          type: object
+          required: [wait_ms]
+          properties:
+            wait_ms: { type: integer, minimum: 0, maximum: 30000 }
+      additionalProperties: false
+    InstallPollResult:
+      type: object
+      required: [commands]
+      properties:
+        commands:
+          type: array
+          maxItems: 1
+          description: >
+            0.2.0: the single slot is shared across command kinds
+            (harness_install / harness_guidance / harness_discovery).
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/InstallOffer'
+              - $ref: '#/components/schemas/GuidanceOffer'
+              - $ref: '#/components/schemas/DiscoveryOffer'
+      additionalProperties: false
+    InstallOffer:
+      type: object
+      description: Full install command (protocol §5.1 field closure; no open execution fields)
+      required: [command_id, command_kind, artifact, target, mcp_registration,
+                 credential, validate, created_at]
+      properties:
+        command_id: { type: string, format: uuid }
+        command_kind:
+          type: string
+          enum: [harness_install]
+          description: 0.1.0 defines harness_install only (runner_update reserved, undefined here).
+        artifact: { $ref: '#/components/schemas/InstallArtifact' }
+        target: { $ref: '#/components/schemas/InstallTarget' }
+        mcp_registration: { $ref: '#/components/schemas/McpRegistration' }
+        credential: { $ref: '#/components/schemas/InstallCredential' }
+        validate: { $ref: '#/components/schemas/InstallValidate' }
+        created_at: { type: string, format: date-time }
+        retries_command_id: { type: string, format: uuid }
+      additionalProperties: false
+    InstallArtifact:
+      type: object
+      required: [artifact_id, version, download_url, sha256, size_bytes]
+      properties:
+        artifact_id: { type: string, minLength: 1, maxLength: 128 }
+        version: { type: string, minLength: 1, maxLength: 128 }
+        download_url:
+          type: string
+          format: uri
+          description: http/https without query or fragment (no credential-bearing query params)
+        sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        size_bytes: { type: integer, minimum: 1 }
+        signature: { type: string }
+      additionalProperties: false
+    InstallTarget:
+      type: object
+      description: Root-directory guard enforced on the Runner before any write.
+      required: [harness_profile, install_dir, config_path]
+      properties:
+        harness_profile: { type: string, minLength: 1, maxLength: 128 }
+        install_dir: { type: string, minLength: 1 }
+        config_path: { type: string, minLength: 1 }
+      additionalProperties: false
+    McpRegistration:
+      type: object
+      required: [server_name, url, header_name, transport]
+      properties:
+        server_name: { type: string, minLength: 1, maxLength: 128 }
+        url: { type: string, format: uri }
+        header_name:
+          type: string
+          pattern: '^[A-Za-z0-9-]{1,64}$'
+        transport: { type: string, enum: [http, sse] }
+      additionalProperties: false
+    InstallCredential:
+      type: object
+      description: >
+        credential.value is the ONLY wire location of the secret (OC-5 approved
+        deviation). Never log it; never echo it; journal the redacted view only.
+      required: [kind, value, key_id, fingerprint]
+      properties:
+        kind: { type: string, enum: [cpk_api_key, none] }
+        value:
+          type: string
+          maxLength: 8192
+          description: Empty string when kind=none.
+        key_id: { type: string, maxLength: 128 }
+        fingerprint:
+          type: string
+          description: sha256 first 16 lowercase hex chars; empty when kind=none.
+      additionalProperties: false
+    InstallCredentialRedacted:
+      type: object
+      description: Redacted journal/audit view (protocol §5.6.1) — never carries the value.
+      required: [kind, value_length]
+      properties:
+        kind: { type: string, enum: [cpk_api_key, none] }
+        key_id: { type: string }
+        fingerprint: { type: string }
+        value_length: { type: integer, minimum: 0 }
+      additionalProperties: false
+    InstallValidate:
+      type: object
+      description: >
+        Fielded whitelist, no shell semantics: args go to the primary executable
+        resolved Runner-locally from artifact_id + harness_profile (argv direct,
+        no shell, no interpreter, no PATH lookup).
+      required: [version_command_args, expect_exit_code]
+      properties:
+        version_command_args:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            pattern: '^[A-Za-z0-9_.-]{1,64}$'
+        expect_exit_code: { type: integer, minimum: 0 }
+      additionalProperties: false
+    InstallReceiptRequest:
+      type: object
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type: { const: runner.install.receipt }
+        schema_version: { const: 1 }
+        request_id: { type: string, format: uuid }
+        payload:
+          type: object
+          required: [command_id]
+          properties:
+            command_id: { type: string, format: uuid }
+          additionalProperties: false
+      additionalProperties: false
+    InstallReceiptResult:
+      type: object
+      required: [command_id, receipt]
+      properties:
+        command_id: { type: string, format: uuid }
+        receipt: { type: string, enum: [accepted, duplicate] }
+      additionalProperties: false
+    InstallProgressRequest:
+      type: object
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type: { const: runner.install.progress }
+        schema_version: { const: 1 }
+        request_id: { type: string, format: uuid }
+        payload:
+          type: object
+          required: [progress_id, command_id, phase, status]
+          properties:
+            progress_id: { type: string, format: uuid }
+            command_id: { type: string, format: uuid }
+            phase:
+              type: string
+              description: >-
+                Kind-dependent vocabulary (§5.4 0.2.0): harness_install =
+                download/verify/install/configure/validate; harness_guidance =
+                probe/dispatch/guide/verify; harness_discovery never reports
+                phase facts.
+              enum: [download, verify, install, configure, validate,
+                     probe, dispatch, guide]
+            detail:
+              type: string
+              maxLength: 256
+              description: Must not contain credential values, config file contents, or download response bodies.
+          additionalProperties: false
+      additionalProperties: false
+    InstallProgressResult:
+      type: object
+      required: [progress_id, disposition]
+      properties:
+        progress_id: { type: string, format: uuid }
+        disposition: { type: string, enum: [accepted, duplicate] }
+      additionalProperties: false
+    InstallResultRequest:
+      type: object
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type: { const: runner.install.result }
+        schema_version: { const: 1 }
+        request_id: { type: string, format: uuid }
+        payload:
+          type: object
+          required: [result_id, command_id, outcome]
+          properties:
+            result_id: { type: string, format: uuid }
+            command_id: { type: string, format: uuid }
+            outcome: { type: string, enum: [succeeded, failed] }
+            phase:
+              type: string
+              enum: [download, verify, install, configure, validate,
+                     probe, dispatch, guide]
+              description: Required for failed; optional for succeeded (kind-dependent vocabulary).
+            reason_code:
+              type: string
+              enum: [hash_mismatch, path_outside_root, download_failed,
+                     credential_unavailable, install_failed, configure_failed,
+                     validate_failed, harness_not_detected,
+                     no_guidance_channel, template_hash_mismatch,
+                     guidance_not_completed, ticket_redeem_failed]
+              description: >-
+                Required for failed (kind × phase pair per §5.4 closed
+                registry: 0.1.0 codes pair only with harness_install;
+                guidance codes only with harness_guidance); absent for
+                succeeded. download_failed @ download is the PROVISIONAL
+                implementation increment of the DEV-TASK-135 fix round
+                (DEV-REVIEW-142 F-1): three-end simultaneous release (sem +
+                window-runner + linux-runner), pending the protocol
+                increment proposal (docs/install-channel-fix-round-notes.md);
+                hash_mismatch stays verify-only.
+            installed_version: { type: string }
+            detail: { type: string, maxLength: 256 }
+          additionalProperties: false
+      additionalProperties: false
+    InstallResultResponse:
+      type: object
+      required: [result_id, disposition]
+      properties:
+        result_id: { type: string, format: uuid }
+        disposition: { type: string, enum: [accepted, duplicate] }
+      additionalProperties: false
+    GuidanceOffer:
+      type: object
+      description: >
+        Fixed guidance-prompt command (protocol §5.7 closed field list). SEM
+        performs placeholder replacement before minting — the command carries
+        the replaced product body; the Runner never constructs or edits it.
+        setup_ticket is credential-grade: it never reaches logs, audit,
+        journal plaintext or result echoes (TB-013).
+      required: [command_id, command_kind, target, guidance, created_at]
+      properties:
+        command_id: { type: string, format: uuid }
+        command_kind:
+          type: string
+          enum: [harness_guidance]
+        target:
+          type: object
+          required: [harness_profile]
+          properties:
+            harness_profile: { type: string, minLength: 1, maxLength: 128 }
+          additionalProperties: false
+        guidance:
+          type: object
+          required: [template_id, template_version, template_sha256,
+                     template_body, platform_base_url, server_name, setup_ticket]
+          properties:
+            template_id: { type: string, minLength: 1, maxLength: 128 }
+            template_version: { type: string, minLength: 1, maxLength: 32 }
+            template_sha256:
+              type: string
+              pattern: '^[0-9a-f]{64}$'
+              description: sha256 of the replaced product body (Runner dispatch-phase forced check anchor).
+            template_body:
+              type: string
+              maxLength: 32768
+              description: >
+                Verified product body. Any {{...}} placeholder must belong to
+                the closed vocabulary {{platform_base_url}} / {{setup_ticket}} /
+                {{server_name}}; must not carry credential values (TB-013).
+            platform_base_url:
+              type: string
+              format: uri
+              description: http/https without query or fragment.
+            server_name: { type: string, minLength: 1, maxLength: 128 }
+            setup_ticket:
+              type: string
+              maxLength: 512
+              description: One-shot redemption ticket (credential-grade; TB-013).
+          additionalProperties: false
+        created_at: { type: string, format: date-time }
+        retries_command_id: { type: string, format: uuid }
+      additionalProperties: false
+    DiscoveryOffer:
+      type: object
+      description: Discovery command (protocol §5.9). target.harness_profile may be "*" (all tools).
+      required: [command_id, command_kind, target, created_at]
+      properties:
+        command_id: { type: string, format: uuid }
+        command_kind:
+          type: string
+          enum: [harness_discovery]
+        target:
+          type: object
+          required: [harness_profile]
+          properties:
+            harness_profile:
+              type: string
+              minLength: 1
+              maxLength: 128
+              description: Tool family or "*" (closed seven-tool set).
+          additionalProperties: false
+        created_at: { type: string, format: date-time }
+        retries_command_id: { type: string, format: uuid }
+      additionalProperties: false
+    DiscoveryReportRequest:
+      type: object
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type: { const: runner.install.discovery }
+        schema_version: { const: 1 }
+        request_id: { type: string, format: uuid }
+        payload:
+          type: object
+          required: [discovery_id, trigger, sampled_at, tools]
+          properties:
+            discovery_id:
+              type: string
+              format: uuid
+              description: Idempotency anchor (payload hash); same id with a different payload = DISCOVERY_CONFLICT.
+            trigger:
+              type: string
+              enum: [enroll_first_check, startup_first_check, command, manual_retry]
+            command_id:
+              type: string
+              format: uuid
+              description: Required iff trigger=command; absent otherwise.
+            sampled_at: { type: string }
+            tools:
+              type: array
+              minItems: 1
+              maxItems: 32
+              items:
+                type: object
+                required: [tool_id, os, detected, method, guidance_channel]
+                properties:
+                  tool_id:
+                    type: string
+                    enum: [opencode-cli, opencode-desktop, z-code, deepseek-harness,
+                           codex, trae, workbuddy]
+                  os: { type: string, enum: [windows, linux] }
+                  detected: { type: string, enum: [yes, 'no', 'n/a', unknown] }
+                  method:
+                    type: array
+                    maxItems: 3
+                    items: { type: string, enum: [exec, install_trace, config_present] }
+                  version: { type: string, maxLength: 128 }
+                  config_paths:
+                    type: array
+                    maxItems: 16
+                    items: { type: string, maxLength: 512 }
+                  mcp_registered:
+                    type: [boolean, 'null']
+                    description: null/true/false passthrough — never inferred.
+                  predicate_detail: { type: string, maxLength: 256 }
+                  guidance_channel:
+                    type: string
+                    enum: [cli_headless, conditional, none, unverified]
+                additionalProperties: false
+            detail: { type: string, maxLength: 256 }
+          additionalProperties: false
+      additionalProperties: false
+    DiscoveryReportResponse:
+      type: object
+      required: [discovery_id, disposition]
+      properties:
+        discovery_id: { type: string, format: uuid }
+        disposition: { type: string, enum: [accepted, duplicate] }
+        command_state:
+          type: string
+          description: State of the mapped command (first command-triggered report maps it to succeeded).
+      additionalProperties: false
+    SetupTicketRedeemRequest:
+      type: object
+      description: >
+        Harness setup-ticket redemption against /internal/harness/v1 (NO
+        session header — the one-shot ticket is the bearer credential;
+        O-138-5 carrier form reported for owner decision).
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type: { const: runner.harness.setup_redeem }
+        schema_version: { const: 1 }
+        request_id: { type: string, format: uuid }
+        payload:
+          type: object
+          required: [ticket]
+          properties:
+            ticket:
+              type: string
+              minLength: 1
+              maxLength: 512
+              description: >
+                The one-shot ticket as delivered inside the guidance body.
+                One-shot, 15min TTL, bound to command_id, revoked on successful
+                redeem; value never logged/audited/journaled (TB-013).
+          additionalProperties: false
+      additionalProperties: false
+    SetupTicketRedeemResult:
+      type: object
+      description: >
+        Registration info + credential. The credential is disclosed ONCE here
+        (TB-013 approved deviation OC-138-4 ①; never logged, never audited,
+        never journaled — audit records only the ticket fingerprint).
+      required: [server_name, url, header_name, transport, credential]
+      properties:
+        server_name: { type: string, minLength: 1, maxLength: 128 }
+        url: { type: string, format: uri }
+        header_name: { type: string, pattern: '^[A-Za-z0-9-]{1,64}$' }
+        transport: { type: string, enum: [http, sse] }
+        credential: { $ref: '#/components/schemas/InstallCredential' }
+      additionalProperties: false

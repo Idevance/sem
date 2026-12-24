@@ -74,6 +74,7 @@ fn app(
         }),
         pool,
         dispatch: Default::default(),
+        install: Default::default(),
     };
     sem_infrastructure::identity::router(Arc::new(state))
 }
