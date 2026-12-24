@@ -1,6 +1,6 @@
 # Runner Install Channel V1 — 实现级定案登记（O-3 / O-8 / O-9）
 
-- Status: **已实现**（分支 `feat/install-channel`；对应 [IVP-SEM-RUNNER-INSTALL-001](../../../dev-ai-om/protocol/IVP-SEM-RUNNER-INSTALL-001.md) Approved 0.2.0；任务 DEV-TASK-135）
+- Status: **已实现**（分支 `feat/install-channel`；对应 `Idevance/dev-ai-om` `protocol/IVP-SEM-RUNNER-INSTALL-001.md` Approved 0.2.0；任务 DEV-TASK-135）
 - Date: 2026-12-24
 - 性质：实现级定案（O-3/O-8/O-9 均为设计候选 133 §12 标注「实现期定案回填」项）；不修改协议已批准语义，仅登记实现所选方案、落点与验收断言。
 
