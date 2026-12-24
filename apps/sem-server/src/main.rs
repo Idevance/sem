@@ -200,6 +200,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .await
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
         .map(|ops_state| Arc::new(ops_state).router());
+    // 安装命令通道（IVP-SEM-RUNNER-INSTALL-001）：凭据保险库
+    // （SEM_INSTALL_CREDENTIAL_KEY，O-3）+ stale 超时窗（SEM_INSTALL_RESULT_TIMEOUT）。
+    let install = sem_infrastructure::identity::InstallChannelConfig::from_env();
     let runner_state = sem_infrastructure::identity::RunnerChannelState {
         mode,
         trusted_ingress_token,
@@ -207,6 +210,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         ports,
         pool,
         dispatch,
+        install,
     };
 
     sem_infrastructure::http::serve(

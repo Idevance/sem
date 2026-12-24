@@ -1,0 +1,181 @@
+$schema: https://json-schema.org/draft/2020-12/schema
+$id: https://schemas.internal.example/sem/runner/v1/install-channel.schema.json
+title: Runner–SEM Install Channel V1 (IVP-SEM-RUNNER-INSTALL-001 Approved 0.1.0 — TBD-S1)
+description: >-
+  Request payload shapes for the four install-channel endpoints
+  (poll / receipts / progress / results). Strict face: additionalProperties
+  false at every level (protocol §5.0 — envelope AND payload sub-objects).
+  TB-013: credential.value appears only inside InstallCredential on the wire;
+  it must never be persisted to journal/log/audit (journal uses
+  InstallCredentialRedacted). This schema intentionally omits response DTOs
+  beyond result shapes; full wire examples live in
+  dev-ai-om/protocol/fixtures/runner-install-samples.json.
+oneOf:
+  - $ref: '#/$defs/InstallPollRequest'
+  - $ref: '#/$defs/InstallReceiptRequest'
+  - $ref: '#/$defs/InstallProgressRequest'
+  - $ref: '#/$defs/InstallResultRequest'
+$defs:
+  Envelope:
+    type: object
+    required: [message_type, schema_version, request_id, payload]
+    properties:
+      schema_version: { const: 1 }
+      request_id: { type: string, format: uuid }
+    additionalProperties: false
+  InstallPollRequest:
+    type: object
+    required: [message_type, schema_version, request_id, payload]
+    properties:
+      message_type: { const: runner.install.poll }
+      schema_version: { const: 1 }
+      request_id: { type: string, format: uuid }
+      payload:
+        type: object
+        required: [wait_ms]
+        properties:
+          wait_ms: { type: integer, minimum: 0, maximum: 30000 }
+        additionalProperties: false
+    additionalProperties: false
+  InstallReceiptRequest:
+    type: object
+    required: [message_type, schema_version, request_id, payload]
+    properties:
+      message_type: { const: runner.install.receipt }
+      schema_version: { const: 1 }
+      request_id: { type: string, format: uuid }
+      payload:
+        type: object
+        required: [command_id]
+        properties:
+          command_id: { type: string, format: uuid }
+        additionalProperties: false
+    additionalProperties: false
+  InstallProgressRequest:
+    type: object
+    required: [message_type, schema_version, request_id, payload]
+    properties:
+      message_type: { const: runner.install.progress }
+      schema_version: { const: 1 }
+      request_id: { type: string, format: uuid }
+      payload:
+        type: object
+        required: [progress_id, command_id, phase, status]
+        properties:
+          progress_id: { type: string, format: uuid }
+          command_id: { type: string, format: uuid }
+          phase:
+            type: string
+            enum: [download, verify, install, configure, validate]
+          status:
+            type: string
+            enum: [started, done, skipped]
+          detail:
+            type: string
+            maxLength: 256
+        additionalProperties: false
+    additionalProperties: false
+  InstallResultRequest:
+    type: object
+    required: [message_type, schema_version, request_id, payload]
+    properties:
+      message_type: { const: runner.install.result }
+      schema_version: { const: 1 }
+      request_id: { type: string, format: uuid }
+      payload:
+        type: object
+        required: [result_id, command_id, outcome]
+        properties:
+          result_id: { type: string, format: uuid }
+          command_id: { type: string, format: uuid }
+          outcome:
+            type: string
+            enum: [succeeded, failed]
+          phase:
+            type: string
+            enum: [download, verify, install, configure, validate]
+          reason_code:
+            type: string
+            enum: [hash_mismatch, path_outside_root, credential_unavailable,
+                   install_failed, configure_failed, validate_failed]
+          installed_version: { type: string }
+          detail: { type: string, maxLength: 256 }
+        additionalProperties: false
+    additionalProperties: false
+  InstallOffer:
+    type: object
+    description: >-
+      The complete install command (protocol §5.1 field closure). No
+      command_line / script / args_generic fields exist; extensions require a
+      protocol revision re-asserting the whitelist invariant.
+    required: [command_id, command_kind, artifact, target, mcp_registration,
+               credential, validate, created_at]
+    properties:
+      command_id: { type: string, format: uuid }
+      command_kind: { const: harness_install }
+      artifact:
+        type: object
+        required: [artifact_id, version, download_url, sha256, size_bytes]
+        properties:
+          artifact_id: { type: string, minLength: 1, maxLength: 128 }
+          version: { type: string, minLength: 1, maxLength: 128 }
+          download_url:
+            type: string
+            description: http/https URI without query or fragment.
+          sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+          size_bytes: { type: integer, minimum: 1 }
+          signature: { type: string }
+        additionalProperties: false
+      target:
+        type: object
+        description: Root-directory guard validated Runner-side before any write.
+        required: [harness_profile, install_dir, config_path]
+        properties:
+          harness_profile: { type: string, minLength: 1, maxLength: 128 }
+          install_dir: { type: string, minLength: 1 }
+          config_path: { type: string, minLength: 1 }
+        additionalProperties: false
+      mcp_registration:
+        type: object
+        required: [server_name, url, header_name, transport]
+        properties:
+          server_name: { type: string, minLength: 1, maxLength: 128 }
+          url: { type: string }
+          header_name: { type: string, pattern: '^[A-Za-z0-9-]{1,64}$' }
+          transport: { type: string, enum: [http, sse] }
+        additionalProperties: false
+      credential:
+        type: object
+        required: [kind, value, key_id, fingerprint]
+        properties:
+          kind: { type: string, enum: [cpk_api_key, none] }
+          value: { type: string, maxLength: 8192 }
+          key_id: { type: string, maxLength: 128 }
+          fingerprint: { type: string }
+        additionalProperties: false
+      validate:
+        type: object
+        description: >-
+          No shell semantics: argv direct to the artifact's primary executable
+          resolved Runner-locally from artifact_id + harness_profile.
+        required: [version_command_args, expect_exit_code]
+        properties:
+          version_command_args:
+            type: array
+            maxItems: 8
+            items: { type: string, pattern: '^[A-Za-z0-9_.-]{1,64}$' }
+          expect_exit_code: { type: integer, minimum: 0 }
+        additionalProperties: false
+      created_at: { type: string, format: date-time }
+      retries_command_id: { type: string, format: uuid }
+    additionalProperties: false
+  InstallCredentialRedacted:
+    type: object
+    description: Journal/audit view (protocol §5.6.1); value never present.
+    required: [kind, value_length]
+    properties:
+      kind: { type: string, enum: [cpk_api_key, none] }
+      key_id: { type: string }
+      fingerprint: { type: string }
+      value_length: { type: integer, minimum: 0 }
+    additionalProperties: false

@@ -948,6 +948,7 @@ async fn sem_app_real_login_serves_the_runner_channel(pool: PgPool) {
         ports,
         pool: pool.clone(),
         dispatch: Default::default(),
+        install: Default::default(),
     };
     let app = sem_infrastructure::identity::router(Arc::new(state));
 

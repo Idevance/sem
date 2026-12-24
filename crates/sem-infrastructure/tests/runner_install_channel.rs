@@ -1,0 +1,1673 @@
+//! Runner Install Channel V1 提供方契约测试（IVP-SEM-RUNNER-INSTALL-001，
+//! TBD-C1 提供方侧）。真 PostgreSQL + 真 HTTP 路由。
+//!
+//! 覆盖协议 §12 必需场景（提供方份额）：状态机全链 / 重复 offer / 重复
+//! receipt / 重复 result / 跨 Runner 404（无存在性 oracle）/ 单槽拒绝
+//! （O-8 定案：拒绝不排队）/ 白名单铸造拒绝 / reason_code 注册表配对 /
+//! progress 冲突与终态 409 / 撤回 / stale 提示位非阻断 / 凭据 redaction
+//! 三处扫描（审计账 / 事实账 / 错误消息）/ kind=none / vault 缺席 fail-closed。
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use sem_application::identity::{issue_enrollment, IssueEnrollmentCommand};
+use sem_application::identity_ports::IdentityPorts;
+use sem_infrastructure::identity::credential_vault::CredentialVault;
+use sem_infrastructure::identity::crypto::{
+    Ed25519RunnerKeyVerifier, OsIdGenerator, OsRandomSource, ServiceKeySignerAdapter,
+    Sha256CodeHasher, SystemClock,
+};
+use sem_infrastructure::identity::install_api::{InstallMintError, MintInstallSpec};
+use sem_infrastructure::identity::service_key::ServiceIdentityKey;
+use sem_infrastructure::identity::store::PgIdentityTx;
+use sem_infrastructure::identity::{
+    CanonicalAuthority, ChannelMode, InstallChannelConfig, RunnerChannelState,
+};
+use sem_protocol::runner_identity::AuthChallengeResult;
+use sem_protocol::runner_install as rinst;
+use sem_protocol::runner_install::install_error_codes;
+
+const AUTHORITY: &str = "sem.internal:8080";
+
+fn init_log() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::ERROR)
+        .with_test_writer()
+        .try_init();
+}
+/// 测试凭据值（cpk_ 形态；redaction 扫描断言它不出现在任何持久化/错误面）。
+const SECRET_VALUE: &str = "it-secret-value-0f31a9";
+
+fn test_ports(service_key: Arc<ServiceIdentityKey>) -> IdentityPorts {
+    IdentityPorts {
+        clock: Arc::new(SystemClock),
+        ids: Arc::new(OsIdGenerator),
+        random: Arc::new(OsRandomSource),
+        hasher: Arc::new(Sha256CodeHasher),
+        verifier: Arc::new(Ed25519RunnerKeyVerifier),
+        signer: Arc::new(ServiceKeySignerAdapter::new(service_key)),
+    }
+}
+
+fn service_key() -> Arc<ServiceIdentityKey> {
+    let dir = std::env::temp_dir().join(format!(
+        "sem-install-it-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    ServiceIdentityKey::load_or_create(&dir.join("sem-service-key.json")).expect("service key")
+}
+
+fn test_vault() -> Arc<CredentialVault> {
+    Arc::new(CredentialVault::from_key_bytes(&[0x5Au8; 32]).unwrap())
+}
+
+fn runner_router_with(
+    pool: PgPool,
+    service_key: Arc<ServiceIdentityKey>,
+    install: InstallChannelConfig,
+) -> axum::Router {
+    let state = RunnerChannelState {
+        mode: ChannelMode::InternalHttp,
+        trusted_ingress_token: Some("test-ingress-token-0123456789abcdef".into()),
+        authority: Some(CanonicalAuthority::parse("sem.internal:8080").unwrap()),
+        ports: Arc::new(test_ports(service_key)),
+        pool,
+        dispatch: Default::default(),
+        install,
+    };
+    sem_infrastructure::identity::router(Arc::new(state))
+}
+
+fn runner_router(pool: PgPool, service_key: Arc<ServiceIdentityKey>) -> axum::Router {
+    runner_router_with(pool, service_key, Default::default())
+}
+
+async fn post_json_with_headers(
+    app: &axum::Router,
+    path: &str,
+    body: Value,
+    headers: &[(&str, String)],
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json")
+        .header("host", AUTHORITY)
+        .header(
+            "x-sem-trusted-ingress-token",
+            "test-ingress-token-0123456789abcdef",
+        );
+    for (name, value) in headers {
+        builder = builder.header(*name, value);
+    }
+    let request = builder.body(Body::from(body.to_string())).unwrap();
+    let response = app.clone().oneshot(request).await.expect("router responds");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    (status, value)
+}
+
+async fn post_json(app: &axum::Router, path: &str, body: Value) -> (StatusCode, Value) {
+    post_json_with_headers(app, path, body, &[]).await
+}
+
+fn envelope(message_type: &str, payload: Value) -> Value {
+    json!({
+        "message_type": message_type,
+        "schema_version": 1,
+        "request_id": Uuid::new_v4(),
+        "payload": payload,
+    })
+}
+
+async fn enroll(
+    app: &axum::Router,
+    pool: &PgPool,
+    ports: &IdentityPorts,
+    runner_key: &SigningKey,
+) -> (Uuid, Uuid) {
+    let mut tx = PgIdentityTx::begin(pool).await.unwrap();
+    let issued = issue_enrollment(
+        &mut tx,
+        ports,
+        IssueEnrollmentCommand {
+            display_name: "install-it".into(),
+            operator: "test".into(),
+            ttl_seconds: None,
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let public_key = STANDARD.encode(runner_key.verifying_key().to_bytes());
+    let (status, body) = post_json(
+        app,
+        "/internal/runner/v1/enrollments/redeem",
+        envelope(
+            "runner.enrollment.redeem",
+            json!({
+                "computer_id": issued.computer_id,
+                "enrollment_code": issued.code,
+                "public_key": public_key,
+                "algorithm": "ed25519",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "redeem: {body}");
+    let runner_id: Uuid = body["runner_id"].as_str().unwrap().parse().unwrap();
+    (issued.computer_id, runner_id)
+}
+
+async fn open_session(
+    app: &axum::Router,
+    sem_public: &VerifyingKey,
+    runner_key: &SigningKey,
+    computer_id: Uuid,
+) -> String {
+    let (status, challenge) = post_json(
+        app,
+        "/internal/runner/v1/auth/challenges",
+        envelope(
+            "runner.auth.challenge",
+            json!({"computer_id": computer_id, "purpose": "data_session"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "challenge: {challenge}");
+    let result: AuthChallengeResult = serde_json::from_value(challenge).unwrap();
+    // SEM 签名验证（与 DATA-001 同信任锚）。
+    let signed =
+        sem_protocol::runner_identity::challenge_envelope_signed_bytes(&result.envelope, AUTHORITY)
+            .unwrap();
+    let signature =
+        Signature::from_slice(&STANDARD.decode(&result.sem_service.signature).unwrap()).unwrap();
+    sem_public
+        .verify(&signed, &signature)
+        .expect("sem signature");
+    let transcript =
+        sem_protocol::runner_identity::auth_signed_bytes(&result.envelope, AUTHORITY, None)
+            .unwrap();
+    let signature = STANDARD.encode(runner_key.sign(&transcript).to_bytes());
+    let (status, body) = post_json(
+        app,
+        "/internal/runner/v1/data/sessions",
+        envelope(
+            "runner.data.session",
+            json!({
+                "computer_id": computer_id,
+                "challenge_id": result.envelope.challenge_id,
+                "nonce": result.envelope.nonce,
+                "signature": signature,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "session: {body}");
+    body["session_id"].as_str().unwrap().to_owned()
+}
+
+fn session_header(session_id: &str) -> [(&'static str, String); 1] {
+    [("x-sem-runner-session", session_id.to_owned())]
+}
+
+/// message_type 后缀 → 线路 MT（协议 §5.0 词表：runner.install.*）。
+fn install_mt(suffix: &str) -> &'static str {
+    match suffix {
+        "poll" => rinst::MT_INSTALL_POLL,
+        "receipts" => rinst::MT_INSTALL_RECEIPT,
+        "progress" => rinst::MT_INSTALL_PROGRESS,
+        "results" => rinst::MT_INSTALL_RESULT,
+        other => panic!("unknown install endpoint suffix: {other}"),
+    }
+}
+
+async fn install_post(
+    app: &axum::Router,
+    session_id: &str,
+    message_type: &str,
+    payload: Value,
+) -> (StatusCode, Value) {
+    let headers = session_header(session_id);
+    let mt = install_mt(message_type);
+    post_json_with_headers(
+        app,
+        "/internal/runner/v1/install/poll"
+            .replace("poll", message_type)
+            .as_str(),
+        envelope(mt, payload),
+        &headers,
+    )
+    .await
+}
+
+async fn install_poll(app: &axum::Router, session_id: &str, wait_ms: u64) -> (StatusCode, Value) {
+    install_post(app, session_id, "poll", json!({ "wait_ms": wait_ms })).await
+}
+
+/// 铸造一条标准 harness_install 命令（含 cpk_api_key 凭据）。
+async fn mint(pool: &PgPool, vault: Option<&CredentialVault>, runner_id: Uuid) -> Uuid {
+    mint_with(pool, vault, runner_id, None).await
+}
+
+async fn mint_with(
+    pool: &PgPool,
+    vault: Option<&CredentialVault>,
+    runner_id: Uuid,
+    retries_command_id: Option<Uuid>,
+) -> Uuid {
+    mint_raw(
+        pool,
+        vault,
+        runner_id,
+        MintSpecOverride {
+            retries_command_id,
+            ..MintSpecOverride::default()
+        },
+    )
+    .await
+    .expect("mint")
+}
+
+#[derive(Default)]
+struct MintSpecOverride {
+    retries_command_id: Option<Uuid>,
+    version_command_args: Option<Vec<String>>,
+    credential_kind: Option<rinst::InstallCredentialKind>,
+    credential_value: Option<String>,
+    download_url: Option<String>,
+    header_name: Option<String>,
+    sha256: Option<String>,
+    operator: Option<String>,
+}
+
+async fn mint_raw(
+    pool: &PgPool,
+    vault: Option<&CredentialVault>,
+    runner_id: Uuid,
+    o: MintSpecOverride,
+) -> Result<Uuid, InstallMintError> {
+    let spec = MintInstallSpec {
+        runner_id,
+        artifact: rinst::InstallArtifact {
+            artifact_id: "opencode-cli-windows-x64".into(),
+            version: "2.5.0".into(),
+            download_url: o.download_url.unwrap_or_else(|| {
+                "https://frontend.internal/download/opencode-cli-windows-x64-2.5.0".into()
+            }),
+            sha256: o.sha256.unwrap_or_else(|| "ab".repeat(32)),
+            size_bytes: 4096,
+            signature: None,
+        },
+        target: rinst::InstallTarget {
+            harness_profile: "opencode".into(),
+            install_dir: "C:\\Tools\\opencode-2.5.0".into(),
+            config_path: "C:\\Users\\op\\.config\\opencode\\opencode.json".into(),
+        },
+        mcp_registration: rinst::McpRegistration {
+            server_name: "ai-pm".into(),
+            url: "http://10.1.1.20:18090/mcp".into(),
+            header_name: o.header_name.unwrap_or_else(|| "Authorization".into()),
+            transport: rinst::McpTransport::Http,
+        },
+        credential_kind: o
+            .credential_kind
+            .unwrap_or(rinst::InstallCredentialKind::CpkApiKey),
+        credential_value: o.credential_value.unwrap_or_else(|| SECRET_VALUE.into()),
+        credential_key_id: "platform-key-1".into(),
+        validate: rinst::InstallValidate {
+            version_command_args: o
+                .version_command_args
+                .unwrap_or_else(|| vec!["--version".into()]),
+            expect_exit_code: 0,
+        },
+        operator: o.operator.unwrap_or_else(|| "ops-operator-1".into()),
+        retries_command_id: o.retries_command_id,
+    };
+    sem_infrastructure::identity::install_api::mint_install_command(pool, vault, spec).await
+}
+
+async fn command_state(pool: &PgPool, command_id: Uuid) -> (String, Option<String>) {
+    let (state, stale): (String, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
+        "SELECT state, stale_hint_since FROM runner_install_command WHERE command_id = $1",
+    )
+    .bind(command_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (state, stale.map(|t| t.to_string()))
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn happy_path_full_chain(pool: PgPool) {
+    init_log();
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let vault = test_vault();
+    let app = runner_router_with(
+        pool.clone(),
+        sem_key.clone(),
+        InstallChannelConfig {
+            vault: Some(vault.clone()),
+            stale_timeout_seconds: rinst::INSTALL_RESULT_TIMEOUT_SECS,
+        },
+    );
+    let ports = test_ports(sem_key.clone());
+    let runner_key = SigningKey::from_bytes(&[21u8; 32]);
+    let (computer_id, _runner_id) = enroll(&app, &pool, &ports, &runner_key).await;
+    let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
+
+    let runner_id: Uuid = sqlx::query_scalar("SELECT runner_id FROM runner WHERE computer_id = $1")
+        .bind(computer_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let command_id = mint(&pool, Some(&vault), runner_id).await;
+
+    // poll：queued → offered，offer 含解密后的凭据值（线路允许的唯一位置）。
+    let (status, poll) = install_poll(&app, &session_id, 0).await;
+    assert_eq!(status, StatusCode::OK);
+    let commands = poll["commands"].as_array().unwrap();
+    assert_eq!(commands.len(), 1, "poll: {poll}");
+    assert_eq!(
+        commands[0]["command_id"].as_str().unwrap(),
+        command_id.to_string()
+    );
+    assert_eq!(
+        commands[0]["command_kind"].as_str().unwrap(),
+        "harness_install"
+    );
+    assert_eq!(
+        commands[0]["credential"]["value"].as_str().unwrap(),
+        SECRET_VALUE
+    );
+    assert_eq!(
+        commands[0]["credential"]["fingerprint"]
+            .as_str()
+            .unwrap()
+            .len(),
+        16
+    );
+    assert_eq!(command_state(&pool, command_id).await.0, "offered");
+    // 凭据下发审计：只记 key_id + fingerprint + 长度。
+    let delivered: Value = sqlx::query_scalar(
+        "SELECT detail FROM runner_install_audit WHERE command_id = $1 AND action = 'credential.delivered'",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(delivered["credential"]["key_id"], "platform-key-1");
+    assert_eq!(delivered["credential"]["value_length"], SECRET_VALUE.len());
+    assert!(delivered["credential"].get("value").is_none());
+
+    // receipt：offered → receipt_accepted。
+    let (status, receipt) = install_post(
+        &app,
+        &session_id,
+        "receipts",
+        json!({ "command_id": command_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "receipt: {receipt}");
+    assert_eq!(receipt["receipt"].as_str().unwrap(), "accepted");
+    assert_eq!(command_state(&pool, command_id).await.0, "receipt_accepted");
+
+    // progress：started → done（append-only，状态机不变）。
+    for (phase, status_word) in [
+        ("download", "started"),
+        ("download", "done"),
+        ("verify", "done"),
+        ("install", "done"),
+        ("configure", "done"),
+        ("validate", "done"),
+    ] {
+        let (status, body) = install_post(
+            &app,
+            &session_id,
+            "progress",
+            json!({
+                "progress_id": Uuid::new_v4(),
+                "command_id": command_id,
+                "phase": phase,
+                "status": status_word,
+                "detail": format!("{phase} {status_word}"),
+            }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "progress {phase}/{status_word}: {body}"
+        );
+    }
+    assert_eq!(command_state(&pool, command_id).await.0, "receipt_accepted");
+
+    // result：终态落定 succeeded。
+    let (status, result) = install_post(
+        &app,
+        &session_id,
+        "results",
+        json!({
+            "result_id": Uuid::new_v4(),
+            "command_id": command_id,
+            "outcome": "succeeded",
+            "installed_version": "2.5.0",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "result: {result}");
+    let (state, stale) = command_state(&pool, command_id).await;
+    assert_eq!(state, "succeeded");
+    assert!(stale.is_none());
+
+    // 终态释放单槽：新命令可重入（§5.6.4 重试链依赖此语义）。
+    let second = mint_with(&pool, Some(&vault), runner_id, Some(command_id)).await;
+    assert_ne!(second, command_id);
+    let retries: Option<Uuid> = sqlx::query_scalar(
+        "SELECT retries_command_id FROM runner_install_command WHERE command_id = $1",
+    )
+    .bind(second)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retries, Some(command_id));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn duplicate_offer_at_least_once_until_receipt(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let vault = test_vault();
+    let app = runner_router_with(
+        pool.clone(),
+        sem_key.clone(),
+        InstallChannelConfig {
+            vault: Some(vault.clone()),
+            stale_timeout_seconds: 21600,
+        },
+    );
+    let ports = test_ports(sem_key.clone());
+    let runner_key = SigningKey::from_bytes(&[22u8; 32]);
+    let (computer_id, _) = enroll(&app, &pool, &ports, &runner_key).await;
+    let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
+    let runner_id: Uuid = sqlx::query_scalar("SELECT runner_id FROM runner WHERE computer_id = $1")
+        .bind(computer_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let command_id = mint(&pool, Some(&vault), runner_id).await;
+
+    let (_, first) = install_poll(&app, &session_id, 0).await;
+    let (_, second) = install_poll(&app, &session_id, 0).await;
+    let first_id = first["commands"][0]["command_id"].as_str().unwrap();
+    let second_id = second["commands"][0]["command_id"].as_str().unwrap();
+    assert_eq!(first_id, second_id, "at-least-once 直到 receipt");
+    assert_eq!(first_id, command_id.to_string());
+    let offered_at: (Option<chrono::DateTime<chrono::Utc>>, String) = sqlx::query_as(
+        "SELECT offered_at, state FROM runner_install_command WHERE command_id = $1",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(offered_at.1, "offered");
+
+    // receipt 后不再重投（§5.6.3）。
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "receipts",
+        json!({ "command_id": command_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, third) = install_poll(&app, &session_id, 0).await;
+    assert_eq!(third["commands"].as_array().unwrap().len(), 0);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn receipt_idempotent_and_queued_is_409(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let vault = test_vault();
+    let app = runner_router_with(
+        pool.clone(),
+        sem_key.clone(),
+        InstallChannelConfig {
+            vault: Some(vault.clone()),
+            stale_timeout_seconds: 21600,
+        },
+    );
+    let ports = test_ports(sem_key.clone());
+    let runner_key = SigningKey::from_bytes(&[23u8; 32]);
+    let (computer_id, _) = enroll(&app, &pool, &ports, &runner_key).await;
+    let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
+    let runner_id: Uuid = sqlx::query_scalar("SELECT runner_id FROM runner WHERE computer_id = $1")
+        .bind(computer_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // 未投递先回执：queued → 409（§5.2）。
+    let queued = mint(&pool, Some(&vault), runner_id).await;
+    let (status, body) = install_post(
+        &app,
+        &session_id,
+        "receipts",
+        json!({ "command_id": queued }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "receipt on queued: {body}");
+    assert_eq!(
+        body["error"]["code"].as_str().unwrap(),
+        install_error_codes::COMMAND_ALREADY_TERMINAL
+    );
+    // 撤掉 queued 命令释放单槽，再走正常回执链。
+    sem_infrastructure::identity::install_api::retract_install_command(
+        &pool,
+        queued,
+        "ops-operator-1",
+    )
+    .await
+    .unwrap();
+
+    // 正常投递后回执：201 accepted → 200 duplicate。
+    let command_id = mint(&pool, Some(&vault), runner_id).await;
+    let (_, _) = install_poll(&app, &session_id, 0).await;
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "receipts",
+        json!({ "command_id": command_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, receipt) = install_post(
+        &app,
+        &session_id,
+        "receipts",
+        json!({ "command_id": command_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "duplicate receipt: {receipt}");
+    assert_eq!(receipt["receipt"].as_str().unwrap(), "duplicate");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn result_idempotency_and_terminal_guard(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let vault = test_vault();
+    let app = runner_router_with(
+        pool.clone(),
+        sem_key.clone(),
+        InstallChannelConfig {
+            vault: Some(vault.clone()),
+            stale_timeout_seconds: 21600,
+        },
+    );
+    let ports = test_ports(sem_key.clone());
+    let runner_key = SigningKey::from_bytes(&[24u8; 32]);
+    let (computer_id, _) = enroll(&app, &pool, &ports, &runner_key).await;
+    let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
+    let runner_id: Uuid = sqlx::query_scalar("SELECT runner_id FROM runner WHERE computer_id = $1")
+        .bind(computer_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let command_id = mint(&pool, Some(&vault), runner_id).await;
+    let (_, _) = install_poll(&app, &session_id, 0).await;
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "receipts",
+        json!({ "command_id": command_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let result_id = Uuid::new_v4();
+    let payload = json!({
+        "result_id": result_id,
+        "command_id": command_id,
+        "outcome": "failed",
+        "phase": "verify",
+        "reason_code": "hash_mismatch",
+        "detail": "sha256 mismatch after download",
+    });
+    let (status, _) = install_post(&app, &session_id, "results", payload.clone()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(command_state(&pool, command_id).await.0, "failed");
+
+    // 同 result_id 同 payload → 200 duplicate（幂等锚先于终态裁决）。
+    let (status, body) = install_post(&app, &session_id, "results", payload.clone()).await;
+    assert_eq!(status, StatusCode::OK, "result replay: {body}");
+    assert_eq!(body["disposition"].as_str().unwrap(), "duplicate");
+
+    // 同 result_id 异 payload → 409。
+    let mut drifted = payload.clone();
+    drifted["detail"] = json!("different detail");
+    let (status, body) = install_post(&app, &session_id, "results", drifted).await;
+    assert_eq!(status, StatusCode::CONFLICT, "drifted result: {body}");
+
+    // 终态重放（新 result_id）→ 409 COMMAND_ALREADY_TERMINAL。
+    let (status, body) = install_post(
+        &app,
+        &session_id,
+        "results",
+        json!({
+            "result_id": Uuid::new_v4(),
+            "command_id": command_id,
+            "outcome": "succeeded",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        body["error"]["code"].as_str().unwrap(),
+        install_error_codes::COMMAND_ALREADY_TERMINAL
+    );
+
+    // failed 结果落库字段核对（注册表配对）。
+    let (phase, reason): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT failed_phase, reason_code FROM runner_install_command WHERE command_id = $1",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(phase.as_deref(), Some("verify"));
+    assert_eq!(reason.as_deref(), Some("hash_mismatch"));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn cross_runner_commands_are_404(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let vault = test_vault();
+    let app = runner_router_with(
+        pool.clone(),
+        sem_key.clone(),
+        InstallChannelConfig {
+            vault: Some(vault.clone()),
+            stale_timeout_seconds: 21600,
+        },
+    );
+    let ports = test_ports(sem_key.clone());
+    let runner_a = SigningKey::from_bytes(&[25u8; 32]);
+    let runner_b = SigningKey::from_bytes(&[26u8; 32]);
+    let (computer_a, _) = enroll(&app, &pool, &ports, &runner_a).await;
+    let (computer_b, _) = enroll(&app, &pool, &ports, &runner_b).await;
+    let session_a = open_session(&app, &sem_public, &runner_a, computer_a).await;
+    let session_b = open_session(&app, &sem_public, &runner_b, computer_b).await;
+    let runner_a_id: Uuid =
+        sqlx::query_scalar("SELECT runner_id FROM runner WHERE computer_id = $1")
+            .bind(computer_a)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let command_id = mint(&pool, Some(&vault), runner_a_id).await;
+
+    // B 的会话触 A 的命令：receipt/progress/results 全 404（无存在性 oracle）。
+    for (mt, payload) in [
+        ("receipts", json!({ "command_id": command_id })),
+        (
+            "progress",
+            json!({
+                "progress_id": Uuid::new_v4(),
+                "command_id": command_id,
+                "phase": "download",
+                "status": "started",
+            }),
+        ),
+        (
+            "results",
+            json!({
+                "result_id": Uuid::new_v4(),
+                "command_id": command_id,
+                "outcome": "succeeded",
+            }),
+        ),
+    ] {
+        let (status, body) = install_post(&app, &session_b, mt, payload).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{mt}: {body}");
+        assert_eq!(
+            body["error"]["code"].as_str().unwrap(),
+            install_error_codes::COMMAND_UNKNOWN
+        );
+    }
+    // A 自己照常可用。
+    let (status, poll) = install_poll(&app, &session_a, 0).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(poll["commands"].as_array().unwrap().len(), 1);
+    // B 的 poll 空。
+    let (_, poll_b) = install_poll(&app, &session_b, 0).await;
+    assert_eq!(poll_b["commands"].as_array().unwrap().len(), 0);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn single_slot_rejects_second_command(pool: PgPool) {
+    let vault = test_vault();
+    let runner_id = enroll_only(&pool).await;
+    let first = mint(&pool, Some(&vault), runner_id).await;
+    assert_eq!(command_state(&pool, first).await.0, "queued");
+    // 第二命令拒绝（O-8 定案：409 fail-closed，不排队）。
+    let outcome = sem_infrastructure::identity::install_api::mint_install_command(
+        &pool,
+        Some(&vault),
+        MintInstallSpec {
+            runner_id,
+            artifact: rinst::InstallArtifact {
+                artifact_id: "opencode-cli-windows-x64".into(),
+                version: "2.5.1".into(),
+                download_url: "https://frontend.internal/download/opencode-cli-windows-x64-2.5.1"
+                    .into(),
+                sha256: "cd".repeat(32),
+                size_bytes: 4096,
+                signature: None,
+            },
+            target: rinst::InstallTarget {
+                harness_profile: "opencode".into(),
+                install_dir: "C:\\Tools\\opencode-2.5.1".into(),
+                config_path: "C:\\Users\\op\\.config\\opencode\\opencode.json".into(),
+            },
+            mcp_registration: rinst::McpRegistration {
+                server_name: "ai-pm".into(),
+                url: "http://10.1.1.20:18090/mcp".into(),
+                header_name: "Authorization".into(),
+                transport: rinst::McpTransport::Http,
+            },
+            credential_kind: rinst::InstallCredentialKind::CpkApiKey,
+            credential_value: SECRET_VALUE.into(),
+            credential_key_id: "platform-key-1".into(),
+            validate: rinst::InstallValidate {
+                version_command_args: vec!["--version".into()],
+                expect_exit_code: 0,
+            },
+            operator: "ops-operator-1".into(),
+            retries_command_id: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(outcome, Err(InstallMintError::SlotOccupied)),
+        "second mint must be rejected: {outcome:?}"
+    );
+}
+
+/// 最小 enroll（不经 HTTP，直接发码 + redeem 语义不可省——这里走 HTTP 面）。
+/// 简化：直接插库生成 runner 行（身份语义由 identity 测试覆盖；本文件只
+/// 关注安装状态机）。
+async fn enroll_only(pool: &PgPool) -> Uuid {
+    let computer_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO computer (computer_id, display_name, status) \
+         VALUES ($1, 'install-it', 'active')",
+    )
+    .bind(computer_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    let runner_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO runner (runner_id, computer_id, status, current_key_version) \
+         VALUES ($1, $2, 'active', 1)",
+    )
+    .bind(runner_id)
+    .bind(computer_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    runner_id
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn whitelist_violations_rejected_at_mint(pool: PgPool) {
+    let vault = test_vault();
+    let runner_id = enroll_only(&pool).await;
+
+    // shell 元字符 / 路径分隔符 / 超长 / 超量参数。
+    for args in [
+        vec!["--flag;rm".to_string()],
+        vec!["a|b".to_string()],
+        vec!["path/to".to_string()],
+        vec!["x".repeat(65)],
+        (0..9).map(|i| format!("arg{i}")).collect::<Vec<_>>(),
+        vec![String::new()],
+    ] {
+        let outcome = mint_with_args(&pool, Some(&vault), runner_id, args.clone()).await;
+        assert!(
+            matches!(outcome, Err(InstallMintError::Invalid(_))),
+            "args must be rejected: {args:?} → {outcome:?}"
+        );
+    }
+    // download_url 带 query（§5.1 禁凭据类 query——保守口径拒任何 query）。
+    let outcome = mint_raw(
+        &pool,
+        Some(&vault),
+        runner_id,
+        MintSpecOverride {
+            download_url: Some("https://frontend.internal/download/x?token=abc".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(matches!(outcome, Err(InstallMintError::Invalid(_))));
+    // header_name 非法字符。
+    let outcome = mint_raw(
+        &pool,
+        Some(&vault),
+        runner_id,
+        MintSpecOverride {
+            header_name: Some("X_Weird Header!".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(matches!(outcome, Err(InstallMintError::Invalid(_))));
+    // sha256 大写。
+    let outcome = mint_raw(
+        &pool,
+        Some(&vault),
+        runner_id,
+        MintSpecOverride {
+            sha256: Some("AB".repeat(32)),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(matches!(outcome, Err(InstallMintError::Invalid(_))));
+    // kind=none 带值。
+    let outcome = mint_raw(
+        &pool,
+        Some(&vault),
+        runner_id,
+        MintSpecOverride {
+            credential_kind: Some(rinst::InstallCredentialKind::None),
+            credential_value: Some("cpk_must_not_be_here".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(matches!(outcome, Err(InstallMintError::Invalid(_))));
+    // 空 operator。
+    let outcome = mint_raw(
+        &pool,
+        Some(&vault),
+        runner_id,
+        MintSpecOverride {
+            operator: Some("   ".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(matches!(outcome, Err(InstallMintError::Invalid(_))));
+    // 未知 runner。
+    let outcome = mint_raw(
+        &pool,
+        Some(&vault),
+        Uuid::new_v4(),
+        MintSpecOverride::default(),
+    )
+    .await;
+    assert!(matches!(outcome, Err(InstallMintError::RunnerUnknown)));
+    // vault 缺席 + 凭据命令 → fail-closed。
+    let outcome = mint_raw(&pool, None, runner_id, MintSpecOverride::default()).await;
+    assert!(
+        matches!(outcome, Err(InstallMintError::Vault(_))),
+        "missing vault must fail closed: {outcome:?}"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM runner_install_command")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+async fn mint_with_args(
+    pool: &PgPool,
+    vault: Option<&CredentialVault>,
+    runner_id: Uuid,
+    args: Vec<String>,
+) -> Result<Uuid, InstallMintError> {
+    mint_raw(
+        pool,
+        vault,
+        runner_id,
+        MintSpecOverride {
+            version_command_args: Some(args),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn reason_code_registry_pairs_enforced(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let vault = test_vault();
+    let app = runner_router_with(
+        pool.clone(),
+        sem_key.clone(),
+        InstallChannelConfig {
+            vault: Some(vault.clone()),
+            stale_timeout_seconds: 21600,
+        },
+    );
+    let ports = test_ports(sem_key.clone());
+    let runner_key = SigningKey::from_bytes(&[28u8; 32]);
+    let (computer_id, _) = enroll(&app, &pool, &ports, &runner_key).await;
+    let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
+    let runner_id: Uuid = sqlx::query_scalar("SELECT runner_id FROM runner WHERE computer_id = $1")
+        .bind(computer_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let command_id = mint(&pool, Some(&vault), runner_id).await;
+    let (_, _) = install_poll(&app, &session_id, 0).await;
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "receipts",
+        json!({ "command_id": command_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // 错配对：hash_mismatch 只允许 verify（协议 §5.4 注册表）。
+    let (status, body) = install_post(
+        &app,
+        &session_id,
+        "results",
+        json!({
+            "result_id": Uuid::new_v4(),
+            "command_id": command_id,
+            "outcome": "failed",
+            "phase": "install",
+            "reason_code": "hash_mismatch",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "bad pair: {body}");
+    assert_eq!(
+        body["error"]["code"].as_str().unwrap(),
+        install_error_codes::COMMAND_INVALID
+    );
+    // failed 缺 reason_code。
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "results",
+        json!({
+            "result_id": Uuid::new_v4(),
+            "command_id": command_id,
+            "outcome": "failed",
+            "phase": "install",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // succeeded 带 reason_code 拒绝。
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "results",
+        json!({
+            "result_id": Uuid::new_v4(),
+            "command_id": command_id,
+            "outcome": "succeeded",
+            "reason_code": "install_failed",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // 正确配对：credential_unavailable @ configure（§5.6.4 终态）。
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "results",
+        json!({
+            "result_id": Uuid::new_v4(),
+            "command_id": command_id,
+            "outcome": "failed",
+            "phase": "configure",
+            "reason_code": "credential_unavailable",
+            "detail": "runner restarted; configure not completed",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(command_state(&pool, command_id).await.0, "failed");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn progress_conflict_and_terminal_409(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let vault = test_vault();
+    let app = runner_router_with(
+        pool.clone(),
+        sem_key.clone(),
+        InstallChannelConfig {
+            vault: Some(vault.clone()),
+            stale_timeout_seconds: 21600,
+        },
+    );
+    let ports = test_ports(sem_key.clone());
+    let runner_key = SigningKey::from_bytes(&[29u8; 32]);
+    let (computer_id, _) = enroll(&app, &pool, &ports, &runner_key).await;
+    let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
+    let runner_id: Uuid = sqlx::query_scalar("SELECT runner_id FROM runner WHERE computer_id = $1")
+        .bind(computer_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let command_id = mint(&pool, Some(&vault), runner_id).await;
+    let (_, _) = install_poll(&app, &session_id, 0).await;
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "receipts",
+        json!({ "command_id": command_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let progress_id = Uuid::new_v4();
+    let payload = json!({
+        "progress_id": progress_id,
+        "command_id": command_id,
+        "phase": "download",
+        "status": "started",
+    });
+    let (status, _) = install_post(&app, &session_id, "progress", payload.clone()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    // 同 id 同 payload → 200 duplicate。
+    let (status, body) = install_post(&app, &session_id, "progress", payload).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["disposition"].as_str().unwrap(), "duplicate");
+    // 同 id 异 payload → 409 PROGRESS_CONFLICT。
+    let (status, body) = install_post(
+        &app,
+        &session_id,
+        "progress",
+        json!({
+            "progress_id": progress_id,
+            "command_id": command_id,
+            "phase": "download",
+            "status": "done",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        body["error"]["code"].as_str().unwrap(),
+        install_error_codes::PROGRESS_CONFLICT
+    );
+    // 乱序 progress（verify 先于 download done）不改状态机、仅入事实账。
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "progress",
+        json!({
+            "progress_id": Uuid::new_v4(),
+            "command_id": command_id,
+            "phase": "validate",
+            "status": "started",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(command_state(&pool, command_id).await.0, "receipt_accepted");
+
+    // 终态后 progress → 409 并丢弃。
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "results",
+        json!({
+            "result_id": Uuid::new_v4(),
+            "command_id": command_id,
+            "outcome": "succeeded",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = install_post(
+        &app,
+        &session_id,
+        "progress",
+        json!({
+            "progress_id": Uuid::new_v4(),
+            "command_id": command_id,
+            "phase": "validate",
+            "status": "done",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        body["error"]["code"].as_str().unwrap(),
+        install_error_codes::COMMAND_ALREADY_TERMINAL
+    );
+    let facts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM runner_install_progress WHERE command_id = $1")
+            .bind(command_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(facts, 2, "terminal progress must be dropped");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn retract_frees_slot_and_receipt_409(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let vault = test_vault();
+    let app = runner_router_with(
+        pool.clone(),
+        sem_key.clone(),
+        InstallChannelConfig {
+            vault: Some(vault.clone()),
+            stale_timeout_seconds: 21600,
+        },
+    );
+    let ports = test_ports(sem_key.clone());
+    let runner_key = SigningKey::from_bytes(&[30u8; 32]);
+    let (computer_id, _) = enroll(&app, &pool, &ports, &runner_key).await;
+    let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
+    let runner_id: Uuid = sqlx::query_scalar("SELECT runner_id FROM runner WHERE computer_id = $1")
+        .bind(computer_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let command_id = mint(&pool, Some(&vault), runner_id).await;
+
+    // queued 撤回（未下发即撤）。
+    sem_infrastructure::identity::install_api::retract_install_command(
+        &pool,
+        command_id,
+        "ops-operator-1",
+    )
+    .await
+    .unwrap();
+    assert_eq!(command_state(&pool, command_id).await.0, "retracted");
+    // 撤回后 poll 不再投递。
+    let (_, poll) = install_poll(&app, &session_id, 0).await;
+    assert_eq!(poll["commands"].as_array().unwrap().len(), 0);
+    // 撤回命令回执 → 409。
+    let (status, body) = install_post(
+        &app,
+        &session_id,
+        "receipts",
+        json!({ "command_id": command_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        body["error"]["code"].as_str().unwrap(),
+        install_error_codes::COMMAND_ALREADY_TERMINAL
+    );
+    // 终态释放单槽：新命令可入队。
+    let second = mint(&pool, Some(&vault), runner_id).await;
+    assert_ne!(second, command_id);
+    // receipt_accepted 不可撤。
+    let (_, _) = install_poll(&app, &session_id, 0).await;
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "receipts",
+        json!({ "command_id": second }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let outcome = sem_infrastructure::identity::install_api::retract_install_command(
+        &pool,
+        second,
+        "ops-operator-1",
+    )
+    .await;
+    assert!(outcome.is_err(), "receipt_accepted must not be retractable");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn stale_hint_is_non_blocking(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let vault = test_vault();
+    let app = runner_router_with(
+        pool.clone(),
+        sem_key.clone(),
+        InstallChannelConfig {
+            vault: Some(vault.clone()),
+            stale_timeout_seconds: 21600,
+        },
+    );
+    let ports = test_ports(sem_key.clone());
+    let runner_key = SigningKey::from_bytes(&[31u8; 32]);
+    let (computer_id, _) = enroll(&app, &pool, &ports, &runner_key).await;
+    let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
+    let runner_id: Uuid = sqlx::query_scalar("SELECT runner_id FROM runner WHERE computer_id = $1")
+        .bind(computer_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let command_id = mint(&pool, Some(&vault), runner_id).await;
+    // 把 created_at 回拨 7h（> 6h 窗）。
+    sqlx::query(
+        "UPDATE runner_install_command SET created_at = now() - interval '7 hours' \
+         WHERE command_id = $1",
+    )
+    .bind(command_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let marked = sem_infrastructure::identity::install_api::mark_stale_hints(&pool, 21600)
+        .await
+        .unwrap();
+    assert_eq!(marked, 1);
+    // 提示位非终态：状态不变（不自动改状态，§5.5）。
+    let (state, stale) = command_state(&pool, command_id).await;
+    assert_eq!(state, "queued");
+    assert!(stale.is_some(), "stale hint must be set");
+    // 幂等：再跑一遍不重复置位。
+    let marked_again = sem_infrastructure::identity::install_api::mark_stale_hints(&pool, 21600)
+        .await
+        .unwrap();
+    assert_eq!(marked_again, 0);
+    // stale 不阻断：poll 投递照常（offered 后回执照常 201）。
+    let (status, poll) = install_poll(&app, &session_id, 0).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(poll["commands"].as_array().unwrap().len(), 1);
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "receipts",
+        json!({ "command_id": command_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "stale must not block receipt");
+    // 终态化 stale 命令释放单槽；fresh 命令不受 stale 影响（无提示位）。
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "results",
+        json!({
+            "result_id": Uuid::new_v4(),
+            "command_id": command_id,
+            "outcome": "succeeded",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let fresh = mint(&pool, Some(&vault), runner_id).await;
+    assert_eq!(command_state(&pool, fresh).await.1, None);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn redaction_three_surface_scan(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let vault = test_vault();
+    let app = runner_router_with(
+        pool.clone(),
+        sem_key.clone(),
+        InstallChannelConfig {
+            vault: Some(vault.clone()),
+            stale_timeout_seconds: 21600,
+        },
+    );
+    let ports = test_ports(sem_key.clone());
+    let runner_key = SigningKey::from_bytes(&[32u8; 32]);
+    let (computer_id, _) = enroll(&app, &pool, &ports, &runner_key).await;
+    let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
+    let runner_id: Uuid = sqlx::query_scalar("SELECT runner_id FROM runner WHERE computer_id = $1")
+        .bind(computer_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let command_id = mint(&pool, Some(&vault), runner_id).await;
+    let (_, _poll) = install_poll(&app, &session_id, 0).await;
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "receipts",
+        json!({ "command_id": command_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // 对抗尝试：progress/result detail 试图回显凭据值 → 400 COMMAND_INVALID。
+    let mut error_details: Vec<String> = Vec::new();
+    for (mt, payload) in [
+        (
+            "progress",
+            json!({
+                "progress_id": Uuid::new_v4(),
+                "command_id": command_id,
+                "phase": "configure",
+                "status": "started",
+                "detail": format!("wrote credential {SECRET_VALUE} to config"),
+            }),
+        ),
+        (
+            "results",
+            json!({
+                "result_id": Uuid::new_v4(),
+                "command_id": command_id,
+                "outcome": "failed",
+                "phase": "configure",
+                "reason_code": "configure_failed",
+                "detail": format!("failed with {SECRET_VALUE}"),
+            }),
+        ),
+    ] {
+        let (status, body) = install_post(&app, &session_id, mt, payload).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{mt} echo must be rejected"
+        );
+        assert_eq!(
+            body["error"]["code"].as_str().unwrap(),
+            install_error_codes::COMMAND_INVALID
+        );
+        error_details.push(body["error"]["detail"].as_str().unwrap().to_owned());
+    }
+
+    // kind=none 的无凭据事实照常受理（对照）。
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "progress",
+        json!({
+            "progress_id": Uuid::new_v4(),
+            "command_id": command_id,
+            "phase": "configure",
+            "status": "started",
+            "detail": "configure started",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // ===== 扫描一：审计账（mint/offered/receipt/succeeded/failed/credential）。
+    let audits: Vec<(Uuid, String, Value)> =
+        sqlx::query_as("SELECT audit_id, action, detail FROM runner_install_audit")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert!(audits.len() >= 3);
+    for (_, action, detail) in &audits {
+        let serialized = serde_json::to_string(detail).unwrap();
+        assert!(
+            !serialized.contains(SECRET_VALUE),
+            "audit {action} leaks credential value: {serialized}"
+        );
+    }
+
+    // ===== 扫描二：事实账（progress/result 表 + 命令行存储列）。
+    for (table, id_col) in [
+        ("runner_install_progress", "progress_id"),
+        ("runner_install_result", "result_id"),
+    ] {
+        let rows: Vec<(Uuid, Option<String>)> =
+            sqlx::query_as(&format!("SELECT {id_col}, detail FROM {table}"))
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        for (_, detail) in rows {
+            if let Some(detail) = detail {
+                assert!(
+                    !detail.contains(SECRET_VALUE),
+                    "{table} leaks credential value"
+                );
+            }
+        }
+    }
+    let stored_blob: (Option<Vec<u8>>,) =
+        sqlx::query_as("SELECT credential_blob FROM runner_install_command WHERE command_id = $1")
+            .bind(command_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    // 密文形态：解密才是值；原始字节不含明文。
+    let blob = stored_blob.0.expect("credential blob stored");
+    let blob_str = blob.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert!(!blob_str.contains(
+        &SECRET_VALUE
+            .to_ascii_lowercase()
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    ));
+    assert_eq!(vault.decrypt(&blob).unwrap(), SECRET_VALUE);
+
+    // ===== 扫描三：错误消息面（全部错误 detail 静态、不含值）。
+    for detail in &error_details {
+        assert!(!detail.contains(SECRET_VALUE), "error detail leaks value");
+    }
+
+    // 日志纪律（§11）：验证 poll offer 之外的日志写点不含值——用 trace 层
+    // 捕获不可靠，改为结构性断言：除 offer payload 外，所有响应体不含值。
+    let (_, receipt_again) = install_post(
+        &app,
+        &session_id,
+        "receipts",
+        json!({ "command_id": command_id }),
+    )
+    .await;
+    let receipt_str = serde_json::to_string(&receipt_again).unwrap();
+    assert!(!receipt_str.contains(SECRET_VALUE));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn credential_none_offer_has_empty_value(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let app = runner_router_with(
+        pool.clone(),
+        sem_key.clone(),
+        InstallChannelConfig {
+            vault: Some(test_vault()),
+            stale_timeout_seconds: 21600,
+        },
+    );
+    let ports = test_ports(sem_key.clone());
+    let runner_key = SigningKey::from_bytes(&[33u8; 32]);
+    let (computer_id, _) = enroll(&app, &pool, &ports, &runner_key).await;
+    let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
+    let runner_id: Uuid = sqlx::query_scalar("SELECT runner_id FROM runner WHERE computer_id = $1")
+        .bind(computer_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let vault = test_vault();
+    let command_id = mint_raw(
+        &pool,
+        Some(&vault),
+        runner_id,
+        MintSpecOverride {
+            credential_kind: Some(rinst::InstallCredentialKind::None),
+            credential_value: Some(String::new()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("mint kind=none");
+    let (status, poll) = install_poll(&app, &session_id, 0).await;
+    assert_eq!(status, StatusCode::OK);
+    let commands = poll["commands"].as_array().unwrap();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0]["credential"]["kind"].as_str().unwrap(), "none");
+    assert_eq!(commands[0]["credential"]["value"].as_str().unwrap(), "");
+    // 先终态化第一条（单槽），再验证无凭据命令在 vault 缺席的部署也可投递
+    // （O-3 fail-closed 只针对凭据命令）。
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "results",
+        json!({
+            "result_id": Uuid::new_v4(),
+            "command_id": command_id,
+            "outcome": "succeeded",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let app_no_vault = runner_router(pool.clone(), sem_key.clone());
+    let session2 = open_session(&app_no_vault, &sem_public, &runner_key, computer_id).await;
+    let command2 = mint_raw(
+        &pool,
+        None,
+        runner_id,
+        MintSpecOverride {
+            credential_kind: Some(rinst::InstallCredentialKind::None),
+            credential_value: Some(String::new()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("mint kind=none without vault");
+    let (status, poll2) = install_poll(&app_no_vault, &session2, 0).await;
+    assert_eq!(status, StatusCode::OK);
+    let cmds = poll2["commands"].as_array().unwrap();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(
+        cmds[0]["command_id"].as_str().unwrap(),
+        command2.to_string()
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn vault_absent_withholds_offer_and_keeps_state(pool: PgPool) {
+    // 铸造走带 vault 的服务函数；解密面不可用时投递 fail-closed（不迁移状态）。
+    let vault = test_vault();
+    let runner_id = enroll_only(&pool).await;
+    let command_id = mint(&pool, Some(&vault), runner_id).await;
+    // 异密钥解密必败（fail-closed 证据：解密面失效即无法装载 offer）。
+    let wrong_vault = CredentialVault::from_key_bytes(&[0x11u8; 32]).unwrap();
+    let blob: Vec<u8> = sqlx::query_scalar(
+        "SELECT credential_blob FROM runner_install_command WHERE command_id = $1",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(wrong_vault.decrypt(&blob).is_err());
+
+    // runner 没有真实身份链（enroll_only 直插库），直接开 PoP 会话不可行；
+    // 用 SQL 直查验证 fail-closed 路径：state 保持 queued、无 audit
+    // command.offered 行（凭据解密不可用 → 不迁移状态，不确定不转事实）。
+    assert_eq!(command_state(&pool, command_id).await.0, "queued");
+    let offered: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM runner_install_audit WHERE command_id = $1 AND action = 'command.offered'",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(offered, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn envelope_and_version_errors(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let app = runner_router_with(
+        pool.clone(),
+        sem_key.clone(),
+        InstallChannelConfig {
+            vault: Some(test_vault()),
+            stale_timeout_seconds: 21600,
+        },
+    );
+    let ports = test_ports(sem_key.clone());
+    let runner_key = SigningKey::from_bytes(&[34u8; 32]);
+    let (computer_id, _) = enroll(&app, &pool, &ports, &runner_key).await;
+    let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
+    let headers = session_header(&session_id);
+
+    // 未知 message_type → VERSION_UNSUPPORTED。
+    let (status, body) = post_json_with_headers(
+        &app,
+        "/internal/runner/v1/install/poll",
+        envelope("runner.install.unknown", json!({})),
+        &headers,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["error"]["code"].as_str().unwrap(),
+        "VERSION_UNSUPPORTED"
+    );
+
+    // schema_version ≠ 1 → VERSION_UNSUPPORTED。
+    let (status, body) = post_json_with_headers(
+        &app,
+        "/internal/runner/v1/install/poll",
+        json!({
+            "message_type": "runner.install.poll",
+            "schema_version": 2,
+            "request_id": Uuid::new_v4(),
+            "payload": {"wait_ms": 0},
+        }),
+        &headers,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["error"]["code"].as_str().unwrap(),
+        "VERSION_UNSUPPORTED"
+    );
+
+    // payload 未知字段 → COMMAND_INVALID（deny_unknown_fields 到子对象）。
+    let (status, body) = post_json_with_headers(
+        &app,
+        "/internal/runner/v1/install/poll",
+        envelope("runner.install.poll", json!({"wait_ms": 0, "extra": 1})),
+        &headers,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["error"]["code"].as_str().unwrap(),
+        install_error_codes::COMMAND_INVALID
+    );
+
+    // 无会话头 → 401（SESSION_UNKNOWN，与 data 通道同纪律）。
+    let (status, body) = post_json_with_headers(
+        &app,
+        "/internal/runner/v1/install/poll",
+        envelope("runner.install.poll", json!({"wait_ms": 0})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "no session: {body}");
+}

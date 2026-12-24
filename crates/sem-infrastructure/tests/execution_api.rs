@@ -891,6 +891,7 @@ async fn claim_binds_execution_and_release_fencing_reaches_runner(pool: PgPool) 
             ports: std::sync::Arc::new(ports),
             pool: pool.clone(),
             dispatch: Default::default(),
+            install: Default::default(),
         };
         sem_infrastructure::identity::router(std::sync::Arc::new(state))
     };
@@ -1261,6 +1262,7 @@ async fn release_blocks_on_claim_execution_lock_not_delivery(pool: PgPool) {
             ports: std::sync::Arc::new(ports),
             pool: pool.clone(),
             dispatch: Default::default(),
+            install: Default::default(),
         };
         sem_infrastructure::identity::router(std::sync::Arc::new(state))
     };
@@ -1558,6 +1560,7 @@ async fn spawn_real_runner_fixture(
         ports: std::sync::Arc::new(ports),
         pool: pool.clone(),
         dispatch: Default::default(),
+        install: Default::default(),
     };
     let runner_app = sem_infrastructure::identity::router(std::sync::Arc::new(state));
 

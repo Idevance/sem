@@ -74,6 +74,7 @@ async fn spawn_servers(pool: PgPool, service_key: Arc<ServiceIdentityKey>) -> (S
         ports: Arc::new(ports),
         pool,
         dispatch: Default::default(),
+        install: Default::default(),
     };
     let runner_router = sem_infrastructure::identity::router(Arc::new(runner_state));
     tokio::spawn(async move { axum::serve(runner_listener, runner_router).await });

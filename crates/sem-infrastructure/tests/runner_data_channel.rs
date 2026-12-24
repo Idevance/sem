@@ -64,6 +64,7 @@ fn runner_router(pool: PgPool, service_key: Arc<ServiceIdentityKey>) -> axum::Ro
         ports: Arc::new(test_ports(service_key)),
         pool,
         dispatch: Default::default(),
+        install: Default::default(),
     };
     sem_infrastructure::identity::router(Arc::new(state))
 }

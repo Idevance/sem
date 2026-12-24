@@ -1,0 +1,377 @@
+openapi: 3.1.0
+info:
+  title: SEM Runner Install Channel V1 (Approved 0.1.0 — TBD-S1)
+  version: 1.0.0
+  description: >
+    Four endpoints of IVP-SEM-RUNNER-INSTALL-001 (Approved 0.1.0, 2026-12-24):
+    poll / receipts / progress / results on top of the Runner identity and
+    data-channel session model. No new credential system; the data-channel
+    session header is required on all four endpoints. Transport risk identical
+    to IVP-SEM-RUNNER-DATA-001 section 2 (internal-http plaintext before
+    trusted TLS ingress; owned by the separate TLS gate, design O-9).
+    TB-013 discipline: credential.value appears ONLY in the offer payload
+    (InstallCredential.value); it MUST NOT appear in logs, audit, ops read
+    surface, error messages, progress/result echoes, or the Runner local
+    journal (journal stores the redacted view: kind/key_id/fingerprint/
+    value_length only).
+servers:
+  - url: /internal/runner/v1
+paths:
+  /install/poll:
+    post:
+      summary: Long-poll install command offers (at most one; queued→offered claim)
+      parameters:
+        - $ref: '#/components/parameters/SessionHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InstallPollRequest'
+      responses:
+        '200':
+          description: commands array (empty when idle; at-least-once until receipt)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstallPollResult'
+        '400':
+          $ref: '#/components/responses/ProtocolError'
+        '401':
+          $ref: '#/components/responses/ProtocolError'
+        '403':
+          $ref: '#/components/responses/ProtocolError'
+        '410':
+          $ref: '#/components/responses/ProtocolError'
+        '500':
+          $ref: '#/components/responses/ProtocolError'
+  /install/receipts:
+    post:
+      summary: Durable receipt (offered→receipt_accepted; 200 duplicate on replay)
+      parameters:
+        - $ref: '#/components/parameters/SessionHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InstallReceiptRequest'
+      responses:
+        '201':
+          description: receipt accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstallReceiptResult'
+        '200':
+          description: duplicate replay
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstallReceiptResult'
+        '400':
+          $ref: '#/components/responses/ProtocolError'
+        '404':
+          $ref: '#/components/responses/ProtocolError'
+        '409':
+          $ref: '#/components/responses/ProtocolError'
+  /install/progress:
+    post:
+      summary: Append-only phase progress fact (idempotent by progress_id + payload hash)
+      parameters:
+        - $ref: '#/components/parameters/SessionHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InstallProgressRequest'
+      responses:
+        '201':
+          description: fact accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstallProgressResult'
+        '200':
+          description: duplicate replay (same id + same payload)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstallProgressResult'
+        '400':
+          $ref: '#/components/responses/ProtocolError'
+        '404':
+          $ref: '#/components/responses/ProtocolError'
+        '409':
+          $ref: '#/components/responses/ProtocolError'
+  /install/results:
+    post:
+      summary: Terminal result (succeeded/failed; retry chain via new commands)
+      parameters:
+        - $ref: '#/components/parameters/SessionHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InstallResultRequest'
+      responses:
+        '201':
+          description: terminal state committed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstallResultResponse'
+        '200':
+          description: duplicate replay (same result_id + same payload)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstallResultResponse'
+        '400':
+          $ref: '#/components/responses/ProtocolError'
+        '404':
+          $ref: '#/components/responses/ProtocolError'
+        '409':
+          $ref: '#/components/responses/ProtocolError'
+components:
+  parameters:
+    SessionHeader:
+      name: x-sem-runner-session
+      in: header
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: Data-channel session (same binding as IVP-SEM-RUNNER-DATA-001).
+  responses:
+    ProtocolError:
+      description: Protocol error envelope (same shape as the identity channel)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ProtocolErrorEnvelope'
+  schemas:
+    ProtocolError:
+      type: object
+      required: [code, class, retryable, detail]
+      properties:
+        code:
+          type: string
+          enum: [COMMAND_INVALID, VERSION_UNSUPPORTED, SESSION_UNKNOWN,
+                 SESSION_REVOKED, COMMAND_UNKNOWN, COMMAND_ALREADY_TERMINAL,
+                 PROGRESS_CONFLICT, SESSION_EXPIRED, INTERNAL_STORAGE_FAILED]
+        class: { type: string, enum: [protocol, transport] }
+        retryable: { type: boolean }
+        detail: { type: string, maxLength: 512 }
+    ProtocolErrorEnvelope:
+      type: object
+      properties:
+        message_id: { type: [string, 'null'], format: uuid }
+        in_reply_to: { type: [string, 'null'], format: uuid }
+        error: { $ref: '#/components/schemas/ProtocolError' }
+    InstallPollRequest:
+      type: object
+      description: Envelope {message_type: "runner.install.poll", schema_version: 1, request_id, payload}
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type: { const: runner.install.poll }
+        schema_version: { const: 1 }
+        request_id: { type: string, format: uuid }
+        payload:
+          type: object
+          required: [wait_ms]
+          properties:
+            wait_ms: { type: integer, minimum: 0, maximum: 30000 }
+      additionalProperties: false
+    InstallPollResult:
+      type: object
+      required: [commands]
+      properties:
+        commands:
+          type: array
+          maxItems: 1
+          items: { $ref: '#/components/schemas/InstallOffer' }
+      additionalProperties: false
+    InstallOffer:
+      type: object
+      description: Full install command (protocol §5.1 field closure; no open execution fields)
+      required: [command_id, command_kind, artifact, target, mcp_registration,
+                 credential, validate, created_at]
+      properties:
+        command_id: { type: string, format: uuid }
+        command_kind:
+          type: string
+          enum: [harness_install]
+          description: 0.1.0 defines harness_install only (runner_update reserved, undefined here).
+        artifact: { $ref: '#/components/schemas/InstallArtifact' }
+        target: { $ref: '#/components/schemas/InstallTarget' }
+        mcp_registration: { $ref: '#/components/schemas/McpRegistration' }
+        credential: { $ref: '#/components/schemas/InstallCredential' }
+        validate: { $ref: '#/components/schemas/InstallValidate' }
+        created_at: { type: string, format: date-time }
+        retries_command_id: { type: string, format: uuid }
+      additionalProperties: false
+    InstallArtifact:
+      type: object
+      required: [artifact_id, version, download_url, sha256, size_bytes]
+      properties:
+        artifact_id: { type: string, minLength: 1, maxLength: 128 }
+        version: { type: string, minLength: 1, maxLength: 128 }
+        download_url:
+          type: string
+          format: uri
+          description: http/https without query or fragment (no credential-bearing query params)
+        sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        size_bytes: { type: integer, minimum: 1 }
+        signature: { type: string }
+      additionalProperties: false
+    InstallTarget:
+      type: object
+      description: Root-directory guard enforced on the Runner before any write.
+      required: [harness_profile, install_dir, config_path]
+      properties:
+        harness_profile: { type: string, minLength: 1, maxLength: 128 }
+        install_dir: { type: string, minLength: 1 }
+        config_path: { type: string, minLength: 1 }
+      additionalProperties: false
+    McpRegistration:
+      type: object
+      required: [server_name, url, header_name, transport]
+      properties:
+        server_name: { type: string, minLength: 1, maxLength: 128 }
+        url: { type: string, format: uri }
+        header_name:
+          type: string
+          pattern: '^[A-Za-z0-9-]{1,64}$'
+        transport: { type: string, enum: [http, sse] }
+      additionalProperties: false
+    InstallCredential:
+      type: object
+      description: >
+        credential.value is the ONLY wire location of the secret (OC-5 approved
+        deviation). Never log it; never echo it; journal the redacted view only.
+      required: [kind, value, key_id, fingerprint]
+      properties:
+        kind: { type: string, enum: [cpk_api_key, none] }
+        value:
+          type: string
+          maxLength: 8192
+          description: Empty string when kind=none.
+        key_id: { type: string, maxLength: 128 }
+        fingerprint:
+          type: string
+          description: sha256 first 16 lowercase hex chars; empty when kind=none.
+      additionalProperties: false
+    InstallCredentialRedacted:
+      type: object
+      description: Redacted journal/audit view (protocol §5.6.1) — never carries the value.
+      required: [kind, value_length]
+      properties:
+        kind: { type: string, enum: [cpk_api_key, none] }
+        key_id: { type: string }
+        fingerprint: { type: string }
+        value_length: { type: integer, minimum: 0 }
+      additionalProperties: false
+    InstallValidate:
+      type: object
+      description: >
+        Fielded whitelist, no shell semantics: args go to the primary executable
+        resolved Runner-locally from artifact_id + harness_profile (argv direct,
+        no shell, no interpreter, no PATH lookup).
+      required: [version_command_args, expect_exit_code]
+      properties:
+        version_command_args:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            pattern: '^[A-Za-z0-9_.-]{1,64}$'
+        expect_exit_code: { type: integer, minimum: 0 }
+      additionalProperties: false
+    InstallReceiptRequest:
+      type: object
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type: { const: runner.install.receipt }
+        schema_version: { const: 1 }
+        request_id: { type: string, format: uuid }
+        payload:
+          type: object
+          required: [command_id]
+          properties:
+            command_id: { type: string, format: uuid }
+          additionalProperties: false
+      additionalProperties: false
+    InstallReceiptResult:
+      type: object
+      required: [command_id, receipt]
+      properties:
+        command_id: { type: string, format: uuid }
+        receipt: { type: string, enum: [accepted, duplicate] }
+      additionalProperties: false
+    InstallProgressRequest:
+      type: object
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type: { const: runner.install.progress }
+        schema_version: { const: 1 }
+        request_id: { type: string, format: uuid }
+        payload:
+          type: object
+          required: [progress_id, command_id, phase, status]
+          properties:
+            progress_id: { type: string, format: uuid }
+            command_id: { type: string, format: uuid }
+            phase: { type: string, enum: [download, verify, install, configure, validate] }
+            status: { type: string, enum: [started, done, skipped] }
+            detail:
+              type: string
+              maxLength: 256
+              description: Must not contain credential values, config file contents, or download response bodies.
+          additionalProperties: false
+      additionalProperties: false
+    InstallProgressResult:
+      type: object
+      required: [progress_id, disposition]
+      properties:
+        progress_id: { type: string, format: uuid }
+        disposition: { type: string, enum: [accepted, duplicate] }
+      additionalProperties: false
+    InstallResultRequest:
+      type: object
+      required: [message_type, schema_version, request_id, payload]
+      properties:
+        message_type: { const: runner.install.result }
+        schema_version: { const: 1 }
+        request_id: { type: string, format: uuid }
+        payload:
+          type: object
+          required: [result_id, command_id, outcome]
+          properties:
+            result_id: { type: string, format: uuid }
+            command_id: { type: string, format: uuid }
+            outcome: { type: string, enum: [succeeded, failed] }
+            phase:
+              type: string
+              enum: [download, verify, install, configure, validate]
+              description: Required for failed; optional for succeeded.
+            reason_code:
+              type: string
+              enum: [hash_mismatch, path_outside_root, credential_unavailable,
+                     install_failed, configure_failed, validate_failed]
+              description: Required for failed (phase pair per §5.4 registry); absent for succeeded.
+            installed_version: { type: string }
+            detail: { type: string, maxLength: 256 }
+          additionalProperties: false
+      additionalProperties: false
+    InstallResultResponse:
+      type: object
+      required: [result_id, disposition]
+      properties:
+        result_id: { type: string, format: uuid }
+        disposition: { type: string, enum: [accepted, duplicate] }
+      additionalProperties: false
