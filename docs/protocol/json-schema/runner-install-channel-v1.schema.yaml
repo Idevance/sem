@@ -1,9 +1,10 @@
 $schema: https://json-schema.org/draft/2020-12/schema
 $id: https://schemas.internal.example/sem/runner/v1/install-channel.schema.json
-title: Runner–SEM Install Channel V1 (IVP-SEM-RUNNER-INSTALL-001 Approved 0.1.0 — TBD-S1)
+title: Runner–SEM Install Channel V1 (IVP-SEM-RUNNER-INSTALL-001 Approved 0.2.0 — TBD-S1)
 description: >-
-  Request payload shapes for the four install-channel endpoints
-  (poll / receipts / progress / results). Strict face: additionalProperties
+  Request payload shapes for the five install-channel endpoints
+  (poll / receipts / progress / results / discovery) plus the harness
+  setup-ticket redemption endpoint (O-138-5 carrier form). Strict face: additionalProperties
   false at every level (protocol §5.0 — envelope AND payload sub-objects).
   TB-013: credential.value appears only inside InstallCredential on the wire;
   it must never be persisted to journal/log/audit (journal uses
@@ -15,6 +16,8 @@ oneOf:
   - $ref: '#/$defs/InstallReceiptRequest'
   - $ref: '#/$defs/InstallProgressRequest'
   - $ref: '#/$defs/InstallResultRequest'
+  - $ref: '#/$defs/DiscoveryReportRequest'
+  - $ref: '#/$defs/SetupTicketRedeemRequest'
 $defs:
   Envelope:
     type: object
@@ -66,7 +69,13 @@ $defs:
           command_id: { type: string, format: uuid }
           phase:
             type: string
-            enum: [download, verify, install, configure, validate]
+            description: >-
+              Kind-dependent vocabulary: harness_install =
+              download/verify/install/configure/validate; harness_guidance =
+              probe/dispatch/guide/verify; harness_discovery never reports
+              phase facts.
+            enum: [download, verify, install, configure, validate,
+                   probe, dispatch, guide]
           status:
             type: string
             enum: [started, done, skipped]
@@ -93,11 +102,15 @@ $defs:
             enum: [succeeded, failed]
           phase:
             type: string
-            enum: [download, verify, install, configure, validate]
+            enum: [download, verify, install, configure, validate,
+                   probe, dispatch, guide]
           reason_code:
             type: string
             enum: [hash_mismatch, path_outside_root, credential_unavailable,
-                   install_failed, configure_failed, validate_failed]
+                   install_failed, configure_failed, validate_failed,
+                   harness_not_detected, no_guidance_channel,
+                   template_hash_mismatch, guidance_not_completed,
+                   ticket_redeem_failed]
           installed_version: { type: string }
           detail: { type: string, maxLength: 256 }
         additionalProperties: false
@@ -178,4 +191,145 @@ $defs:
       key_id: { type: string }
       fingerprint: { type: string }
       value_length: { type: integer, minimum: 0 }
+    additionalProperties: false
+  GuidanceOffer:
+    type: object
+    description: >-
+      Fixed guidance-prompt command (protocol §5.7 closed field list; 0.2.0).
+      SEM performs placeholder replacement before minting; setup_ticket is
+      credential-grade (TB-013).
+    required: [command_id, command_kind, target, guidance, created_at]
+    properties:
+      command_id: { type: string, format: uuid }
+      command_kind: { const: harness_guidance }
+      target:
+        type: object
+        required: [harness_profile]
+        properties:
+          harness_profile: { type: string, minLength: 1, maxLength: 128 }
+        additionalProperties: false
+      guidance:
+        type: object
+        required: [template_id, template_version, template_sha256,
+                   template_body, platform_base_url, server_name, setup_ticket]
+        properties:
+          template_id: { type: string, minLength: 1, maxLength: 128 }
+          template_version: { type: string, minLength: 1, maxLength: 32 }
+          template_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+          template_body:
+            type: string
+            maxLength: 32768
+            description: >-
+              Closed placeholder vocabulary {{platform_base_url}} /
+              {{setup_ticket}} / {{server_name}}; must not contain credentials.
+          platform_base_url: { type: string, minLength: 1 }
+          server_name: { type: string, minLength: 1, maxLength: 128 }
+          setup_ticket: { type: string, minLength: 1, maxLength: 512 }
+        additionalProperties: false
+      created_at: { type: string, format: date-time }
+      retries_command_id: { type: string, format: uuid }
+    additionalProperties: false
+  DiscoveryOffer:
+    type: object
+    description: Discovery command (protocol §5.9; 0.2.0). harness_profile may be "*".
+    required: [command_id, command_kind, target, created_at]
+    properties:
+      command_id: { type: string, format: uuid }
+      command_kind: { const: harness_discovery }
+      target:
+        type: object
+        required: [harness_profile]
+        properties:
+          harness_profile: { type: string, minLength: 1, maxLength: 128 }
+        additionalProperties: false
+      created_at: { type: string, format: date-time }
+      retries_command_id: { type: string, format: uuid }
+    additionalProperties: false
+  DiscoveryReportRequest:
+    type: object
+    required: [message_type, schema_version, request_id, payload]
+    properties:
+      message_type: { const: runner.install.discovery }
+      schema_version: { const: 1 }
+      request_id: { type: string, format: uuid }
+      payload:
+        type: object
+        required: [discovery_id, trigger, sampled_at, tools]
+        properties:
+          discovery_id: { type: string, format: uuid }
+          trigger:
+            type: string
+            enum: [enroll_first_check, startup_first_check, command, manual_retry]
+          command_id: { type: string, format: uuid }
+          sampled_at: { type: string }
+          tools:
+            type: array
+            minItems: 1
+            maxItems: 32
+            items:
+              type: object
+              required: [tool_id, os, detected, method, guidance_channel]
+              properties:
+                tool_id:
+                  type: string
+                  enum: [opencode-cli, opencode-desktop, z-code, deepseek-harness,
+                         codex, trae, workbuddy]
+                os: { type: string, enum: [windows, linux] }
+                detected: { type: string, enum: [yes, 'no', 'n/a', unknown] }
+                method:
+                  type: array
+                  maxItems: 3
+                  items: { type: string, enum: [exec, install_trace, config_present] }
+                version: { type: string, maxLength: 128 }
+                config_paths:
+                  type: array
+                  maxItems: 16
+                  items: { type: string, maxLength: 512 }
+                mcp_registered:
+                  type: [boolean, 'null']
+                predicate_detail: { type: string, maxLength: 256 }
+                guidance_channel:
+                  type: string
+                  enum: [cli_headless, conditional, none, unverified]
+              additionalProperties: false
+          detail: { type: string, maxLength: 256 }
+        additionalProperties: false
+    additionalProperties: false
+  SetupTicketRedeemRequest:
+    type: object
+    description: >
+      Harness setup-ticket redemption (/internal/harness/v1; no session
+      header — the one-shot ticket is the bearer credential).
+    required: [message_type, schema_version, request_id, payload]
+    properties:
+      message_type: { const: runner.harness.setup_redeem }
+      schema_version: { const: 1 }
+      request_id: { type: string, format: uuid }
+      payload:
+        type: object
+        required: [ticket]
+        properties:
+          ticket: { type: string, minLength: 1, maxLength: 512 }
+        additionalProperties: false
+    additionalProperties: false
+  SetupTicketRedeemResult:
+    type: object
+    description: >
+      Registration info + credential disclosed ONCE (TB-013 approved
+      deviation OC-138-4 ①; never logged/audited/journaled).
+    required: [server_name, url, header_name, transport, credential]
+    properties:
+      server_name: { type: string, minLength: 1, maxLength: 128 }
+      url: { type: string }
+      header_name: { type: string, pattern: '^[A-Za-z0-9-]{1,64}$' }
+      transport: { type: string, enum: [http, sse] }
+      credential:
+        type: object
+        required: [kind, value, key_id, fingerprint]
+        properties:
+          kind: { type: string, enum: [cpk_api_key, none] }
+          value: { type: string, maxLength: 8192 }
+          key_id: { type: string, maxLength: 128 }
+          fingerprint: { type: string }
+        additionalProperties: false
     additionalProperties: false
