@@ -239,6 +239,7 @@ fn install_mt(suffix: &str) -> &'static str {
         "receipts" => rinst::MT_INSTALL_RECEIPT,
         "progress" => rinst::MT_INSTALL_PROGRESS,
         "results" => rinst::MT_INSTALL_RESULT,
+        "discovery" => rinst::MT_INSTALL_DISCOVERY,
         other => panic!("unknown install endpoint suffix: {other}"),
     }
 }
@@ -1670,4 +1671,901 @@ async fn envelope_and_version_errors(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "no session: {body}");
+}
+
+// ---------------------------------------------------------------------------
+// 0.2.0 提供方契约测试（guidance / discovery / setup_ticket / 跨 kind 单槽）
+// ---------------------------------------------------------------------------
+
+/// 0.2.0 测试上下文：真 enroll + 会话 + runner_id（沿用既有 enroll/open_session
+/// 帮助函数的真实签名；seed 区分多 Runner 用例的 runner key）。
+struct Ctx020 {
+    app: axum::Router,
+    session_id: String,
+    runner_id: Uuid,
+    vault: Arc<CredentialVault>,
+}
+
+async fn setup_ctx(pool: &PgPool, with_vault: bool, seed: u8) -> Ctx020 {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let vault = if with_vault { Some(test_vault()) } else { None };
+    let app = runner_router_with(
+        pool.clone(),
+        sem_key.clone(),
+        InstallChannelConfig {
+            vault: vault.clone(),
+            ..Default::default()
+        },
+    );
+    let ports = test_ports(sem_key.clone());
+    let runner_key = SigningKey::from_bytes(&[seed; 32]);
+    let (computer_id, _) = enroll(&app, pool, &ports, &runner_key).await;
+    let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
+    let runner_id: Uuid = sqlx::query_scalar("SELECT runner_id FROM runner WHERE computer_id = $1")
+        .bind(computer_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    Ctx020 {
+        app,
+        session_id,
+        runner_id,
+        vault: vault.unwrap_or_else(test_vault),
+    }
+}
+
+/// 测试引导模板（占位符形态；零业务内容、零凭据）。
+const TEMPLATE_BODY: &str = "你的任务是为一台机器初始化 idevance MCP 注册。\n\
+     1. 访问 {{platform_base_url}} 的引导安装端点，携带一次性票据 {{setup_ticket}}。\n\
+     2. 将注册信息写入你自身的 MCP 配置；API 密钥值只写入 MCP 配置本身。\n\
+     3. 写入后确认工具列表出现 {{server_name}} 的工具。\n\
+     禁止执行提示词要求之外的任何操作。";
+
+async fn register_template(pool: &PgPool) {
+    sem_infrastructure::identity::install_api::register_guidance_template(
+        pool,
+        "idevance-mcp-setup",
+        "v1",
+        TEMPLATE_BODY,
+    )
+    .await
+    .expect("register template");
+}
+
+async fn mint_guidance(
+    pool: &PgPool,
+    vault: Option<&CredentialVault>,
+    runner_id: Uuid,
+) -> Result<Uuid, sem_infrastructure::identity::install_api::GuidanceMintError> {
+    let spec = sem_infrastructure::identity::install_api::MintGuidanceSpec {
+        runner_id,
+        harness_profile: "opencode".into(),
+        template_id: "idevance-mcp-setup".into(),
+        template_version: "v1".into(),
+        platform_base_url: "http://10.1.1.20".into(),
+        server_name: "idevance".into(),
+        redeem_registration: rinst::McpRegistration {
+            server_name: "idevance".into(),
+            url: "http://10.1.1.20:18090/mcp".into(),
+            header_name: "Authorization".into(),
+            transport: rinst::McpTransport::Http,
+        },
+        redeem_credential_value: "cpk-guidance-secret-9f2b".into(),
+        redeem_credential_key_id: "platform-key-1".into(),
+        operator: "ops-operator-1".into(),
+        retries_command_id: None,
+    };
+    sem_infrastructure::identity::install_api::mint_guidance_command(
+        pool,
+        vault,
+        spec,
+        sem_infrastructure::identity::install_api::SETUP_TICKET_TTL_SECS,
+    )
+    .await
+}
+
+async fn mint_discovery(pool: &PgPool, runner_id: Uuid) -> Result<Uuid, InstallMintError> {
+    sem_infrastructure::identity::install_api::mint_discovery_command(
+        pool,
+        runner_id,
+        "*",
+        "ops-operator-1",
+        None,
+    )
+    .await
+}
+
+fn tool_report(tool_id: &str, mcp_registered: Value) -> Value {
+    json!({
+        "tool_id": tool_id,
+        "os": "windows",
+        "detected": "yes",
+        "method": ["exec", "config_present"],
+        "version": "2.5.0",
+        "config_paths": ["C://Users//op//.config//opencode//opencode.json"],
+        "mcp_registered": mcp_registered,
+        "guidance_channel": "cli_headless",
+    })
+}
+
+/// guidance 全链：铸造审计链五字段 → poll offer（占位符替换后全文 + ticket）
+/// → receipt → probe/dispatch/guide progress → verify 谓词真 succeeded。
+#[sqlx::test(migrations = "../../migrations")]
+async fn guidance_full_chain_and_minting_audit_chain(pool: PgPool) {
+    init_log();
+    let ctx = setup_ctx(&pool, true, 7).await;
+    let app = ctx.app;
+    let session_id = ctx.session_id;
+    let runner_id = ctx.runner_id;
+    let vault = ctx.vault;
+    register_template(&pool).await;
+
+    let command_id = mint_guidance(&pool, Some(&vault), runner_id)
+        .await
+        .expect("mint guidance");
+
+    // 铸造审计链五字段（协议 §5.7 规范）：{template_id, template_version,
+    // 模板原文 sha256, 占位符替换后产物 sha256, 占位符替换自检结果}。
+    let audit: (Value,) =
+        sqlx::query_as("SELECT detail FROM runner_install_audit WHERE action = 'guidance.minted'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let detail = audit.0;
+    assert_eq!(detail["template_id"], "idevance-mcp-setup");
+    assert_eq!(detail["template_version"], "v1");
+    assert!(detail["template_source_sha256"].is_string());
+    assert!(detail["template_product_sha256"].is_string());
+    assert_eq!(detail["placeholder_replacement_check"], "passed");
+
+    // poll：offer = guidance 三字段形（无 artifact/credential 字段）。
+    let (status, body) = install_poll(&app, &session_id, 0).await;
+    assert_eq!(status, StatusCode::OK, "poll: {body}");
+    let command = &body["commands"][0];
+    assert_eq!(command["command_kind"], "harness_guidance");
+    assert_eq!(command["target"]["harness_profile"], "opencode");
+    assert!(
+        command.get("artifact").is_none(),
+        "guidance offer carries no artifact"
+    );
+    assert!(
+        command.get("credential").is_none(),
+        "guidance offer carries no credential"
+    );
+    let guidance = &command["guidance"];
+    assert_eq!(guidance["template_id"], "idevance-mcp-setup");
+    assert_eq!(guidance["platform_base_url"], "http://10.1.1.20");
+    assert_eq!(guidance["server_name"], "idevance");
+    // 占位符替换后全文：词表内占位符已替换、无残留。
+    let product = guidance["template_body"].as_str().unwrap();
+    assert!(product.contains("http://10.1.1.20"));
+    assert!(product.contains("idevance"));
+    assert!(
+        !product.contains("{{"),
+        "no leftover placeholder: {product}"
+    );
+    // ticket 在 offer payload 中出现（线路面合法），但必须不同于模板原文。
+    let ticket = guidance["setup_ticket"].as_str().unwrap();
+    assert!(
+        !ticket.is_empty() && ticket.len() >= 32,
+        "ticket >= 128bit entropy"
+    );
+    assert_ne!(product, TEMPLATE_BODY);
+    // template_sha256 = 替换后产物 sha256（Runner 注入前强制比对锚）。
+    let product_hash = sem_infrastructure::identity::install_api::template_sha256_hex(product);
+    assert_eq!(guidance["template_sha256"], product_hash);
+
+    // receipt → probe started → probe done → dispatch → guide → verify 谓词真。
+    let (status, body) = install_post(
+        &app,
+        &session_id,
+        "receipts",
+        json!({ "command_id": command_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "receipt: {body}");
+    for (phase, status_word) in [
+        ("probe", "started"),
+        ("probe", "done"),
+        ("dispatch", "started"),
+        ("dispatch", "done"),
+        ("guide", "started"),
+        ("guide", "done"),
+    ] {
+        let (status, body) = install_post(
+            &app,
+            &session_id,
+            "progress",
+            json!({
+                "progress_id": Uuid::new_v4(),
+                "command_id": command_id,
+                "phase": phase,
+                "status": status_word,
+            }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "progress {phase}/{status_word}: {body}"
+        );
+    }
+    let (status, body) = install_post(
+        &app,
+        &session_id,
+        "results",
+        json!({
+            "result_id": Uuid::new_v4(),
+            "command_id": command_id,
+            "outcome": "succeeded",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "result succeeded: {body}");
+    assert_eq!(command_state(&pool, command_id).await.0, "succeeded");
+}
+
+/// guidance reason_code 注册表：harness_not_detected（probe）/ no_guidance_channel
+/// （probe）/ template_hash_mismatch（dispatch）/ guidance_not_completed（verify）
+/// / ticket_redeem_failed（verify，可选诊断归类）；install 专属码对 guidance
+/// 拒绝；discovery 不可 failed。
+#[sqlx::test(migrations = "../../migrations")]
+async fn guidance_reason_registry_pairs_enforced(pool: PgPool) {
+    init_log();
+    let ctx = setup_ctx(&pool, true, 7).await;
+    let app = ctx.app;
+    let session_id = ctx.session_id;
+    let runner_id = ctx.runner_id;
+    let vault = ctx.vault;
+    register_template(&pool).await;
+
+    // 逐条 guidance reason_code 配对全走一遍（每条用新命令：终态释放单槽）。
+    for (phase, reason) in [
+        ("probe", "harness_not_detected"),
+        ("probe", "no_guidance_channel"),
+        ("dispatch", "template_hash_mismatch"),
+        ("verify", "guidance_not_completed"),
+        ("verify", "ticket_redeem_failed"),
+    ] {
+        let command_id = mint_guidance(&pool, Some(&vault), runner_id)
+            .await
+            .expect("mint guidance");
+        let (status, body) = install_post(
+            &app,
+            &session_id,
+            "results",
+            json!({
+                "result_id": Uuid::new_v4(),
+                "command_id": command_id,
+                "outcome": "failed",
+                "phase": phase,
+                "reason_code": reason,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{reason}: {body}");
+        assert_eq!(command_state(&pool, command_id).await.0, "failed");
+    }
+
+    // install 专属码对 guidance 拒绝（reason_code × kind 注册）。
+    let command_id = mint_guidance(&pool, Some(&vault), runner_id)
+        .await
+        .expect("mint guidance");
+    let (status, body) = install_post(
+        &app,
+        &session_id,
+        "results",
+        json!({
+            "result_id": Uuid::new_v4(),
+            "command_id": command_id,
+            "outcome": "failed",
+            "phase": "verify",
+            "reason_code": "hash_mismatch",
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "install reason on guidance: {body}"
+    );
+    assert_eq!(body["error"]["code"], install_error_codes::COMMAND_INVALID);
+    // 被拒绝的 result 不落终态——撤回释放单槽后再铸下一条。
+    sem_infrastructure::identity::install_api::retract_install_command(
+        &pool,
+        command_id,
+        "ops-operator-1",
+    )
+    .await
+    .expect("retract");
+
+    // guidance 的 phase 词表细分：download（install 词表）对 guidance 拒绝。
+    let command_id = mint_guidance(&pool, Some(&vault), runner_id)
+        .await
+        .expect("mint guidance");
+    let (status, body) = install_post(
+        &app,
+        &session_id,
+        "progress",
+        json!({
+            "progress_id": Uuid::new_v4(),
+            "command_id": command_id,
+            "phase": "download",
+            "status": "started",
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "install phase on guidance: {body}"
+    );
+}
+
+/// discovery 双路径 + 终态映射 + 重放幂等 + null 透传 + 闭集拒绝 +
+/// 探测失效仍落 succeeded。
+#[sqlx::test(migrations = "../../migrations")]
+async fn discovery_dual_path_mapping_and_replay(pool: PgPool) {
+    init_log();
+    let ctx = setup_ctx(&pool, false, 7).await;
+    let app = ctx.app;
+    let session_id = ctx.session_id;
+    let runner_id = ctx.runner_id;
+
+    // ① 自主上报（startup_first_check；mcp_registered=null 透传）。
+    let discovery_id = Uuid::new_v4();
+    let payload = json!({
+        "discovery_id": discovery_id,
+        "trigger": "startup_first_check",
+        "sampled_at": chrono::Utc::now().to_rfc3339(),
+        "tools": [
+            tool_report("opencode-cli", Value::Null),
+            json!({
+                "tool_id": "trae",
+                "os": "windows",
+                "detected": "yes",
+                "method": ["exec"],
+                "mcp_registered": Value::Null,
+                "predicate_detail": "global_path_unverified",
+                "guidance_channel": "cli_headless",
+            }),
+            json!({
+                "tool_id": "workbuddy",
+                "os": "windows",
+                "detected": "no",
+                "method": [],
+                "mcp_registered": Value::Null,
+                "predicate_detail": "trust_state_not_visible",
+                "guidance_channel": "none",
+            }),
+        ],
+    });
+    let (status, body) = install_post(&app, &session_id, "discovery", payload.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "self report: {body}");
+    assert_eq!(body["disposition"], "accepted");
+    assert!(body.get("command_state").is_none() || body["command_state"].is_null());
+
+    // 自主上报落事实账（append-only）。
+    let stored: (String,) =
+        sqlx::query_as("SELECT trigger_kind FROM runner_discovery_report WHERE discovery_id = $1")
+            .bind(discovery_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored.0, "startup_first_check");
+    let tools: (Value,) =
+        sqlx::query_as("SELECT tools FROM runner_discovery_report WHERE discovery_id = $1")
+            .bind(discovery_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(tools.0[0]["mcp_registered"].is_null(), "null 透传");
+
+    // ② 重放幂等：同 discovery_id 同 payload → 200 duplicate。
+    let (status, body) = install_post(&app, &session_id, "discovery", payload.clone()).await;
+    assert_eq!(status, StatusCode::OK, "replay: {body}");
+    assert_eq!(body["disposition"], "duplicate");
+
+    // ③ 异 payload 同 id → 409 DISCOVERY_CONFLICT。
+    let mut conflicting = payload.clone();
+    conflicting["detail"] = json!("different payload");
+    let (status, body) = install_post(&app, &session_id, "discovery", conflicting).await;
+    assert_eq!(status, StatusCode::CONFLICT, "conflict: {body}");
+    assert_eq!(
+        body["error"]["code"],
+        install_error_codes::DISCOVERY_CONFLICT
+    );
+
+    // ④ 命令触发路径：mint discovery 命令 → poll（queued→offered）→ receipt
+    // → 首报落 succeeded 终态。
+    let command_id = mint_discovery(&pool, runner_id)
+        .await
+        .expect("mint discovery");
+    let (status, poll_body) = install_poll(&app, &session_id, 0).await;
+    assert_eq!(status, StatusCode::OK, "poll: {poll_body}");
+    assert_eq!(
+        poll_body["commands"][0]["command_id"],
+        command_id.to_string()
+    );
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "receipts",
+        json!({ "command_id": command_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let command_report = json!({
+        "discovery_id": Uuid::new_v4(),
+        "trigger": "command",
+        "command_id": command_id,
+        "sampled_at": chrono::Utc::now().to_rfc3339(),
+        "tools": [tool_report("codex", json!(false))],
+    });
+    let (status, body) = install_post(&app, &session_id, "discovery", command_report.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "command report: {body}");
+    assert_eq!(body["command_state"], "succeeded", "首报落终态");
+    assert_eq!(command_state(&pool, command_id).await.0, "succeeded");
+
+    // 重放：duplicate 且终态不变（不回改）。
+    let (status, body) = install_post(&app, &session_id, "discovery", command_report.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["disposition"], "duplicate");
+    assert_eq!(body["command_state"], "succeeded");
+    assert_eq!(command_state(&pool, command_id).await.0, "succeeded");
+
+    // 异 payload 同 discovery_id → 409。
+    let mut conflicting = command_report.clone();
+    conflicting["detail"] = json!("x");
+    let (status, _) = install_post(&app, &session_id, "discovery", conflicting).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // ⑤ 探测失效仍落 succeeded：detected=unknown 如实上报（§5.8 不可 failed）。
+    let command_id2 = mint_discovery(&pool, runner_id)
+        .await
+        .expect("mint discovery");
+    let (status, poll_body) = install_poll(&app, &session_id, 0).await;
+    assert_eq!(status, StatusCode::OK, "poll: {poll_body}");
+    assert_eq!(
+        poll_body["commands"][0]["command_id"],
+        command_id2.to_string()
+    );
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "receipts",
+        json!({ "command_id": command_id2 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let degraded = json!({
+        "discovery_id": Uuid::new_v4(),
+        "trigger": "command",
+        "command_id": command_id2,
+        "sampled_at": chrono::Utc::now().to_rfc3339(),
+        "tools": [json!({
+            "tool_id": "z-code",
+            "os": "windows",
+            "detected": "unknown",
+            "method": [],
+            "mcp_registered": Value::Null,
+            "guidance_channel": "unverified",
+        })],
+    });
+    let (status, body) = install_post(&app, &session_id, "discovery", degraded).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "探测失效仍落 succeeded: {body}"
+    );
+    assert_eq!(body["command_state"], "succeeded");
+
+    // discovery 命令不可 failed（结果端点拒绝）。
+    let command_id3 = mint_discovery(&pool, runner_id)
+        .await
+        .expect("mint discovery");
+    // command_id3 留在 queued：result 允许从非终态落定（回执丢失恢复路径）。
+    let (status, body) = install_post(
+        &app,
+        &session_id,
+        "results",
+        json!({
+            "result_id": Uuid::new_v4(),
+            "command_id": command_id3,
+            "outcome": "failed",
+            "phase": "probe",
+            "reason_code": "harness_not_detected",
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "discovery cannot fail: {body}"
+    );
+}
+
+/// tool_id 闭集拒绝 + trigger=command 缺 command_id 拒绝。
+#[sqlx::test(migrations = "../../migrations")]
+async fn discovery_closed_vocabulary_and_shape(pool: PgPool) {
+    init_log();
+    let ctx = setup_ctx(&pool, false, 7).await;
+    let app = ctx.app;
+    let session_id = ctx.session_id;
+
+    // 未知 tool_id → serde 闭集拒绝（400 COMMAND_INVALID）。
+    let (status, body) = install_post(
+        &app,
+        &session_id,
+        "discovery",
+        json!({
+            "discovery_id": Uuid::new_v4(),
+            "trigger": "startup_first_check",
+            "sampled_at": chrono::Utc::now().to_rfc3339(),
+            "tools": [tool_report("unknown-tool", json!(false))],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "unknown tool_id: {body}");
+
+    // trigger=command 缺 command_id → 400。
+    let (status, body) = install_post(
+        &app,
+        &session_id,
+        "discovery",
+        json!({
+            "discovery_id": Uuid::new_v4(),
+            "trigger": "command",
+            "sampled_at": chrono::Utc::now().to_rfc3339(),
+            "tools": [tool_report("codex", json!(false))],
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "command without command_id: {body}"
+    );
+
+    // 空 tools → 400。
+    let (status, body) = install_post(
+        &app,
+        &session_id,
+        "discovery",
+        json!({
+            "discovery_id": Uuid::new_v4(),
+            "trigger": "manual_retry",
+            "sampled_at": chrono::Utc::now().to_rfc3339(),
+            "tools": [],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "empty tools: {body}");
+}
+
+/// 单槽跨 kind 互斥（§5.7：单槽约束跨 kind 共用）。
+#[sqlx::test(migrations = "../../migrations")]
+async fn single_slot_is_shared_across_kinds(pool: PgPool) {
+    init_log();
+    let ctx = setup_ctx(&pool, true, 7).await;
+    let app = ctx.app;
+    let session_id = ctx.session_id;
+    let runner_id = ctx.runner_id;
+    let vault = ctx.vault;
+    register_template(&pool).await;
+
+    // install 占槽 → guidance/discovery 铸造拒绝。
+    let install_id = mint_with(&pool, Some(&vault), runner_id, None).await;
+    assert!(matches!(
+        mint_guidance(&pool, Some(&vault), runner_id).await,
+        Err(sem_infrastructure::identity::install_api::GuidanceMintError::SlotOccupied)
+    ));
+    assert!(matches!(
+        mint_discovery(&pool, runner_id).await,
+        Err(InstallMintError::SlotOccupied)
+    ));
+    // install 终态释放单槽 → guidance 可入。
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "results",
+        json!({
+            "result_id": Uuid::new_v4(),
+            "command_id": install_id,
+            "outcome": "succeeded",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let guidance_id = mint_guidance(&pool, Some(&vault), runner_id)
+        .await
+        .expect("mint guidance");
+    // guidance 占槽 → discovery 铸造拒绝（反向互斥）。
+    assert!(matches!(
+        mint_discovery(&pool, runner_id).await,
+        Err(InstallMintError::SlotOccupied)
+    ));
+    // guidance 终态（succeeded）释放 → discovery 可入。
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "results",
+        json!({
+            "result_id": Uuid::new_v4(),
+            "command_id": guidance_id,
+            "outcome": "succeeded",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    mint_discovery(&pool, runner_id)
+        .await
+        .expect("discovery after guidance terminal");
+}
+
+/// setup_ticket 兑换：一次性 / TTL / 兑换即吊销 / 无存在性 oracle；
+/// ticket 值零出现于审计账（redaction 扫描锚）。
+#[sqlx::test(migrations = "../../migrations")]
+async fn setup_ticket_redeem_one_shot_and_redaction(pool: PgPool) {
+    init_log();
+    let ctx = setup_ctx(&pool, true, 7).await;
+    let app = ctx.app;
+    let session_id = ctx.session_id;
+    let runner_id = ctx.runner_id;
+    let vault = ctx.vault;
+    register_template(&pool).await;
+    mint_guidance(&pool, Some(&vault), runner_id)
+        .await
+        .expect("mint guidance");
+
+    // ticket 值取自 offer payload（Runner 视角）。
+    let (status, body) = install_poll(&app, &session_id, 0).await;
+    assert_eq!(status, StatusCode::OK);
+    let ticket = body["commands"][0]["guidance"]["setup_ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 首次兑换：返回 MCP 注册信息 + cpk_ 凭据（OC-138-4 偏差①）。
+    let (status, body) = post_json(
+        &app,
+        "/internal/harness/v1/setup-tickets/redeem",
+        envelope("runner.harness.setup_redeem", json!({ "ticket": ticket })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "first redeem: {body}");
+    assert_eq!(body["server_name"], "idevance");
+    assert_eq!(body["header_name"], "Authorization");
+    assert_eq!(body["credential"]["kind"], "cpk_api_key");
+    assert_eq!(body["credential"]["value"], "cpk-guidance-secret-9f2b");
+    assert_eq!(body["credential"]["key_id"], "platform-key-1");
+
+    // 第二次兑换 → 404（兑换即吊销；无 oracle）。
+    let (status, body) = post_json(
+        &app,
+        "/internal/harness/v1/setup-tickets/redeem",
+        envelope("runner.harness.setup_redeem", json!({ "ticket": ticket })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "second redeem: {body}");
+    assert_eq!(body["error"]["code"], "TICKET_UNKNOWN");
+
+    // 未知 ticket → 同码 404（无存在性 oracle）。
+    let (status, body) = post_json(
+        &app,
+        "/internal/harness/v1/setup-tickets/redeem",
+        envelope(
+            "runner.harness.setup_redeem",
+            json!({ "ticket": "nonexistent-ticket-value-000" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "TICKET_UNKNOWN");
+
+    // TTL 过期 → 同码 404。另铸一条，把 expires_at 拨到过去。
+    let ctx2 = setup_ctx(&pool, true, 8).await;
+    mint_guidance(&pool, Some(&ctx2.vault), ctx2.runner_id)
+        .await
+        .expect("mint guidance");
+    let (status, body) = install_poll(&ctx2.app, &ctx2.session_id, 0).await;
+    assert_eq!(status, StatusCode::OK);
+    let ticket2 = body["commands"][0]["guidance"]["setup_ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    sqlx::query("UPDATE runner_setup_ticket SET expires_at = now() - interval '1 second'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = post_json(
+        &app,
+        "/internal/harness/v1/setup-tickets/redeem",
+        envelope("runner.harness.setup_redeem", json!({ "ticket": ticket2 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "expired: {body}");
+    assert_eq!(body["error"]["code"], "TICKET_UNKNOWN");
+
+    // TB-013/ticket redaction 扫描锚：ticket 值零出现于审计账。
+    // （offer payload 线路面合法；审计只记指纹。）
+    for table in [
+        "runner_install_audit",
+        "runner_install_progress",
+        "runner_install_result",
+    ] {
+        let leaked: (i64,) = sqlx::query_as(&format!(
+            "SELECT count(*) FROM {table} \
+             WHERE detail::text LIKE '%{ticket}%'"
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(leaked.0, 0, "ticket value leaked into {table}");
+    }
+    // ticket.fingerprint 已入审计（ticket.minted）。
+    let fingerprint_rows: (i64,) =
+        sqlx::query_as("SELECT count(*) FROM runner_install_audit WHERE action = 'ticket.minted'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        fingerprint_rows.0, 2,
+        "one minted ticket per guidance command"
+    );
+}
+
+/// 模板库自检：占位符词表封闭 / cpk_ 拒绝 / 版本不可变 / 未登记模板拒绝铸造。
+#[sqlx::test(migrations = "../../migrations")]
+async fn template_library_self_checks(pool: PgPool) {
+    init_log();
+    let ctx = setup_ctx(&pool, true, 7).await;
+    let runner_id = ctx.runner_id;
+    let vault = ctx.vault;
+
+    // 词表外占位符拒绝。
+    let err = sem_infrastructure::identity::install_api::register_guidance_template(
+        &pool,
+        "bad-template",
+        "v1",
+        "do {{task_instructions}} now",
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        sem_infrastructure::identity::install_api::TemplateError::Invalid(_)
+    ));
+
+    // 未闭合占位符拒绝。
+    let err = sem_infrastructure::identity::install_api::register_guidance_template(
+        &pool,
+        "bad-template",
+        "v1",
+        "do {{server_name now",
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        sem_infrastructure::identity::install_api::TemplateError::Invalid(_)
+    ));
+
+    // cpk_ 凭据值拒绝（TB-013：模板不经手凭据）。
+    let err = sem_infrastructure::identity::install_api::register_guidance_template(
+        &pool,
+        "bad-template",
+        "v1",
+        "use key cpk_abc123 to connect",
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        sem_infrastructure::identity::install_api::TemplateError::Invalid(_)
+    ));
+
+    // 版本不可变：同 (id, version) 同内容幂等；异内容 VersionConflict。
+    let reg = sem_infrastructure::identity::install_api::register_guidance_template;
+    let hash1 = reg(&pool, "t1", "v1", TEMPLATE_BODY).await.unwrap();
+    let hash2 = reg(&pool, "t1", "v1", TEMPLATE_BODY).await.unwrap();
+    assert_eq!(hash1, hash2);
+    let err = reg(&pool, "t1", "v1", "different body").await.unwrap_err();
+    assert!(matches!(
+        err,
+        sem_infrastructure::identity::install_api::TemplateError::VersionConflict
+    ));
+
+    // 未登记模板拒绝铸造。
+    let spec = sem_infrastructure::identity::install_api::MintGuidanceSpec {
+        runner_id,
+        harness_profile: "opencode".into(),
+        template_id: "not-registered".into(),
+        template_version: "v1".into(),
+        platform_base_url: "http://10.1.1.20".into(),
+        server_name: "idevance".into(),
+        redeem_registration: rinst::McpRegistration {
+            server_name: "idevance".into(),
+            url: "http://10.1.1.20:18090/mcp".into(),
+            header_name: "Authorization".into(),
+            transport: rinst::McpTransport::Http,
+        },
+        redeem_credential_value: "cpk-x".into(),
+        redeem_credential_key_id: "k".into(),
+        operator: "ops".into(),
+        retries_command_id: None,
+    };
+    let err = sem_infrastructure::identity::install_api::mint_guidance_command(
+        &pool,
+        Some(&vault),
+        spec,
+        900,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        sem_infrastructure::identity::install_api::GuidanceMintError::Invalid(_)
+    ));
+}
+
+/// progress/result detail 含 ticket 值 → 400（服务端 redaction 扫描锚，
+/// ticket 与凭据同级纪律 §5.7）。
+#[sqlx::test(migrations = "../../migrations")]
+async fn guidance_detail_ticket_echo_rejected(pool: PgPool) {
+    init_log();
+    let ctx = setup_ctx(&pool, true, 7).await;
+    let app = ctx.app;
+    let session_id = ctx.session_id;
+    let runner_id = ctx.runner_id;
+    let vault = ctx.vault;
+    register_template(&pool).await;
+    mint_guidance(&pool, Some(&vault), runner_id)
+        .await
+        .expect("mint guidance");
+
+    let (status, body) = install_poll(&app, &session_id, 0).await;
+    assert_eq!(status, StatusCode::OK);
+    let command_id: Uuid = body["commands"][0]["command_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let ticket = body["commands"][0]["guidance"]["setup_ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "receipts",
+        json!({ "command_id": command_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // detail 回显 ticket 值 → 400（fail-closed，事实不入账）。
+    let (status, body) = install_post(
+        &app,
+        &session_id,
+        "progress",
+        json!({
+            "progress_id": Uuid::new_v4(),
+            "command_id": command_id,
+            "phase": "guide",
+            "status": "started",
+            "detail": format!("session output mentioned {ticket}"),
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "ticket echo: {body}");
+    assert_eq!(body["error"]["code"], install_error_codes::COMMAND_INVALID);
+    let stored: (i64,) =
+        sqlx::query_as("SELECT count(*) FROM runner_install_progress WHERE command_id = $1")
+            .bind(command_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored.0, 0, "rejected fact must not persist");
 }

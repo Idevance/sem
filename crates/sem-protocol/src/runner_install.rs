@@ -23,6 +23,8 @@ pub const MT_INSTALL_POLL: &str = "runner.install.poll";
 pub const MT_INSTALL_RECEIPT: &str = "runner.install.receipt";
 pub const MT_INSTALL_PROGRESS: &str = "runner.install.progress";
 pub const MT_INSTALL_RESULT: &str = "runner.install.result";
+/// 0.2.0：discovery 上报（自主上报 + `harness_discovery` 命令回报双用途）。
+pub const MT_INSTALL_DISCOVERY: &str = "runner.install.discovery";
 
 /// 安装命令 payload 上限（协议 §4）：命令 payload ≤ 256 KiB；
 /// 凭据字段 ≤ 8 KiB。
@@ -46,6 +48,15 @@ pub mod install_error_codes {
     pub const PROGRESS_CONFLICT: &str = "PROGRESS_CONFLICT";
     pub const SESSION_EXPIRED: &str = "SESSION_EXPIRED";
     pub const INSTALL_SLOT_OCCUPIED: &str = "INSTALL_SLOT_OCCUPIED";
+    /// 0.2.0：同 discovery_id 异 payload（协议 §5.9/§7）。
+    pub const DISCOVERY_CONFLICT: &str = "DISCOVERY_CONFLICT";
+}
+
+/// 0.2.0：setup_ticket 兑换面错误码（承载形态随 TBD-S1 呈报，O-138-5 归
+/// Owner 裁定；本实现落 SEM `/internal/harness/v1` 面，Ticket 即持有证明，
+/// 无会话头）。未知/过期/已兑换统一 404 无存在性 oracle。
+pub mod harness_setup_error_codes {
+    pub const TICKET_UNKNOWN: &str = "TICKET_UNKNOWN";
 }
 
 // ---------------------------------------------------------------------------
@@ -55,8 +66,22 @@ pub mod install_error_codes {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstallCommandKind {
-    /// 0.1.0 唯一定义值（`runner_update` 为 132 线预留，本协议不定义其语义）。
+    /// 0.1.0 定义值（`runner_update` 为 132 线预留，本协议不定义其语义）。
     HarnessInstall,
+    /// 0.2.0：固定引导提示词命令（§5.7）。
+    HarnessGuidance,
+    /// 0.2.0：Harness 盘点命令（§5.8）。
+    HarnessDiscovery,
+}
+
+impl InstallCommandKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InstallCommandKind::HarnessInstall => "harness_install",
+            InstallCommandKind::HarnessGuidance => "harness_guidance",
+            InstallCommandKind::HarnessDiscovery => "harness_discovery",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +92,11 @@ pub enum InstallPhase {
     Install,
     Configure,
     Validate,
+    // 0.2.0 guidance phase 词表（§5.4）：probe → dispatch → guide → verify。
+    // verify 与 harness_install 的 verify 同词位（wire token 相同）。
+    Probe,
+    Dispatch,
+    Guide,
 }
 
 impl InstallPhase {
@@ -77,6 +107,33 @@ impl InstallPhase {
             InstallPhase::Install => "install",
             InstallPhase::Configure => "configure",
             InstallPhase::Validate => "validate",
+            InstallPhase::Probe => "probe",
+            InstallPhase::Dispatch => "dispatch",
+            InstallPhase::Guide => "guide",
+        }
+    }
+
+    /// kind × phase 词表细分（协议 §5.4 0.2.0）：harness_install 只允许
+    /// 五相位原词表；harness_guidance 只允许 probe/dispatch/guide/verify；
+    /// harness_discovery 不产生 progress（不可 failed、无相位事实要求，
+    /// 但 probe/dispatch/guide/verify 事实按 guidance 词表受理其结果）。
+    pub fn allowed_for_kind(self, kind: InstallCommandKind) -> bool {
+        match kind {
+            InstallCommandKind::HarnessInstall => matches!(
+                self,
+                InstallPhase::Download
+                    | InstallPhase::Verify
+                    | InstallPhase::Install
+                    | InstallPhase::Configure
+                    | InstallPhase::Validate
+            ),
+            InstallCommandKind::HarnessGuidance | InstallCommandKind::HarnessDiscovery => matches!(
+                self,
+                InstallPhase::Probe
+                    | InstallPhase::Dispatch
+                    | InstallPhase::Guide
+                    | InstallPhase::Verify
+            ),
         }
     }
 }
@@ -121,6 +178,12 @@ pub enum InstallReasonCode {
     InstallFailed,
     ConfigureFailed,
     ValidateFailed,
+    // 0.2.0 guidance reason_code（协议 §5.4 注册表）。
+    HarnessNotDetected,
+    NoGuidanceChannel,
+    TemplateHashMismatch,
+    GuidanceNotCompleted,
+    TicketRedeemFailed,
 }
 
 impl InstallReasonCode {
@@ -132,6 +195,11 @@ impl InstallReasonCode {
             InstallReasonCode::InstallFailed => "install_failed",
             InstallReasonCode::ConfigureFailed => "configure_failed",
             InstallReasonCode::ValidateFailed => "validate_failed",
+            InstallReasonCode::HarnessNotDetected => "harness_not_detected",
+            InstallReasonCode::NoGuidanceChannel => "no_guidance_channel",
+            InstallReasonCode::TemplateHashMismatch => "template_hash_mismatch",
+            InstallReasonCode::GuidanceNotCompleted => "guidance_not_completed",
+            InstallReasonCode::TicketRedeemFailed => "ticket_redeem_failed",
         }
     }
 
@@ -146,6 +214,29 @@ impl InstallReasonCode {
             InstallReasonCode::InstallFailed => phase == InstallPhase::Install,
             InstallReasonCode::ConfigureFailed => phase == InstallPhase::Configure,
             InstallReasonCode::ValidateFailed => phase == InstallPhase::Validate,
+            InstallReasonCode::HarnessNotDetected => phase == InstallPhase::Probe,
+            InstallReasonCode::NoGuidanceChannel => phase == InstallPhase::Probe,
+            InstallReasonCode::TemplateHashMismatch => phase == InstallPhase::Dispatch,
+            InstallReasonCode::GuidanceNotCompleted => phase == InstallPhase::Verify,
+            InstallReasonCode::TicketRedeemFailed => phase == InstallPhase::Verify,
+        }
+    }
+
+    /// reason_code × command_kind 注册（§5.4：guidance 专属码只对 guidance
+    /// 合法；0.1.0 六码只对 harness_install 合法）。
+    pub fn allows_kind(self, kind: InstallCommandKind) -> bool {
+        match self {
+            InstallReasonCode::HashMismatch
+            | InstallReasonCode::PathOutsideRoot
+            | InstallReasonCode::CredentialUnavailable
+            | InstallReasonCode::InstallFailed
+            | InstallReasonCode::ConfigureFailed
+            | InstallReasonCode::ValidateFailed => kind == InstallCommandKind::HarnessInstall,
+            InstallReasonCode::HarnessNotDetected
+            | InstallReasonCode::NoGuidanceChannel
+            | InstallReasonCode::TemplateHashMismatch
+            | InstallReasonCode::GuidanceNotCompleted
+            | InstallReasonCode::TicketRedeemFailed => kind == InstallCommandKind::HarnessGuidance,
         }
     }
 }
@@ -265,6 +356,306 @@ pub struct InstallOffer {
 }
 
 // ---------------------------------------------------------------------------
+// guidance / discovery offer（0.2.0，协议 §5.7 / §5.8）
+// ---------------------------------------------------------------------------
+
+/// template_body 上限（协议 §5.7：≤ 32 KiB）。
+pub const TEMPLATE_BODY_MAX_BYTES: usize = 32 * 1024;
+/// setup_ticket 值上限（协议 §5.7：≤ 512 字符）。
+pub const SETUP_TICKET_MAX_CHARS: usize = 512;
+/// 占位符词表封闭（协议 §5.7；扩展须协议修订）。
+pub const GUIDANCE_PLACEHOLDERS: [&str; 3] = [
+    "{{platform_base_url}}",
+    "{{setup_ticket}}",
+    "{{server_name}}",
+];
+
+/// guidance 命令 target（协议 §5.7）：**不含 install_dir/config_path**——
+/// 落盘位置由 harness 自行决定，Runner 不指定。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuidanceTarget {
+    pub harness_profile: String,
+}
+
+/// guidance 命令 payload 的 guidance 对象（协议 §5.7 字段封闭清单）。
+/// SEM 铸造时完成占位符替换并自检——命令内 body 为**替换后全文**。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuidanceFields {
+    pub template_id: String,
+    pub template_version: String,
+    /// 64 位小写十六进制；Runner 注入前强制比对（template_hash_mismatch）。
+    pub template_sha256: String,
+    /// ≤ 32 KiB；零业务内容、零凭据（`cpk_` 不经提示词通道）。
+    pub template_body: String,
+    /// https/http URI，禁凭据类 query 参数（同 §5.1 download_url 约束）。
+    pub platform_base_url: String,
+    pub server_name: String,
+    /// ≤ 512 字符；凭据级 redaction 对象适用（值永不入日志/审计/journal）。
+    pub setup_ticket: String,
+}
+
+/// guidance offer（协议 §5.7；**无 credential 字段**——凭据不经本命令、
+/// 不经 Runner、不经提示词通道流通）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuidanceOffer {
+    pub command_id: Uuid,
+    pub command_kind: InstallCommandKind,
+    pub target: GuidanceTarget,
+    pub guidance: GuidanceFields,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retries_command_id: Option<Uuid>,
+}
+
+/// discovery 命令 target（协议 §5.8）：`harness_profile` 或 `"*"` 全量盘点。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryTarget {
+    /// `"*"` 表示全量盘点（协议 §5.8）。
+    pub harness_profile: String,
+}
+
+/// discovery 命令 offer（协议 §5.8；无凭据字段）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryOffer {
+    pub command_id: Uuid,
+    pub command_kind: InstallCommandKind,
+    pub target: DiscoveryTarget,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retries_command_id: Option<Uuid>,
+}
+
+/// poll 响应 `commands[]` 元素（0.2.0 起按 `command_kind` 三形并存；共用
+/// 封套、状态机、单槽、redaction 纪律与全部不变量——协议 §5.7 开篇）。
+/// `deny_unknown_fields` 在每个变体结构内全层级生效。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum InstallCommand {
+    HarnessInstall(InstallOffer),
+    HarnessGuidance(GuidanceOffer),
+    HarnessDiscovery(DiscoveryOffer),
+}
+
+impl InstallCommand {
+    pub fn command_id(&self) -> Uuid {
+        match self {
+            InstallCommand::HarnessInstall(offer) => offer.command_id,
+            InstallCommand::HarnessGuidance(offer) => offer.command_id,
+            InstallCommand::HarnessDiscovery(offer) => offer.command_id,
+        }
+    }
+
+    pub fn command_kind(&self) -> InstallCommandKind {
+        match self {
+            InstallCommand::HarnessInstall(_) => InstallCommandKind::HarnessInstall,
+            InstallCommand::HarnessGuidance(_) => InstallCommandKind::HarnessGuidance,
+            InstallCommand::HarnessDiscovery(_) => InstallCommandKind::HarnessDiscovery,
+        }
+    }
+}
+
+// 手写 Deserialize：先按 command_kind 分派再落到变体结构（各变体自身
+// deny_unknown_fields），避免 untagged 尝试序掩盖真实违例原因。
+impl<'de> serde::Deserialize<'de> for InstallCommand {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let kind = value
+            .get("command_kind")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| serde::de::Error::custom("missing command_kind"))?;
+        match kind {
+            "harness_install" => {
+                serde_json::from_value::<InstallOffer>(value).map(InstallCommand::HarnessInstall)
+            }
+            "harness_guidance" => {
+                serde_json::from_value::<GuidanceOffer>(value).map(InstallCommand::HarnessGuidance)
+            }
+            "harness_discovery" => serde_json::from_value::<DiscoveryOffer>(value)
+                .map(InstallCommand::HarnessDiscovery),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown command_kind: {other}"
+            ))),
+        }
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// discovery 上报（0.2.0，协议 §5.9）
+// ---------------------------------------------------------------------------
+
+/// tool_id 闭集词表（0.2.0；扩展随协议修订）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryToolId {
+    #[serde(rename = "opencode-cli")]
+    OpencodeCli,
+    #[serde(rename = "opencode-desktop")]
+    OpencodeDesktop,
+    #[serde(rename = "z-code")]
+    ZCode,
+    #[serde(rename = "deepseek-harness")]
+    DeepseekHarness,
+    #[serde(rename = "codex")]
+    Codex,
+    #[serde(rename = "trae")]
+    Trae,
+    #[serde(rename = "workbuddy")]
+    Workbuddy,
+}
+
+impl DiscoveryToolId {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DiscoveryToolId::OpencodeCli => "opencode-cli",
+            DiscoveryToolId::OpencodeDesktop => "opencode-desktop",
+            DiscoveryToolId::ZCode => "z-code",
+            DiscoveryToolId::DeepseekHarness => "deepseek-harness",
+            DiscoveryToolId::Codex => "codex",
+            DiscoveryToolId::Trae => "trae",
+            DiscoveryToolId::Workbuddy => "workbuddy",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryOs {
+    Windows,
+    Linux,
+}
+
+impl DiscoveryOs {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DiscoveryOs::Windows => "windows",
+            DiscoveryOs::Linux => "linux",
+        }
+    }
+}
+
+/// detected 枚举（协议 §5.9）：`n/a` = 工具在该 OS 官方不支持（探测矩阵恒
+/// no）；`unknown` 仅用于探测手段本身失效（如实上报，不推断补齐）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiscoveryDetected {
+    #[serde(rename = "yes")]
+    Yes,
+    #[serde(rename = "no")]
+    No,
+    #[serde(rename = "n/a")]
+    NotApplicable,
+    #[serde(rename = "unknown")]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryMethod {
+    Exec,
+    InstallTrace,
+    ConfigPresent,
+}
+
+/// guidance_channel 枚举（协议 §5.9）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryGuidanceChannel {
+    CliHeadless,
+    Conditional,
+    None,
+    Unverified,
+}
+
+/// discovery 上报的单工具事实（协议 §5.9 tools[] 元素）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryToolReport {
+    pub tool_id: DiscoveryToolId,
+    pub os: DiscoveryOs,
+    pub detected: DiscoveryDetected,
+    pub method: Vec<DiscoveryMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_paths: Option<Vec<String>>,
+    /// true|false|null——null = 检测受限，如实透传不推断（§5.9 规范）。
+    pub mcp_registered: Option<bool>,
+    /// ≤256 字符（如 `global_path_unverified` / `trust_state_not_visible`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicate_detail: Option<String>,
+    pub guidance_channel: DiscoveryGuidanceChannel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryTrigger {
+    EnrollFirstCheck,
+    StartupFirstCheck,
+    Command,
+    ManualRetry,
+}
+
+/// discovery 端点请求 payload（协议 §5.9；本端点数据零凭据、零业务内容）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryReportPayload {
+    /// Runner 铸造；幂等键（payload hash 比对，冲突 409 DISCOVERY_CONFLICT）。
+    pub discovery_id: Uuid,
+    pub trigger: DiscoveryTrigger,
+    /// trigger=command 时必填，归属校验同 §6。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<Uuid>,
+    pub sampled_at: chrono::DateTime<chrono::Utc>,
+    pub tools: Vec<DiscoveryToolReport>,
+    /// ≤256 字符；redaction 纪律同 §5.3。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DiscoveryReportResult {
+    pub discovery_id: Uuid,
+    pub disposition: InstallFactDisposition,
+    /// trigger=command 且归属校验通过的首报把命令落 succeeded 终态（§5.8）；
+    /// 自主上报为 null。重放 duplicate 时原样回显（幂等不改终态）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_state: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// setup_ticket 兑换（0.2.0；承载形态随 TBD-S1 呈报，O-138-5 归 Owner 裁定）
+// ---------------------------------------------------------------------------
+
+/// 兑换请求（Ticket 即持有证明；无会话、无其他凭据字段——字段封闭）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupTicketRedeemPayload {
+    /// 一次性票据原值（≤512 字符）；兑换成功即吊销。
+    pub ticket: String,
+}
+
+/// 兑换响应：MCP 注册信息 + cpk_ 凭据（TB-013 偏差①：平台引导安装端点响应
+/// 体，OC-138-4 已批准；本响应体永不落 SEM 日志/审计——审计只记 ticket
+/// 指纹）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupTicketRedeemResult {
+    pub server_name: String,
+    pub url: String,
+    pub header_name: String,
+    pub transport: McpTransport,
+    pub credential: InstallCredential,
+}
+
+// ---------------------------------------------------------------------------
 // poll / receipt / progress / result（协议 §5.2–§5.4）
 // ---------------------------------------------------------------------------
 
@@ -281,8 +672,9 @@ fn default_install_wait_ms() -> u64 {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct InstallPollResult {
+    /// 0.2.0 起三 kind 并存；仍至多一条（单槽跨 kind 共用，协议 §5.7）。
     #[serde(default)]
-    pub commands: Vec<InstallOffer>,
+    pub commands: Vec<InstallCommand>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -526,6 +918,171 @@ pub fn validate_install_poll_wait(wait_ms: u64) -> Result<(), String> {
         Err(format!(
             "wait_ms must be within [0, {INSTALL_POLL_WAIT_MAX_MS}]"
         ))
+    }
+}
+
+/// guidance offer 全字段白名单校验（§5.7 字段封闭 + 格式约束；SEM 铸造时
+/// 与 Runner 注入前双侧共用）。setup_ticket redaction 纪律：本函数的 Err
+/// detail 不回显 ticket 值。
+pub fn validate_guidance_shape(offer: &GuidanceOffer) -> Result<(), String> {
+    let target = &offer.target;
+    if target.harness_profile.is_empty() || target.harness_profile.chars().count() > 128 {
+        return Err("payload.target.harness_profile must be 1..128 characters".into());
+    }
+    let guidance = &offer.guidance;
+    if guidance.template_id.is_empty() || guidance.template_id.chars().count() > 128 {
+        return Err("payload.guidance.template_id must be 1..128 characters".into());
+    }
+    if guidance.template_version.is_empty() || guidance.template_version.chars().count() > 32 {
+        return Err("payload.guidance.template_version must be 1..32 characters".into());
+    }
+    if !is_sha256_hex(&guidance.template_sha256) {
+        return Err("payload.guidance.template_sha256 must be 64 lowercase hex characters".into());
+    }
+    if guidance.template_body.is_empty() || guidance.template_body.len() > TEMPLATE_BODY_MAX_BYTES {
+        return Err("payload.guidance.template_body must be 1..32768 bytes".into());
+    }
+    // 占位符词表封闭：body 内出现的 {{...}} 全部必须属于封闭词表
+    // （SEM 铸造时已替换——替换后产物不应残留任何占位符；本函数按
+    // 「不得出现词表外占位符」校验，残留词表内占位符由铸造自检拒绝）。
+    let mut rest = guidance.template_body.as_str();
+    while let Some(start) = rest.find("{{") {
+        let Some(end) = rest[start..].find("}}") else {
+            return Err(
+                "payload.guidance.template_body contains an unterminated placeholder".into(),
+            );
+        };
+        let token = &rest[start..start + end + 2];
+        if !GUIDANCE_PLACEHOLDERS.contains(&token) {
+            return Err(
+                "payload.guidance.template_body contains a placeholder outside the closed \
+                 vocabulary"
+                    .into(),
+            );
+        }
+        rest = &rest[start + end + 2..];
+    }
+    if !is_plain_http_url(&guidance.platform_base_url) {
+        return Err(
+            "payload.guidance.platform_base_url must be an http/https URI without query or \
+             fragment"
+                .into(),
+        );
+    }
+    if guidance.server_name.is_empty() || guidance.server_name.chars().count() > 128 {
+        return Err("payload.guidance.server_name must be 1..128 characters".into());
+    }
+    // TB-013：cpk_ 凭据不经提示词通道——template_body 不得出现 cpk_ 前缀值。
+    if guidance.template_body.contains("cpk_") {
+        return Err(
+            "payload.guidance.template_body must not carry credential values (TB-013)".into(),
+        );
+    }
+    if guidance.setup_ticket.is_empty() || guidance.setup_ticket.len() > SETUP_TICKET_MAX_CHARS {
+        return Err("payload.guidance.setup_ticket must be 1..512 characters".into());
+    }
+    Ok(())
+}
+
+/// discovery offer 校验（§5.8）：harness_profile 1..128 或 `"*"` 全量盘点。
+pub fn validate_discovery_shape(offer: &DiscoveryOffer) -> Result<(), String> {
+    let profile = offer.target.harness_profile.as_str();
+    if profile == "*" {
+        return Ok(());
+    }
+    if profile.is_empty() || profile.chars().count() > 128 {
+        return Err("payload.target.harness_profile must be 1..128 characters or \"*\"".into());
+    }
+    Ok(())
+}
+
+/// discovery 上报校验（§5.9）：tool_id 闭集（serde 层强制）、method 重复项
+/// 拒绝、mcp_registered 三态透传（null 合法）、文本字段长度上限。
+pub fn validate_discovery_report_shape(report: &DiscoveryReportPayload) -> Result<(), String> {
+    if report.tools.is_empty() {
+        return Err("payload.tools must not be empty".into());
+    }
+    if report.tools.len() > 32 {
+        return Err("payload.tools exceeds 32 entries".into());
+    }
+    let mut seen = std::collections::HashSet::new();
+    for tool in &report.tools {
+        if !seen.insert(tool.tool_id) {
+            return Err("payload.tools contains duplicate tool_id entries".into());
+        }
+        if tool.method.len() > 3 {
+            return Err("payload.tools[].method exceeds 3 entries".into());
+        }
+        if let Some(version) = tool.version.as_deref() {
+            if version.is_empty() || version.chars().count() > 128 {
+                return Err("payload.tools[].version must be 1..128 characters".into());
+            }
+        }
+        if let Some(paths) = tool.config_paths.as_deref() {
+            if paths.len() > 16 {
+                return Err("payload.tools[].config_paths exceeds 16 entries".into());
+            }
+            for path in paths {
+                if path.is_empty() || path.chars().count() > 512 {
+                    return Err(
+                        "payload.tools[].config_paths entries must be 1..512 characters".into(),
+                    );
+                }
+            }
+        }
+        if let Some(detail) = tool.predicate_detail.as_deref() {
+            if detail.chars().count() > INSTALL_DETAIL_MAX_CHARS {
+                return Err("payload.tools[].predicate_detail exceeds 256 characters".into());
+            }
+        }
+    }
+    validate_detail_shape(report.detail.as_deref())?;
+    // trigger=command 必带 command_id（§5.9）。
+    if report.trigger == DiscoveryTrigger::Command && report.command_id.is_none() {
+        return Err("payload.command_id is required when trigger=command".into());
+    }
+    Ok(())
+}
+
+/// kind × result 形状校验（§5.4 + §5.8）：failed 必带 phase+reason_code 且
+/// (reason_code, phase, kind) 三元配对合法；succeeded 必省 reason_code；
+/// `harness_discovery` 不可 failed（§5.8 无 reason_code 通道）。
+pub fn validate_result_shape_for_kind(
+    kind: InstallCommandKind,
+    payload: &InstallResultPayload,
+) -> Result<(), String> {
+    match payload.outcome {
+        InstallOutcome::Succeeded => {
+            if payload.reason_code.is_some() {
+                return Err("payload.reason_code must be absent for succeeded".into());
+            }
+            Ok(())
+        }
+        InstallOutcome::Failed => {
+            if kind == InstallCommandKind::HarnessDiscovery {
+                return Err(
+                    "harness_discovery commands cannot fail (protocol §5.8); report \
+                     detected=unknown and land succeeded"
+                        .into(),
+                );
+            }
+            let Some(phase) = payload.phase else {
+                return Err("payload.phase is required for failed".into());
+            };
+            let Some(reason_code) = payload.reason_code else {
+                return Err("payload.reason_code is required for failed".into());
+            };
+            if !reason_code.allows_kind(kind) {
+                return Err("payload.reason_code is not registered for this command kind".into());
+            }
+            if !reason_code.allows_phase(phase) {
+                return Err("payload.reason_code is not registered for the reported phase".into());
+            }
+            if !phase.allowed_for_kind(kind) {
+                return Err("payload.phase is outside the phase vocabulary for this kind".into());
+            }
+            Ok(())
+        }
     }
 }
 
