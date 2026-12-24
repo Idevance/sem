@@ -105,6 +105,8 @@ pub struct RunnerChannelState {
     pub pool: PgPool,
     /// 数据通道派发资格谓词参数（协议草案 §12；默认值见结构文档）。
     pub dispatch: DataDispatchPolicy,
+    /// 安装命令通道（IVP-SEM-RUNNER-INSTALL-001）：凭据保险库 + stale 超时窗。
+    pub install: crate::identity::install_api::InstallChannelConfig,
 }
 
 /// 派发资格谓词的可调参数（`RUNNER-SEM-DATA-CHANNEL-V1-DRAFT` §12）。
@@ -216,6 +218,12 @@ pub fn router(state: Arc<RunnerChannelState>) -> Router {
         )
         // Data Channel V1：同一 gate（mode/authority）之下，另有会话层。
         .merge(super::data_api::data_routes(state.clone()))
+        // Install Channel V1（IVP-SEM-RUNNER-INSTALL-001）：同一 gate + 同一
+        // data-channel 会话层（协议 §2：不重铸会话、不引入新凭据体系）。
+        .merge(super::install_api::install_routes(state.clone()))
+        // 0.2.0 setup_ticket 兑换面（承载形态随 TBD-S1 呈报，O-138-5 归 Owner
+        // 裁定）：同一 gate，无会话头——Ticket 即持有证明（harness 非 Runner）。
+        .merge(super::install_api::harness_setup_routes())
         .layer(middleware::from_fn_with_state(state.clone(), gate))
         .with_state(state)
 }

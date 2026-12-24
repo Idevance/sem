@@ -34,6 +34,9 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 sha2 = "0.10"
 base64 = "0.22"
 rand = "0.8"
+# 安装通道凭据静态加密（O-3 实现级定案：AES-256-GCM；密钥来自
+# SEM_INSTALL_CREDENTIAL_KEY，fail-closed）。
+aes-gcm = { version = "0.10", features = ["std"] }
 # 平台↔SEM 契约与 D-04 签名原语：与 SDK 同源（path 引用，含未发布的服务端
 # 验签/响应签名器；SDK 下次发版随 0.2.0 对齐）。exclude 的子树按外部 crate
 # 对待：path 依赖必须带 version。

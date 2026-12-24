@@ -66,6 +66,7 @@ fn runner_router_with_authority(
         ports: Arc::new(test_ports(key)),
         pool,
         dispatch: Default::default(),
+        install: Default::default(),
     };
     sem_infrastructure::identity::router(Arc::new(state))
 }
