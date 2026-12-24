@@ -704,6 +704,103 @@ async fn result_idempotency_and_terminal_guard(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn download_failed_reason_is_registered_for_install_results(pool: PgPool) {
+    // DEV-TASK-135 修复轮 F-1③（评审 DEV-REVIEW-142 F-1）：download 相位
+    // 失败以 provisional download_failed@download 上报——/install/results
+    // 正常受理并落终态 failed(download, download_failed)；误配对
+    // hash_mismatch@download 依旧拒绝（闭集配对不放宽）。
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let vault = test_vault();
+    let app = runner_router_with(
+        pool.clone(),
+        sem_key.clone(),
+        InstallChannelConfig {
+            vault: Some(vault.clone()),
+            stale_timeout_seconds: 21600,
+        },
+    );
+    let ports = test_ports(sem_key.clone());
+    let runner_key = SigningKey::from_bytes(&[27u8; 32]);
+    let (computer_id, _) = enroll(&app, &pool, &ports, &runner_key).await;
+    let session_id = open_session(&app, &sem_public, &runner_key, computer_id).await;
+    let runner_id: Uuid = sqlx::query_scalar("SELECT runner_id FROM runner WHERE computer_id = $1")
+        .bind(computer_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let command_id = mint(&pool, Some(&vault), runner_id).await;
+    let (_, _) = install_poll(&app, &session_id, 0).await;
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "receipts",
+        json!({ "command_id": command_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // download 失败终态：provisional download_failed @ download 受理。
+    let (status, body) = install_post(
+        &app,
+        &session_id,
+        "results",
+        json!({
+            "result_id": Uuid::new_v4(),
+            "command_id": command_id,
+            "outcome": "failed",
+            "phase": "download",
+            "reason_code": "download_failed",
+            "detail": "artifact download failed",
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "download_failed result: {body}"
+    );
+    assert_eq!(command_state(&pool, command_id).await.0, "failed");
+    let (phase, reason): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT failed_phase, reason_code FROM runner_install_command WHERE command_id = $1",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(phase.as_deref(), Some("download"));
+    assert_eq!(reason.as_deref(), Some("download_failed"));
+
+    // 误配对 hash_mismatch @ download 仍被拒绝（注册表闭集不放宽）。
+    let command_id = mint(&pool, Some(&vault), runner_id).await;
+    let (_, _) = install_poll(&app, &session_id, 0).await;
+    let (status, _) = install_post(
+        &app,
+        &session_id,
+        "receipts",
+        json!({ "command_id": command_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = install_post(
+        &app,
+        &session_id,
+        "results",
+        json!({
+            "result_id": Uuid::new_v4(),
+            "command_id": command_id,
+            "outcome": "failed",
+            "phase": "download",
+            "reason_code": "hash_mismatch",
+            "detail": "mislabelled download failure",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "mispair: {body}");
+    assert_ne!(command_state(&pool, command_id).await.0, "failed");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn cross_runner_commands_are_404(pool: PgPool) {
     let sem_key = service_key();
     let sem_public = sem_key.signing().verifying_key();

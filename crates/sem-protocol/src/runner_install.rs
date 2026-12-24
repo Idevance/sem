@@ -174,6 +174,15 @@ pub enum McpTransport {
 pub enum InstallReasonCode {
     HashMismatch,
     PathOutsideRoot,
+    /// download 相位失败归类（DEV-TASK-135 修复轮 F-1②）。**provisional
+    /// 实现级增量**：协议 0.2.0 闭集尚无 download 相位失败码（hash_mismatch
+    /// 仅配 verify），此前 download 失败被误标 hash_mismatch@download——
+    /// 注册表配对违规（评审 DEV-REVIEW-142 F-1，MAJOR）。本码在 SEM +
+    /// window + linux 三端同一修复分支集中注册、同发；协议增量提案
+    /// （reason_code 注册表新增 `download_failed` @ download，minor 演进）
+    /// 随分支注记文件 `docs/install-channel-fix-round-notes.md` 呈报
+    /// Owner，**协议记录本身零改动**。批准前不得视作协议已批准语义。
+    DownloadFailed,
     CredentialUnavailable,
     InstallFailed,
     ConfigureFailed,
@@ -191,6 +200,7 @@ impl InstallReasonCode {
         match self {
             InstallReasonCode::HashMismatch => "hash_mismatch",
             InstallReasonCode::PathOutsideRoot => "path_outside_root",
+            InstallReasonCode::DownloadFailed => "download_failed",
             InstallReasonCode::CredentialUnavailable => "credential_unavailable",
             InstallReasonCode::InstallFailed => "install_failed",
             InstallReasonCode::ConfigureFailed => "configure_failed",
@@ -210,6 +220,7 @@ impl InstallReasonCode {
             InstallReasonCode::PathOutsideRoot => {
                 phase == InstallPhase::Download || phase == InstallPhase::Verify
             }
+            InstallReasonCode::DownloadFailed => phase == InstallPhase::Download,
             InstallReasonCode::CredentialUnavailable => phase == InstallPhase::Configure,
             InstallReasonCode::InstallFailed => phase == InstallPhase::Install,
             InstallReasonCode::ConfigureFailed => phase == InstallPhase::Configure,
@@ -223,11 +234,13 @@ impl InstallReasonCode {
     }
 
     /// reason_code × command_kind 注册（§5.4：guidance 专属码只对 guidance
-    /// 合法；0.1.0 六码只对 harness_install 合法）。
+    /// 合法；0.1.0 六码只对 harness_install 合法；download_failed 为
+    /// harness_install 专属 provisional 增量）。
     pub fn allows_kind(self, kind: InstallCommandKind) -> bool {
         match self {
             InstallReasonCode::HashMismatch
             | InstallReasonCode::PathOutsideRoot
+            | InstallReasonCode::DownloadFailed
             | InstallReasonCode::CredentialUnavailable
             | InstallReasonCode::InstallFailed
             | InstallReasonCode::ConfigureFailed
@@ -942,25 +955,16 @@ pub fn validate_guidance_shape(offer: &GuidanceOffer) -> Result<(), String> {
     if guidance.template_body.is_empty() || guidance.template_body.len() > TEMPLATE_BODY_MAX_BYTES {
         return Err("payload.guidance.template_body must be 1..32768 bytes".into());
     }
-    // 占位符词表封闭：body 内出现的 {{...}} 全部必须属于封闭词表
-    // （SEM 铸造时已替换——替换后产物不应残留任何占位符；本函数按
-    // 「不得出现词表外占位符」校验，残留词表内占位符由铸造自检拒绝）。
-    let mut rest = guidance.template_body.as_str();
-    while let Some(start) = rest.find("{{") {
-        let Some(end) = rest[start..].find("}}") else {
-            return Err(
-                "payload.guidance.template_body contains an unterminated placeholder".into(),
-            );
-        };
-        let token = &rest[start..start + end + 2];
-        if !GUIDANCE_PLACEHOLDERS.contains(&token) {
-            return Err(
-                "payload.guidance.template_body contains a placeholder outside the closed \
-                 vocabulary"
-                    .into(),
-            );
-        }
-        rest = &rest[start + end + 2..];
+    // 占位符替换完整性（DEV-TASK-135 修复轮 F-7②：与铸造自检对称——铸造
+    // 自检同样按 `contains("{{") || contains("}}")` 拒绝）：铸造产物必须是
+    // 替换后全文，任何残留占位符（含词表内 token）都不得出现在命令里。
+    // 双 Runner 客户端镜像校验同口径。
+    if guidance.template_body.contains("{{") || guidance.template_body.contains("}}") {
+        return Err(
+            "payload.guidance.template_body must carry the fully replaced product body; \
+             residual placeholders are refused"
+                .into(),
+        );
     }
     if !is_plain_http_url(&guidance.platform_base_url) {
         return Err(
@@ -1227,7 +1231,13 @@ mod tests {
     #[test]
     fn reason_code_phase_pairs() {
         assert!(InstallReasonCode::HashMismatch.allows_phase(InstallPhase::Verify));
+        // hash_mismatch 永不配 download：download 失败归类 provisional
+        // download_failed（DEV-TASK-135 修复轮 F-1②，三端同发）。
         assert!(!InstallReasonCode::HashMismatch.allows_phase(InstallPhase::Download));
+        assert!(InstallReasonCode::DownloadFailed.allows_phase(InstallPhase::Download));
+        assert!(!InstallReasonCode::DownloadFailed.allows_phase(InstallPhase::Verify));
+        assert!(InstallReasonCode::DownloadFailed.allows_kind(InstallCommandKind::HarnessInstall));
+        assert!(!InstallReasonCode::DownloadFailed.allows_kind(InstallCommandKind::HarnessGuidance));
         assert!(InstallReasonCode::PathOutsideRoot.allows_phase(InstallPhase::Download));
         assert!(InstallReasonCode::PathOutsideRoot.allows_phase(InstallPhase::Verify));
         assert!(!InstallReasonCode::PathOutsideRoot.allows_phase(InstallPhase::Install));

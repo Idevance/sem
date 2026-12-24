@@ -3,6 +3,22 @@
 - Status: **已实现**（分支 `feat/install-channel`；对应 `Idevance/dev-ai-om` `protocol/IVP-SEM-RUNNER-INSTALL-001.md` Approved 0.2.0；任务 DEV-TASK-135）
 - Date: 2026-12-24
 - 性质：实现级定案（O-3/O-8/O-9 均为设计候选 133 §12 标注「实现期定案回填」项）；不修改协议已批准语义，仅登记实现所选方案、落点与验收断言。
+- 修订：2026-12-24 DEV-TASK-135 修复轮（DEV-REVIEW-142）增补 §5（F-3 results 接受面显式偏差登记）与 §6（F-1② `download_failed` provisional 注册）。
+
+## 5. F-3 — `/install/results` 接受面偏差（显式登记，2026-12-24 修复轮）
+
+**登记为显式偏差（评审 DEV-REVIEW-142 F-3 的登记选项）**：协议 §5.5 状态机表只定义 `receipt_accepted → result` 迁移；本实现在 `state NOT IN ('retracted','succeeded','failed')` 上接受 result（即 `queued`/`offered` 上的 result 同样落终态）。
+
+- 恢复路径语义：Runner 侧 journal 驱动的回执/结果投递存在「命令已执行但 receipt 报文丢失/SEM 侧状态未迁移」的窗口（at-least-once 投递）；拒绝非 receipt_accepted 上的 result 会把这类命令钉死在非终态直至 stale，运维只能人工重发。接受任意非终态上的 result 使 journal 驱动的恢复路径无需运维介入即可落定。
+- 不放宽任何校验：result 仍过 `validate_result_shape_for_kind`（reason_code × phase × kind 闭集配对）、payload hash 幂等锚、detail redaction 扫描；终态重放仍 409；审计如实记录来源状态。
+- 与协议的关系：这是**实现级接受面放宽**（协议 §5.5 表的严格读法之外），已在本节显式登记；协议记录零改动。若后续 Owner/协议修订收紧为「仅 receipt_accepted 可收 result」，实现按协议口径收紧（删除该分支即可，不影响其他语义）。
+- 落点：`crates/sem-infrastructure/src/identity/install_api.rs` results handler（`state NOT IN (...)` 守卫与来源状态注释）；行为断言散见于 `result_idempotency_and_terminal_guard`（终态重放 409）与状态机测试。
+
+## 6. F-1② — `download_failed` provisional 注册（2026-12-24 修复轮）
+
+- `InstallReasonCode::DownloadFailed`（`crates/sem-protocol/src/runner_install.rs`）为 **provisional 实现级增量**：协议 0.2.0 闭集无 download 相位失败码，download 失败此前被误标 `hash_mismatch`@download（评审 F-1，MAJOR——linux 端 panic、window 端终态结果永远无法发送）。本枚举变体是 SEM 端**单一注册点**（serde 线路值 `download_failed`、`allows_phase = download`、`allows_kind = harness_install`）；DB CHECK 经迁移 `0014_runner_install_download_failed_reason.sql` 同步扩容；OpenAPI/JSON Schema（`docs/protocol/*runner-install-channel-v1*`）枚举同步并在 description 标注 provisional。
+- `hash_mismatch` 保持 verify 专属（「下载成功但校验不符」唯一入口）；既有值语义零变更。
+- 三端同发：window-runner（`SemInstallReasonCodes.DownloadFailed`）与 linux-runner（`REASON_DOWNLOAD_FAILED`）在同一修复分支集中注册。协议增量提案（注册表新增 `download_failed` @ download，minor 演进）见随分支注记 `docs/install-channel-fix-round-notes.md`，由控制会话汇总呈 Owner；**协议记录本身零改动**。
 
 ## 1. O-3 — SEM 侧 `cpk_` 凭据静态加密方案（实现级定案）
 

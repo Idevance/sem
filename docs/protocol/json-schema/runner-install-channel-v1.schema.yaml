@@ -106,9 +106,14 @@ $defs:
                    probe, dispatch, guide]
           reason_code:
             type: string
-            enum: [hash_mismatch, path_outside_root, credential_unavailable,
-                   install_failed, configure_failed, validate_failed,
-                   harness_not_detected, no_guidance_channel,
+            description: >-
+              download_failed @ download is the PROVISIONAL implementation
+              increment of the DEV-TASK-135 fix round (DEV-REVIEW-142 F-1):
+              three-end simultaneous release, pending the protocol increment
+              proposal; hash_mismatch stays verify-only.
+            enum: [hash_mismatch, path_outside_root, download_failed,
+                   credential_unavailable, install_failed, configure_failed,
+                   validate_failed, harness_not_detected, no_guidance_channel,
                    template_hash_mismatch, guidance_not_completed,
                    ticket_redeem_failed]
           installed_version: { type: string }
