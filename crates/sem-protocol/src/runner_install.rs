@@ -383,6 +383,22 @@ pub const GUIDANCE_PLACEHOLDERS: [&str; 3] = [
     "{{server_name}}",
 ];
 
+/// 替换后产物中仍残留的已注册占位符（按封闭集顺序；空 = 自检通过）。
+///
+/// 自检语义（INSTALL-001 0.2.1「无残留占位符」；DEV-TASK-145 T-3 收窄，
+/// Owner 2026-12-25 裁决 ③）：逐个扫描占位符封闭集的具体 `{{name}}` 形态，
+/// 不再拒绝一切双括号——含 JSON 示例（相邻闭括号 `}}`）的模板不再误拒
+/// （DEV-TASK-135 真机 v2 形态注册成功但铸不出）。词表外形态（如
+/// `{{unknown}}`）不属本谓词：模板登记层已拒绝一切词表外/未闭合
+/// `{{...}}`；残余漏检面 = 未知形态占位符（如实登记的边界）。
+pub fn leftover_registered_placeholders(body: &str) -> Vec<&'static str> {
+    GUIDANCE_PLACEHOLDERS
+        .iter()
+        .copied()
+        .filter(|token| body.contains(*token))
+        .collect()
+}
+
 /// guidance 命令 target（协议 §5.7）：**不含 install_dir/config_path**——
 /// 落盘位置由 harness 自行决定，Runner 不指定。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -955,16 +971,18 @@ pub fn validate_guidance_shape(offer: &GuidanceOffer) -> Result<(), String> {
     if guidance.template_body.is_empty() || guidance.template_body.len() > TEMPLATE_BODY_MAX_BYTES {
         return Err("payload.guidance.template_body must be 1..32768 bytes".into());
     }
-    // 占位符替换完整性（DEV-TASK-135 修复轮 F-7②：与铸造自检对称——铸造
-    // 自检同样按 `contains("{{") || contains("}}")` 拒绝）：铸造产物必须是
-    // 替换后全文，任何残留占位符（含词表内 token）都不得出现在命令里。
-    // 双 Runner 客户端镜像校验同口径。
-    if guidance.template_body.contains("{{") || guidance.template_body.contains("}}") {
-        return Err(
+    // 占位符替换完整性（DEV-TASK-135 修复轮 F-7②引入；DEV-TASK-145 T-3 收窄：
+    // 与铸造自检同口径——按封闭集逐名扫描 `{{name}}` 残留并报出占位符名，
+    // 不再拒绝一切双括号，含 JSON 示例（相邻闭括号）的模板不再误拒）：
+    // 铸造产物必须是替换后全文，任何已注册占位符不得残留在命令里。
+    // 双 Runner 客户端镜像校验须随此口径对齐（runner 仓另行处置）。
+    let leftover = leftover_registered_placeholders(&guidance.template_body);
+    if !leftover.is_empty() {
+        return Err(format!(
             "payload.guidance.template_body must carry the fully replaced product body; \
-             residual placeholders are refused"
-                .into(),
-        );
+             unreplaced registered placeholder(s): {}",
+            leftover.join(", ")
+        ));
     }
     if !is_plain_http_url(&guidance.platform_base_url) {
         return Err(

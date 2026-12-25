@@ -2666,3 +2666,230 @@ async fn guidance_detail_ticket_echo_rejected(pool: PgPool) {
             .unwrap();
     assert_eq!(stored.0, 0, "rejected fact must not persist");
 }
+
+// ---------------------------------------------------------------------------
+// DEV-TASK-145 T-3：铸造自检语义收窄（INSTALL-001 0.2.1「无残留占位符」）。
+// 旧自检 `contains("{{")||contains("}}")` 禁一切双括号，误拒含 JSON 示例
+// （相邻闭括号）的模板（135 真机 v2 形态注册成功但铸不出）；收窄为逐个
+// 扫描占位符封闭集的具体 {{name}} 形态残留并报出占位符名。零协议变更。
+// ---------------------------------------------------------------------------
+
+/// 自定义模板/版本/服务名的铸造入口（T-3 对抗形态用）。
+async fn mint_guidance_named(
+    pool: &PgPool,
+    vault: Option<&CredentialVault>,
+    runner_id: Uuid,
+    template_id: &str,
+    template_version: &str,
+    server_name: &str,
+) -> Result<Uuid, sem_infrastructure::identity::install_api::GuidanceMintError> {
+    let spec = sem_infrastructure::identity::install_api::MintGuidanceSpec {
+        runner_id,
+        harness_profile: "opencode".into(),
+        template_id: template_id.into(),
+        template_version: template_version.into(),
+        platform_base_url: "http://10.1.1.20".into(),
+        server_name: server_name.into(),
+        redeem_registration: rinst::McpRegistration {
+            server_name: "idevance".into(),
+            url: "http://10.1.1.20:18090/mcp".into(),
+            header_name: "Authorization".into(),
+            transport: rinst::McpTransport::Http,
+        },
+        redeem_credential_value: "cpk-guidance-secret-9f2b".into(),
+        redeem_credential_key_id: "platform-key-1".into(),
+        operator: "ops-operator-1".into(),
+        retries_command_id: None,
+    };
+    sem_infrastructure::identity::install_api::mint_guidance_command(
+        pool,
+        vault,
+        spec,
+        sem_infrastructure::identity::install_api::SETUP_TICKET_TTL_SECS,
+    )
+    .await
+}
+
+/// 谓词单元测试：封闭集逐名扫描的覆盖与边界（无 DB）。
+#[test]
+fn leftover_registered_placeholders_scans_closed_vocabulary() {
+    use sem_protocol::runner_install::leftover_registered_placeholders;
+
+    // 单残留：精确 {{name}} 形态命中并报名。
+    assert_eq!(
+        leftover_registered_placeholders("a {{setup_ticket}} b"),
+        vec!["{{setup_ticket}}"]
+    );
+    // 多残留按封闭集顺序（platform_base_url → setup_ticket → server_name）。
+    assert_eq!(
+        leftover_registered_placeholders("{{server_name}} then {{platform_base_url}}"),
+        vec!["{{platform_base_url}}", "{{server_name}}"]
+    );
+    // JSON 相邻闭括号不再是残留（v2 真机误拒形态的核心正例）。
+    assert!(leftover_registered_placeholders("{\"mcp\":{\"a\":{\"enabled\":true}}}").is_empty());
+    assert!(leftover_registered_placeholders("{\"payload\":{\"ticket\":\"x\"}} done").is_empty());
+    // 无括号正文。
+    assert!(leftover_registered_placeholders("plain text, no braces at all").is_empty());
+    // 词表外形态不属本谓词（登记层已拒绝一切词表外/未闭合 {{...}}；
+    // 漏检面 = 未知形态占位符——如实登记的边界）。
+    assert!(
+        leftover_registered_placeholders("{{unknown_name}} {{platform_base_ur}}").is_empty(),
+        "词表外/错名形态由模板登记层拒绝，不属铸造自检谓词"
+    );
+    // 占位符名作为普通子串（无精确 {{name}} 形态）不误报。
+    assert!(leftover_registered_placeholders("use platform_base_url without braces").is_empty());
+    // 精确 token 后缀仍算残留（是 token 即残留）。
+    assert_eq!(
+        leftover_registered_placeholders("{{platform_base_url}}X"),
+        vec!["{{platform_base_url}}"]
+    );
+}
+
+/// 正例（135 真机 v2 被误拒形态）：含 JSON 示例（相邻闭括号）的完整模板
+/// 可注册、可铸造；产物保留 JSON 邻接括号、零已注册 token 残留、审计链
+/// 自检字段 passed。
+#[sqlx::test(migrations = "../../migrations")]
+async fn guidance_mint_accepts_json_example_template(pool: PgPool) {
+    init_log();
+    let ctx = setup_ctx(&pool, true, 7).await;
+    let vault = ctx.vault;
+    let runner_id = ctx.runner_id;
+
+    let body = "引导步骤：\n\
+         1. 携带一次性票据 {{setup_ticket}} 兑换注册信息，请求体原样：\n\
+         {\"message_type\":\"runner.harness.setup_redeem\",\"payload\":{\"ticket\":\"{{setup_ticket}}\"}}\n\
+         2. 配置文件示例（形状必须一致）：\n\
+         {\"mcp\":{\"{{server_name}}\":{\"type\":\"remote\",\"url\":\"{{platform_base_url}}/mcp\",\"enabled\":true}}}\n\
+         3. 完成后确认工具列表出现 {{server_name}}。";
+    // 嵌套 JSON 的相邻闭括号（}}）在模板原文层即存在——旧自检在此误拒。
+    assert!(body.contains("}"));
+    sem_infrastructure::identity::install_api::register_guidance_template(
+        &pool,
+        "json-example-template",
+        "v1",
+        body,
+    )
+    .await
+    .expect("register json-example template");
+
+    let command_id = mint_guidance_named(
+        &pool,
+        Some(&vault),
+        runner_id,
+        "json-example-template",
+        "v1",
+        "idevance",
+    )
+    .await
+    .expect("mint json-example guidance (old self-check rejected this shape)");
+
+    let (product,): (String,) =
+        sqlx::query_as("SELECT template_body FROM runner_install_command WHERE command_id = $1")
+            .bind(command_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    // JSON 示例保留（含相邻闭括号）；已注册占位符零残留。
+    assert!(
+        product.contains("{\"mcp\":{"),
+        "JSON example kept: {product}"
+    );
+    assert!(product.contains("true}}"), "adjacent closing braces kept");
+    for token in rinst::GUIDANCE_PLACEHOLDERS {
+        assert!(!product.contains(token), "no leftover {token}: {product}");
+    }
+    assert!(product.contains("http://10.1.1.20/mcp"));
+    assert!(product.contains("\"idevance\""));
+
+    // 铸造审计链五字段仍在、自检结果 passed。
+    let (detail,): (Value,) = sqlx::query_as(
+        "SELECT detail FROM runner_install_audit \
+         WHERE action = 'guidance.minted' AND command_id = $1",
+    )
+    .bind(command_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(detail["placeholder_replacement_check"], "passed");
+    assert_eq!(detail["template_id"], "json-example-template");
+}
+
+/// 负例：任何已注册占位符未被替换 → 拒绝且报出具体占位符名。
+/// 经 mint 公开 API 构造残留只能走「替换值内嵌占位符」对抗形态
+/// （str::replace 不重扫替换文本）；命令零落库。
+#[sqlx::test(migrations = "../../migrations")]
+async fn guidance_mint_rejects_unreplaced_placeholder_and_names_it(pool: PgPool) {
+    init_log();
+    let ctx = setup_ctx(&pool, true, 7).await;
+    let vault = ctx.vault;
+    let runner_id = ctx.runner_id;
+    register_template(&pool).await;
+
+    // 对抗 1：替换值内嵌另一已注册占位符（后步替换不重扫前步产物）。
+    let err = mint_guidance_named(
+        &pool,
+        Some(&vault),
+        runner_id,
+        "idevance-mcp-setup",
+        "v1",
+        "idevance-{{platform_base_url}}",
+    )
+    .await
+    .unwrap_err();
+    match &err {
+        sem_infrastructure::identity::install_api::GuidanceMintError::Invalid(detail) => {
+            assert!(
+                detail.contains("{{platform_base_url}}"),
+                "must name the leftover placeholder: {detail}"
+            );
+            assert!(detail.contains("self-check"), "{detail}");
+        }
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+
+    // 对抗 2：自指 token——替换值含自身占位符名。
+    let err = mint_guidance_named(
+        &pool,
+        Some(&vault),
+        runner_id,
+        "idevance-mcp-setup",
+        "v1",
+        "{{server_name}}",
+    )
+    .await
+    .unwrap_err();
+    match &err {
+        sem_infrastructure::identity::install_api::GuidanceMintError::Invalid(detail) => {
+            assert!(detail.contains("{{server_name}}"), "{detail}");
+        }
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+
+    // 对抗 3：双残留一次报全（封闭集顺序）。
+    let err = mint_guidance_named(
+        &pool,
+        Some(&vault),
+        runner_id,
+        "idevance-mcp-setup",
+        "v1",
+        "{{setup_ticket}}-{{server_name}}",
+    )
+    .await
+    .unwrap_err();
+    match &err {
+        sem_infrastructure::identity::install_api::GuidanceMintError::Invalid(detail) => {
+            assert!(detail.contains("{{setup_ticket}}"), "{detail}");
+            assert!(detail.contains("{{server_name}}"), "{detail}");
+        }
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+
+    // 三次拒绝均零落库（自检在事务内失败 → 回滚，单槽未占用）。
+    let (n,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM runner_install_command WHERE runner_id = $1")
+            .bind(runner_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(n, 0, "rejected mints must not persist");
+}

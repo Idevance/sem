@@ -1845,17 +1845,22 @@ pub async fn mint_guidance_command(
     fill_random(&mut ticket_bytes)
         .map_err(|_| GuidanceMintError::Invalid("random source unavailable for ticket".into()))?;
     let ticket_value = base64_url_encode(&ticket_bytes);
-    // 占位符封闭替换 + 自检：词表内占位符全部替换；替换后产物不得残留任何
-    // {{...}}（封闭替换自检结果进审计链）。ticket 已在上方签发——三占位符
-    // 一次性直接替换为终值。
+    // 占位符封闭替换 + 自检：词表内占位符全部替换；替换后产物按封闭集逐名
+    // 扫描残留并报出具体占位符（INSTALL-001 0.2.1「无残留占位符」；T-3 收窄
+    // ——不再拒绝一切双括号，含 JSON 示例（相邻闭括号）的模板不再误拒，
+    // 135 真机 v2 形态）。ticket 已在上方签发——三占位符一次性直接替换为
+    // 终值；替换值内嵌的占位符形态由本自检兜底（str::replace 不重扫替换文本）。
     let product_body = template_body
         .replace("{{platform_base_url}}", &spec.platform_base_url)
         .replace("{{setup_ticket}}", &ticket_value)
         .replace("{{server_name}}", &spec.server_name);
-    if product_body.contains("{{") || product_body.contains("}}") {
-        return Err(GuidanceMintError::Invalid(
-            "placeholder replacement self-check failed (leftover placeholder)".into(),
-        ));
+    let leftover = rinst::leftover_registered_placeholders(&product_body);
+    if !leftover.is_empty() {
+        return Err(GuidanceMintError::Invalid(format!(
+            "placeholder replacement self-check failed: unreplaced registered \
+             placeholder(s): {}",
+            leftover.join(", ")
+        )));
     }
     let ticket_sha256 = template_sha256_hex(&ticket_value);
     let credential_fingerprint =
