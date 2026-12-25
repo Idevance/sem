@@ -2495,7 +2495,7 @@ async fn claim_parks_on_execution_lock_without_holding_delivery_lock(pool: PgPoo
     .await
     .unwrap();
     sqlx::query(
-        "UPDATE execution_delivery SET release_requested_at = now() \
+        "UPDATE execution_delivery SET state = 'retracted', release_requested_at = now() \
          WHERE execution_id = $1 AND release_requested_at IS NULL \
          AND state IN ('delivered', 'receipt_accepted')",
     )

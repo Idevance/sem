@@ -4,7 +4,7 @@ use sem_infrastructure::allocator::{
     allocate_one, reconcile_one_missing_outbox, reconcile_one_stale_queued,
 };
 use sem_infrastructure::identity::DataDispatchPolicy;
-use sqlx::PgPool;
+use sqlx::{Executor, PgPool};
 use uuid::Uuid;
 
 async fn seed_execution(pool: &PgPool, execution_id: Uuid) {
@@ -820,4 +820,382 @@ async fn terminal_delivery_is_never_revived_reallocation_creates_new_row(pool: P
     assert_eq!(deliveries[0], (retracted_id, "retracted".to_string()));
     assert_ne!(deliveries[1].0, retracted_id);
     assert_eq!(deliveries[1].1, "queued");
+}
+
+// ---------------------------------------------------------------------------
+// 演练断点 B 回归：平台 release 终态化投递 → 计算机槽位/派发资格解锁。
+// 缺陷：bound release 此前只打 release_requested_at 不迁移终态，滞留的
+// delivered/receipt_accepted 投递同时占死 C3 唯一索引与 select_candidate
+// 的「占用中」排除谓词，唯一合格计算机上的后续 execution 无限
+// NO_ELIGIBLE_COMPUTER 重试（真机 execution c93b93ca 实况）。
+// ---------------------------------------------------------------------------
+
+/// 模拟 claim（delivered）与 receipt（receipt_accepted）两步持久化结果。
+async fn advance_to_receipt_accepted(pool: &PgPool, delivery_id: Uuid) {
+    sqlx::query(
+        "UPDATE execution_delivery SET state = 'delivered', delivered_at = now() \
+         WHERE delivery_id = $1 AND state = 'queued'",
+    )
+    .bind(delivery_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE execution_delivery SET state = 'receipt_accepted', receipt_accepted_at = now() \
+         WHERE delivery_id = $1 AND state = 'delivered'",
+    )
+    .bind(delivery_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// 模拟 request_release（bound release 受理）的持久化结果：投递终态
+/// retracted + release_requested_at、outbox cancelled、execution
+/// release_requested + release_log 行。
+async fn simulate_accepted_bound_release(pool: &PgPool, execution_id: Uuid, delivery_id: Uuid) {
+    sqlx::query(
+        "UPDATE execution_allocation_outbox SET state = 'cancelled', completed_at = NULL \
+         WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE execution_delivery SET state = 'retracted', release_requested_at = now() \
+         WHERE delivery_id = $1 AND state IN ('delivered', 'receipt_accepted')",
+    )
+    .bind(delivery_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    let release_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO release_log (release_id, execution_id, disposition) \
+         VALUES ($1, $2, 'bound_release_accepted')",
+    )
+    .bind(release_id)
+    .bind(execution_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE execution SET release_id = $1, infrastructure_state = 'release_requested' \
+         WHERE execution_id = $2",
+    )
+    .bind(release_id)
+    .bind(execution_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// 演练场景等价合成测试：E1 投递 receipt_accepted 后平台 bound release；
+/// E2（演练 execution c93b93ca 等价物）必须能立即分配到同一计算机。
+/// 修复前 E2 无限 NO_ELIGIBLE_COMPUTER 重试。
+#[sqlx::test(migrations = "../../migrations")]
+async fn released_delivery_no_longer_excludes_computer(pool: PgPool) {
+    let worker_id = Uuid::new_v4();
+    let (computer_id, _runner_id) = seed_eligible_runner(&pool).await;
+
+    // E1：正常分配 → claim → receipt。
+    let e1 = Uuid::new_v4();
+    seed_execution(&pool, e1).await;
+    assert!(
+        allocate_one(&pool, DataDispatchPolicy::default(), worker_id)
+            .await
+            .unwrap()
+    );
+    let d1: Uuid =
+        sqlx::query_scalar("SELECT delivery_id FROM execution_delivery WHERE execution_id = $1")
+            .bind(e1)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    advance_to_receipt_accepted(&pool, d1).await;
+
+    // 平台 bound release 受理（平台释放即交付终结）。
+    simulate_accepted_bound_release(&pool, e1, d1).await;
+    let d1_state: String =
+        sqlx::query_scalar("SELECT state FROM execution_delivery WHERE delivery_id = $1")
+            .bind(d1)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(d1_state, "retracted");
+
+    // E2：同一计算机重新 eligible，分配立即成功。
+    let e2 = Uuid::new_v4();
+    seed_execution(&pool, e2).await;
+    assert!(
+        allocate_one(&pool, DataDispatchPolicy::default(), worker_id)
+            .await
+            .unwrap()
+    );
+    let (d2_computer, d2_state): (Uuid, String) =
+        sqlx::query_as("SELECT computer_id, state FROM execution_delivery WHERE execution_id = $1")
+            .bind(e2)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(d2_computer, computer_id);
+    assert_eq!(d2_state, "queued");
+    let outbox: String =
+        sqlx::query_scalar("SELECT state FROM execution_allocation_outbox WHERE execution_id = $1")
+            .bind(e2)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(outbox, "completed");
+}
+
+/// 反亲和细化核验：尾随 uncertain 的冻结只针对活跃绑定（防重复投递本意
+/// 不变，claim 侧同谓词由 runner_data_channel 的
+/// uncertain_resolution_and_retraction_dispatch_semantics 守护）；平台释放
+/// 是显式放弃，与 retraction 同规则（DATA-001 §12 实现注记）——released
+/// 投递即便 uncertain 未解决也不冻结 allocator 派发。
+#[sqlx::test(migrations = "../../migrations")]
+async fn released_delivery_with_unresolved_uncertain_does_not_freeze_allocation(pool: PgPool) {
+    let worker_id = Uuid::new_v4();
+    let (_computer_id, runner_id) = seed_eligible_runner(&pool).await;
+
+    let e1 = Uuid::new_v4();
+    seed_execution(&pool, e1).await;
+    assert!(
+        allocate_one(&pool, DataDispatchPolicy::default(), worker_id)
+            .await
+            .unwrap()
+    );
+    let d1: Uuid =
+        sqlx::query_scalar("SELECT delivery_id FROM execution_delivery WHERE execution_id = $1")
+            .bind(e1)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    advance_to_receipt_accepted(&pool, d1).await;
+    // 尾随 uncertain（无后续 started/exited 解决事实）。
+    sqlx::query(
+        "INSERT INTO execution_observation (observation_id, delivery_id, execution_id, \
+         runner_id, binding_epoch, observation_type, observed_at, reason, payload_hash) \
+         VALUES ($1, $2, $3, $4, 1, 'uncertain', now(), 'supervisor lost stdout pipe', $5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(d1)
+    .bind(e1)
+    .bind(runner_id)
+    .bind([7u8; 32].as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 平台释放：显式放弃，冻结解除。
+    simulate_accepted_bound_release(&pool, e1, d1).await;
+
+    let e2 = Uuid::new_v4();
+    seed_execution(&pool, e2).await;
+    assert!(
+        allocate_one(&pool, DataDispatchPolicy::default(), worker_id)
+            .await
+            .unwrap()
+    );
+    let d2_state: String =
+        sqlx::query_scalar("SELECT state FROM execution_delivery WHERE execution_id = $1")
+            .bind(e2)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(d2_state, "queued");
+}
+
+/// 正常占用排除不变：receipt_accepted 且无 release 打标（真实占用）继续
+/// 排除计算机——后续 execution 进入 NO_ELIGIBLE_COMPUTER 重试，且绝不产生
+/// 第二条投递（防重复投递本意不被本修复弱化）。
+#[sqlx::test(migrations = "../../migrations")]
+async fn occupied_slot_without_release_still_excludes_computer(pool: PgPool) {
+    let worker_id = Uuid::new_v4();
+    let (_computer_id, _runner_id) = seed_eligible_runner(&pool).await;
+
+    let e1 = Uuid::new_v4();
+    seed_execution(&pool, e1).await;
+    assert!(
+        allocate_one(&pool, DataDispatchPolicy::default(), worker_id)
+            .await
+            .unwrap()
+    );
+    let d1: Uuid =
+        sqlx::query_scalar("SELECT delivery_id FROM execution_delivery WHERE execution_id = $1")
+            .bind(e1)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    advance_to_receipt_accepted(&pool, d1).await;
+
+    let e2 = Uuid::new_v4();
+    seed_execution(&pool, e2).await;
+    assert!(
+        allocate_one(&pool, DataDispatchPolicy::default(), worker_id)
+            .await
+            .unwrap()
+    );
+    let (outbox_state, error_code): (String, Option<String>) = sqlx::query_as(
+        "SELECT state, last_error_code FROM execution_allocation_outbox WHERE execution_id = $1",
+    )
+    .bind(e2)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(outbox_state, "retry_wait");
+    assert_eq!(error_code.as_deref(), Some("NO_ELIGIBLE_COMPUTER"));
+    let deliveries: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution_delivery WHERE execution_id = $1")
+            .bind(e2)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(deliveries, 0);
+}
+
+/// 按版本应用真实迁移（0001..=max_version）——与 runtime_role_boundary.rs
+/// 同构的受控时点应用：本场景需要先构造修复前的滞留形态，再单跑 0017 回填。
+async fn apply_migrations_through(conn: &mut sqlx::PgConnection, max_version: i64) {
+    let migrator = sqlx::migrate!("../../migrations");
+    for migration in migrator.migrations.iter() {
+        if migration.version > max_version {
+            break;
+        }
+        conn.execute(migration.sql.as_ref())
+            .await
+            .unwrap_or_else(|e| panic!("migration {} failed: {e}", migration.version));
+    }
+}
+
+/// 只应用单个迁移（回填步骤）。
+async fn apply_single_migration(conn: &mut sqlx::PgConnection, version: i64) {
+    let migrator = sqlx::migrate!("../../migrations");
+    let migration = migrator
+        .migrations
+        .iter()
+        .find(|m| m.version == version)
+        .unwrap_or_else(|| panic!("migration {version} exists"));
+    conn.execute(migration.sql.as_ref())
+        .await
+        .unwrap_or_else(|e| panic!("migration {version} failed: {e}"));
+}
+
+/// 迁移回填（0017）：修复前滞留形态（receipt_accepted + release_requested_at，
+/// 现网 delivery 0faf3136 等价物）在回填前继续排除计算机（如实复现缺陷），
+/// 回填后投递终态 retracted、同一计算机对新 execution 恢复 eligible。
+#[sqlx::test(migrations = false)]
+async fn migration_0017_backfill_unlocks_released_delivery_slot(pool: PgPool) {
+    let mut conn = pool.acquire().await.unwrap();
+    apply_migrations_through(&mut conn, 16).await;
+    drop(conn);
+
+    let worker_id = Uuid::new_v4();
+    let (computer_id, _runner_id) = seed_eligible_runner(&pool).await;
+
+    // E1 修复前滞留形态：receipt_accepted + release_requested_at（bound
+    // release 只打标不终态）+ outbox cancelled + execution release_requested。
+    let e1 = Uuid::new_v4();
+    seed_execution(&pool, e1).await;
+    assert!(
+        allocate_one(&pool, DataDispatchPolicy::default(), worker_id)
+            .await
+            .unwrap()
+    );
+    let d1: Uuid =
+        sqlx::query_scalar("SELECT delivery_id FROM execution_delivery WHERE execution_id = $1")
+            .bind(e1)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    advance_to_receipt_accepted(&pool, d1).await;
+    sqlx::query(
+        "UPDATE execution_allocation_outbox SET state = 'cancelled', completed_at = NULL \
+         WHERE execution_id = $1",
+    )
+    .bind(e1)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE execution_delivery SET release_requested_at = now() \
+         WHERE delivery_id = $1 AND state = 'receipt_accepted'",
+    )
+    .bind(d1)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let release_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO release_log (release_id, execution_id, disposition) \
+         VALUES ($1, $2, 'bound_release_accepted')",
+    )
+    .bind(release_id)
+    .bind(e1)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE execution SET release_id = $1, infrastructure_state = 'release_requested' \
+         WHERE execution_id = $2",
+    )
+    .bind(release_id)
+    .bind(e1)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 回填前：E2 无法分配（缺陷如实复现——计算机被滞留投递排除）。
+    let e2 = Uuid::new_v4();
+    seed_execution(&pool, e2).await;
+    assert!(
+        allocate_one(&pool, DataDispatchPolicy::default(), worker_id)
+            .await
+            .unwrap()
+    );
+    let (outbox_state, error_code): (String, Option<String>) = sqlx::query_as(
+        "SELECT state, last_error_code FROM execution_allocation_outbox WHERE execution_id = $1",
+    )
+    .bind(e2)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(outbox_state, "retry_wait");
+    assert_eq!(error_code.as_deref(), Some("NO_ELIGIBLE_COMPUTER"));
+
+    // 0017 回填：滞留投递终态化。
+    let mut conn = pool.acquire().await.unwrap();
+    apply_single_migration(&mut conn, 17).await;
+    drop(conn);
+    let d1_state: String =
+        sqlx::query_scalar("SELECT state FROM execution_delivery WHERE delivery_id = $1")
+            .bind(d1)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(d1_state, "retracted");
+
+    // 模拟下一次重试拍（生产中由重试退避自然到达）：E2 分配成功。
+    sqlx::query(
+        "UPDATE execution_allocation_outbox SET next_attempt_at = now() WHERE execution_id = $1",
+    )
+    .bind(e2)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        allocate_one(&pool, DataDispatchPolicy::default(), worker_id)
+            .await
+            .unwrap()
+    );
+    let (d2_computer, d2_state): (Uuid, String) =
+        sqlx::query_as("SELECT computer_id, state FROM execution_delivery WHERE execution_id = $1")
+            .bind(e2)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(d2_computer, computer_id);
+    assert_eq!(d2_state, "queued");
 }

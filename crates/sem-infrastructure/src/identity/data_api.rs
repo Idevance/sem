@@ -1188,9 +1188,13 @@ async fn claim_once(
     // 投递；② 先锁其 execution 行；③ 再 UPDATE delivery 行并重验 pending
     // 谓词（同一 Runner 的并发拍可能已交接，输家本拍不取、下一拍取下一
     // 候选——恰一次交接仍由 release_delivered_at 谓词保证）。
+    // release 终态化后（平台释放即交付终结，request_release 置
+    // state='retracted' + release_requested_at），release-pending 的
+    // retracted 投递仍在交接集合内；queued 路径的 pre-claim retracted
+    // （release_requested_at IS NULL）永不匹配。
     let handover = sqlx::query_as::<_, (Uuid, Uuid)>(
         "SELECT delivery_id, execution_id FROM execution_delivery \
-         WHERE runner_id = $1 AND state IN ('delivered', 'receipt_accepted') \
+         WHERE runner_id = $1 AND state IN ('delivered', 'receipt_accepted', 'retracted') \
          AND release_requested_at IS NOT NULL AND release_delivered_at IS NULL \
          ORDER BY created_at LIMIT 1",
     )
@@ -1208,7 +1212,7 @@ async fn claim_once(
         let handed = if locked.is_some() {
             sqlx::query_as::<_, (Uuid, i64)>(
                 "UPDATE execution_delivery SET release_delivered_at = now() \
-                 WHERE delivery_id = $1 AND state IN ('delivered', 'receipt_accepted') \
+                 WHERE delivery_id = $1 AND state IN ('delivered', 'receipt_accepted', 'retracted') \
                  AND release_requested_at IS NOT NULL AND release_delivered_at IS NULL \
                  RETURNING execution_id, binding_epoch",
             )

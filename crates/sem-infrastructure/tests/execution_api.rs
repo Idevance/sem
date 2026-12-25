@@ -1099,6 +1099,262 @@ async fn claim_binds_execution_and_release_fencing_reaches_runner(pool: PgPool) 
     );
 }
 
+/// 演练断点 B 端到端等价合成场景（真机 execution c93b93ca）：E1 claim +
+/// receipt 后平台 bound release（真端点）——投递必须终态 retracted 且
+/// release 指令仍恰一次交接；随后 E2 经 allocator 立即分配到同一计算机
+/// （修复前被滞留投递永久排除，无限 NO_ELIGIBLE_COMPUTER 重试）。
+#[sqlx::test(migrations = "../../migrations")]
+async fn bound_release_terminalizes_delivery_and_unblocks_allocation(pool: PgPool) {
+    use sem_infrastructure::allocator::allocate_one;
+    use sem_infrastructure::identity::DataDispatchPolicy;
+
+    let pool1 = pool.clone();
+    let base = spawn_server(pool1).await;
+    let platform = client(&base);
+
+    // Runner 通道 router（与 claim_binds 测试同一门禁形态）+ 真实 enroll +
+    // 数据会话 + 心跳 + 资源上报（满足 allocator 资格谓词）。
+    let service_key = runner_service_key();
+    let sem_public: VerifyingKey = service_key.signing().verifying_key();
+    let runner_app = {
+        use sem_application::identity_ports::IdentityPorts;
+        use sem_infrastructure::identity::crypto::{
+            Ed25519RunnerKeyVerifier, OsIdGenerator, OsRandomSource, ServiceKeySignerAdapter,
+            Sha256CodeHasher, SystemClock,
+        };
+        use sem_infrastructure::identity::{CanonicalAuthority, ChannelMode, RunnerChannelState};
+        let ports = IdentityPorts {
+            clock: std::sync::Arc::new(SystemClock),
+            ids: std::sync::Arc::new(OsIdGenerator),
+            random: std::sync::Arc::new(OsRandomSource),
+            hasher: std::sync::Arc::new(Sha256CodeHasher),
+            verifier: std::sync::Arc::new(Ed25519RunnerKeyVerifier),
+            signer: std::sync::Arc::new(ServiceKeySignerAdapter::new(service_key)),
+        };
+        let state = RunnerChannelState {
+            mode: ChannelMode::InternalHttp,
+            trusted_ingress_token: Some(RUNNER_INGRESS_TOKEN.into()),
+            authority: Some(CanonicalAuthority::parse(RUNNER_AUTHORITY).unwrap()),
+            ports: std::sync::Arc::new(ports),
+            pool: pool.clone(),
+            dispatch: Default::default(),
+            install: Default::default(),
+        };
+        sem_infrastructure::identity::router(std::sync::Arc::new(state))
+    };
+    use sem_application::identity::{issue_enrollment, IssueEnrollmentCommand};
+    use sem_infrastructure::identity::store::PgIdentityTx;
+    struct AdminNoopSigner;
+    impl sem_application::identity_ports::ServiceKeySigner for AdminNoopSigner {
+        fn key_id(&self) -> &str {
+            "admin-unused"
+        }
+        fn sign(&self, _: &[u8]) -> Result<[u8; 64], sem_domain::IdentityError> {
+            Err(sem_domain::IdentityError::SignatureInvalid)
+        }
+    }
+    struct AdminNoopVerifier;
+    impl sem_application::identity_ports::RunnerKeyVerifier for AdminNoopVerifier {
+        fn verify(
+            &self,
+            _: &[u8; 32],
+            _: &[u8],
+            _: &[u8; 64],
+        ) -> Result<(), sem_domain::IdentityError> {
+            Err(sem_domain::IdentityError::SignatureInvalid)
+        }
+    }
+    let admin_ports = sem_application::identity_ports::IdentityPorts {
+        clock: std::sync::Arc::new(sem_infrastructure::identity::crypto::SystemClock),
+        ids: std::sync::Arc::new(sem_infrastructure::identity::crypto::OsIdGenerator),
+        random: std::sync::Arc::new(sem_infrastructure::identity::crypto::OsRandomSource),
+        hasher: std::sync::Arc::new(sem_infrastructure::identity::crypto::Sha256CodeHasher),
+        verifier: std::sync::Arc::new(AdminNoopVerifier),
+        signer: std::sync::Arc::new(AdminNoopSigner),
+    };
+    let runner_key = SigningKey::from_bytes(&[60u8; 32]);
+    let issued = {
+        let mut tx = PgIdentityTx::begin(&pool).await.unwrap();
+        let issued = issue_enrollment(
+            &mut tx,
+            &admin_ports,
+            IssueEnrollmentCommand {
+                display_name: "rehearsal-it".into(),
+                operator: "test".into(),
+                ttl_seconds: None,
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        issued
+    };
+    let public_key = STANDARD.encode(runner_key.verifying_key().to_bytes());
+    let (status, body) = runner_post(
+        &runner_app,
+        "/internal/runner/v1/enrollments/redeem",
+        runner_envelope(
+            "runner.enrollment.redeem",
+            json!({
+                "computer_id": issued.computer_id,
+                "enrollment_code": issued.code,
+                "public_key": public_key,
+                "algorithm": "ed25519",
+            }),
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "redeem: {body}");
+    let computer_id: uuid::Uuid = body["computer_id"].as_str().unwrap().parse().unwrap();
+    let runner_id: uuid::Uuid = body["runner_id"].as_str().unwrap().parse().unwrap();
+    let session_id = open_data_session(&runner_app, &sem_public, &runner_key, computer_id).await;
+    let (status, body) = runner_post(
+        &runner_app,
+        "/internal/runner/v1/data/heartbeats",
+        runner_envelope(
+            "runner.data.heartbeat",
+            json!({
+                "supervisor_state": "healthy",
+                "accepting_work": true,
+                "draining": false,
+                "active_execution_count": 0,
+            }),
+        ),
+        Some(&session_id),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "heartbeat: {body}");
+    let (status, body) = runner_post(
+        &runner_app,
+        "/internal/runner/v1/data/resource-reports",
+        runner_envelope(
+            "runner.data.resource_report",
+            json!({"sampled_at": 1u64, "cpu": {"logical_cores": {"value": 4}}}),
+        ),
+        Some(&session_id),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "report: {body}");
+
+    // E1：平台受理（accept 建 pending outbox）→ 投递（模拟 allocator 已完成
+    // 分配）→ poll claim → receipt。
+    let e1 = uuid::Uuid::new_v4();
+    platform
+        .submit_execution(submit_request(e1, uuid::Uuid::new_v4()))
+        .await
+        .expect("submit e1");
+    let delivery_id = seed_queued_delivery(&pool, e1, runner_id, computer_id).await;
+    sqlx::query(
+        "UPDATE execution_allocation_outbox SET state = 'completed', completed_at = now() \
+         WHERE execution_id = $1",
+    )
+    .bind(e1)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, body) = runner_post(
+        &runner_app,
+        "/internal/runner/v1/data/executions/poll",
+        runner_envelope("runner.data.execution_poll", json!({"wait_ms": 0})),
+        Some(&session_id),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "claim poll: {body}");
+    assert_eq!(body["deliveries"].as_array().unwrap().len(), 1, "{body}");
+    let (status, body) = runner_post(
+        &runner_app,
+        "/internal/runner/v1/data/executions/receipts",
+        runner_envelope(
+            "runner.data.execution_receipt",
+            json!({"delivery_id": delivery_id}),
+        ),
+        Some(&session_id),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "receipt: {body}");
+    assert_eq!(body["receipt"], json!("accepted"));
+
+    // 平台 bound release（真端点）：投递终态 retracted + 打标。
+    let release = platform
+        .request_release(ReleaseExecutionRequest {
+            request_id: uuid::Uuid::new_v4(),
+            message_id: uuid::Uuid::new_v4(),
+            correlation_id: None,
+            payload: ExecutionReleaseRequest::Bound(BoundReleaseRequest {
+                execution_id: e1,
+                release_id: uuid::Uuid::new_v4(),
+                expected_binding: ExpectedBindingBound::Bound { binding_epoch: 1 },
+                stop_policy: StopPolicy {
+                    mode: StopPolicyMode::GracefulThenForce,
+                    grace_period_seconds: 5,
+                },
+            }),
+        })
+        .await
+        .expect("bound release accepted");
+    assert_eq!(release.acceptance, Acceptance::Accepted);
+    let (d1_state, release_requested): (String, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as(
+            "SELECT state, release_requested_at FROM execution_delivery WHERE delivery_id = $1",
+        )
+        .bind(delivery_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        d1_state, "retracted",
+        "platform release terminalizes delivery"
+    );
+    assert!(release_requested.is_some(), "release provenance preserved");
+
+    // release 指令仍恰一次交接（终态投递不丢失交接）。
+    let (status, body) = runner_post(
+        &runner_app,
+        "/internal/runner/v1/data/executions/poll",
+        runner_envelope("runner.data.execution_poll", json!({"wait_ms": 0})),
+        Some(&session_id),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "handout poll: {body}");
+    let releases = body["releases"].as_array().unwrap();
+    assert_eq!(releases.len(), 1, "{body}");
+    assert_eq!(releases[0]["execution_id"], json!(e1));
+    assert_eq!(releases[0]["release_id"], json!(release.release_id));
+    let (_, body) = runner_post(
+        &runner_app,
+        "/internal/runner/v1/data/executions/poll",
+        runner_envelope("runner.data.execution_poll", json!({"wait_ms": 0})),
+        Some(&session_id),
+    )
+    .await;
+    assert_eq!(
+        body["releases"].as_array().unwrap().len(),
+        0,
+        "exactly-once"
+    );
+
+    // E2（演练 execution c93b93ca 等价物）：同一计算机重新 eligible。
+    let e2 = uuid::Uuid::new_v4();
+    platform
+        .submit_execution(submit_request(e2, uuid::Uuid::new_v4()))
+        .await
+        .expect("submit e2");
+    assert!(
+        allocate_one(&pool, DataDispatchPolicy::default(), uuid::Uuid::new_v4())
+            .await
+            .unwrap()
+    );
+    let (d2_computer, d2_state): (uuid::Uuid, String) =
+        sqlx::query_as("SELECT computer_id, state FROM execution_delivery WHERE execution_id = $1")
+            .bind(e2)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(d2_computer, computer_id);
+    assert_eq!(d2_state, "queued");
+}
+
 /// 数据会话 PoP 全流程（challenge 验签 → transcript → PoP → session id）。
 async fn open_data_session(
     app: &axum::Router,
@@ -1464,7 +1720,8 @@ async fn release_blocks_on_claim_execution_lock_not_delivery(pool: PgPool) {
         ReleaseDisposition::BoundReleaseAccepted
     );
 
-    // 有效串行化结果：绑定、delivered、release_requested 并存且一致。
+    // 有效串行化结果：绑定成立，release 随后受理并终态化投递（平台释放即
+    // 交付终结；release_requested_at 保留来源事实）。
     let (bound,): (Option<i64>,) =
         sqlx::query_as("SELECT binding_epoch FROM execution WHERE execution_id = $1")
             .bind(execution_id)
@@ -1479,7 +1736,7 @@ async fn release_blocks_on_claim_execution_lock_not_delivery(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(state, "delivered");
+    assert_eq!(state, "retracted");
     assert!(requested.is_some());
 
     // 下一次 poll 恰一次拿到 release 交接（binding epoch 一致，delivery 打交接标）。

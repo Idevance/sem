@@ -669,9 +669,14 @@ async fn request_release(
     // 数据通道接线（R2-03 release 栅栏；RUNNER-SEM-DATA-CHANNEL-V1-DRAFT
     // section 8.2）：release 与 claim 以投递行锁串行化，两序都安全——
     // - release 先赢：queued 投递直接终结为 retracted（平台已释放、永不
-    //   派发，C3 计算机槽位同时释放）；delivered/receipt_accepted 打
-    //   release_requested_at，Runner 下一次 poll 恰一次取到 release 指令。
-    // - claim 先赢：queued 已不在，delivered 打标路径不变。
+    //   派发）；delivered/receipt_accepted 同样终结为 retracted 并打
+    //   release_requested_at（平台释放即交付终结：release_log + 打标时间
+    //   承载 tagged fact，Runner 无需伪造 observation；C3 计算机槽位立即
+    //   释放，否则 bootstrap 失败后被释放的 Runner 将被 uq_delivery_active_
+    //   per_computer 与 allocator 排除谓词永久排除）。release 指令仍经
+    //   poll 恰一次交接（release_delivered_at；交接谓词含 release-pending
+    //   的 retracted 投递）。
+    // - claim 先赢：queued 已不在，delivered/receipt_accepted 终结路径不变。
     // 无投递时为空操作（unbound release 场景，Runner 从未收到执行）。
     // Global lock order for D-1: execution (already FOR UPDATE) → allocation outbox → delivery.
     // Cancel the durable allocation intent before touching queued delivery rows so
@@ -694,8 +699,12 @@ async fn request_release(
     .execute(&mut *tx)
     .await
     .map_err(SemApiError::storage)?;
+    // 已派发（delivered/receipt_accepted）投递：平台释放即交付终结——
+    // 终态 retracted + release_requested_at 打标（release_log 承载 tagged
+    // fact；release_requested_at 同时是 release 终态与 pre-claim retracted
+    // 的区分锚点）。release 指令仍恰一次交接（见 poll 交接谓词）。
     let _ = sqlx::query(
-        "UPDATE execution_delivery SET release_requested_at = now() \
+        "UPDATE execution_delivery SET state = 'retracted', release_requested_at = now() \
          WHERE execution_id = $1 AND release_requested_at IS NULL \
          AND state IN ('delivered', 'receipt_accepted')",
     )

@@ -217,7 +217,7 @@ When Platform submits an execution (`/internal/sem/v1/executions`), SEM may crea
 ```
 
 - **Atomic claim:** in one transaction, each returned delivery moves `queued → delivered` (`FOR UPDATE SKIP LOCKED`); the receipt-acknowledged `delivery_id` can never be re-claimed. A repeated poll never returns the same delivery again (C3: no duplicate starts).
-- **Release instructions:** when the Platform release endpoint accepts a release for a bound execution, SEM marks the active delivery `release_requested_at`; the runner's next poll receives it exactly once (`release_delivered_at` set atomically with handout).
+- **Release instructions:** when the Platform release endpoint accepts a release for a bound execution, SEM marks the active delivery `release_requested_at` and terminates it as `retracted` (platform release = delivery termination; the `release_log` row + `release_requested_at` carry the tagged fact — the runner never fabricates an observation for a release, and the C3 computer slot frees immediately). The release instruction is still handed exactly once: `release_delivered_at` is set atomically with handout, and the handover predicate matches release-pending deliveries regardless of their terminal state (`release_requested_at IS NOT NULL` distinguishes a release retraction from a pre-claim retraction, which never carries the tag).
 - Poll eligibility requires: active session, liveness ≥ healthy (or `suspect` with capacity check), admission `accepting`, and no unresolved conflicting binding (§12 predicate).
 
 ### 8.3 Receipt
