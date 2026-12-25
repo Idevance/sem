@@ -1918,6 +1918,7 @@ dependencies = [
  "sem-application",
  "sem-domain",
  "sem-infrastructure",
+ "sem-protocol",
  "serde_json",
  "sqlx",
  "tokio",

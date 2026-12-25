@@ -10,6 +10,7 @@ sqlx.workspace = true
 sem-infrastructure = { path = "../../crates/sem-infrastructure" }
 sem-application = { path = "../../crates/sem-application" }
 sem-domain = { path = "../../crates/sem-domain" }
+sem-protocol = { path = "../../crates/sem-protocol" }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

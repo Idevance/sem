@@ -8,7 +8,15 @@
 //! - 身份丢失统一走 Runner revoke + 新注册码重新注册；不提供旧密钥原位恢复入口；
 //! - `identity service-key show|generate` 是信任锚的本地管理面：只输出公钥
 //!   材料（key_id / 公钥 / SHA-256 指纹），私钥永不离开密钥文件；`show`
-//!   只加载、绝不生成；`generate` 只写全新路径、绝不覆盖既有身份。
+//!   只加载、绝不生成；`generate` 只写全新路径、绝不覆盖既有身份；
+//! - `guidance mint` 铸造 harness_guidance 命令（DEV-TASK-145 T-1，复用
+//!   `mint_guidance_command` 服务函数）：凭据/setup_ticket/产物内容零明文，
+//!   只输出指纹（TB-013）；凭据建议经 `--credential-stdin` 传入以避开
+//!   shell history；
+//! - `computer delete` 删除 orphan computer（DEV-TASK-145 T-2）：默认
+//!   dry-run 只打印计划，`--force` 才实删；守卫 = 无 active runner 且无
+//!   未消费注册码（缺一拒绝）；删除动作写 identity audit
+//!   （actor = operator）。
 
 use sem_application::identity::{
     issue_enrollment, revoke_data_session, revoke_enrollment, revoke_runner,
@@ -16,7 +24,14 @@ use sem_application::identity::{
 };
 use sem_application::identity_ports::{IdentityPorts, RunnerKeyVerifier, ServiceKeySigner};
 use sem_domain::IdentityError;
+use sem_infrastructure::identity::computer_admin::{
+    plan_computer_delete, ComputerDeleteError, ComputerDeletePlan,
+};
+use sem_infrastructure::identity::install_api::{
+    mint_guidance_command, GuidanceMintError, MintGuidanceSpec, SETUP_TICKET_TTL_SECS,
+};
 use sem_infrastructure::identity::service_key::{ServiceIdentityKey, ServiceKeyError};
+use sem_protocol::runner_install::{McpRegistration, McpTransport};
 use sqlx::PgPool;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -64,10 +79,14 @@ fn admin_ports() -> IdentityPorts {
     }
 }
 
-/// 极简 flag 解析：`--name value`。缺失/重复 → Err(message)。
+/// 极简 flag 解析：`--name value`；布尔旗标（出现即为 true，不取值）。
+/// 缺失/重复 → Err(message)。
 struct Flags {
     values: std::collections::HashMap<String, String>,
 }
+
+/// 布尔旗标名（不带值；重复出现报错）。
+const BOOL_FLAGS: [&str; 2] = ["force", "credential-stdin"];
 
 impl Flags {
     fn parse(args: &[String]) -> Result<Self, String> {
@@ -80,6 +99,16 @@ impl Flags {
                     "unexpected argument {arg:?} (expected --flag value)"
                 ));
             };
+            if BOOL_FLAGS.contains(&name) {
+                if values
+                    .insert(name.to_string(), "true".to_string())
+                    .is_some()
+                {
+                    return Err(format!("flag --{name} given twice"));
+                }
+                index += 1;
+                continue;
+            }
             let Some(value) = args.get(index + 1) else {
                 return Err(format!("flag --{name} requires a value"));
             };
@@ -397,13 +426,390 @@ pub async fn run_admin(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             Ok(())
         }
         ("identity", Some("runtime-role")) => run_runtime_role_command(&args[2..], &pool).await,
+        ("guidance", Some("mint")) => run_guidance_mint(&args[2..], &pool)
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> { e }),
+        ("computer", Some("delete")) => run_computer_delete(&args[2..], &pool)
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> { e }),
         (other, _) => Err(format!(
             "unknown admin subcommand {other:?}; expected: computer create-enrollment | \
-             computer list | enrollment revoke | runner revoke | runner revoke-session | \
-             identity audit | identity service-key show | identity service-key generate | \
-             identity runtime-role verify"
+             computer list | computer delete | enrollment revoke | runner revoke | \
+             runner revoke-session | identity audit | identity service-key show | \
+             identity service-key generate | identity runtime-role verify | guidance mint"
         )
         .into()),
+    }
+}
+
+/// `admin guidance mint` 的用法说明（无参数时整体报出）。
+const GUIDANCE_MINT_USAGE: &str = "admin guidance mint — mint one harness_guidance command \
+     for an active runner (DEV-TASK-145 T-1; reuses mint_guidance_command)\n\
+     required flags:\n\
+     \x20 --runner-id <uuid>          target runner (must exist and be active)\n\
+     \x20 --template-id <id>          guidance template id (registered in the template library)\n\
+     \x20 --template-version <ver>    template version (explicit; there is no \"latest\" default)\n\
+     \x20 --harness-profile <name>    target harness profile (e.g. opencode)\n\
+     \x20 --platform-base-url <url>   platform base URL substituted into {{platform_base_url}}\n\
+     \x20 --server-name <name>        guidance server name substituted into {{server_name}}\n\
+     \x20 --mcp-server-name <name>    redeem registration server_name\n\
+     \x20 --mcp-url <url>             redeem registration MCP url\n\
+     \x20 --mcp-header-name <name>    redeem registration header name\n\
+     \x20 --credential-key-id <id>    credential key id recorded with the redeem payload\n\
+     \x20 --operator <id>             audit actor\n\
+     \x20 --credential-value <value> | --credential-stdin\n\
+     \x20                             cpk_ API key delivered through setup-ticket redeem;\n\
+     \x20                             never echoed — prefer --credential-stdin to keep it\n\
+     \x20                             out of shell history\n\
+     optional flags:\n\
+     \x20 --mcp-transport <http|sse>  default http\n\
+     \x20 --ticket-ttl-seconds <n>    default 900 (SETUP_TICKET_TTL_SECS); must be > 0\n\
+     \x20 --retries-command-id <uuid> retry-chain provenance\n\
+     output: command_id + sanitized summary (ticket/credential fingerprints only, TB-013)";
+
+/// `admin computer delete` 的用法说明（无参数时整体报出）。
+const COMPUTER_DELETE_USAGE: &str = "admin computer delete — delete an orphan computer \
+     (DEV-TASK-145 T-2)\n\
+     required flags:\n\
+     \x20 --computer-id <uuid>   computer to delete\n\
+     \x20 --operator <id>        audit actor (recorded as computer.deleted)\n\
+     optional flags:\n\
+     \x20 --force                execute the deletion (default is dry-run: prints the\n\
+     \x20                        plan only and writes nothing)\n\
+     \x20 --reason <text>        free-form reason recorded in the audit detail\n\
+     guards (deletion is refused unless both hold):\n\
+     \x20 - no active runner on the computer;\n\
+     \x20 - no unconsumed enrollment code (consumed_at/revoked_at both NULL =\n\
+     \x20   unconsumed; expired-but-unrevoked codes count as unconsumed — revoke\n\
+     \x20   them via `admin enrollment revoke` first).";
+
+/// `admin guidance mint`（T-1）：复用 `mint_guidance_command` 服务函数铸造
+/// harness_guidance 命令。输出 command_id + 脱敏摘要（ticket/凭据/产物零
+/// 明文，指纹 only——TB-013）。凭据经 `--credential-value` 或 `--credential-stdin`
+/// 二选一传入，绝不回显。
+async fn run_guidance_mint(
+    args: &[String],
+    pool: &PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if args.is_empty() {
+        // main 以 Debug 打印 Err：多行用法说明直接走 stderr，错误消息保持单行。
+        eprintln!("{GUIDANCE_MINT_USAGE}");
+        return Err("usage: sem-server admin guidance mint <flags> (see usage above)".into());
+    }
+    let flags = Flags::parse(args)?;
+    let runner_id: Uuid = flags.required("runner-id")?.parse().map_err(|e| {
+        let message = format!("--runner-id: {e}");
+        Box::<dyn std::error::Error>::from(message)
+    })?;
+    let template_id = flags.required("template-id")?;
+    let template_version = flags.required("template-version")?;
+    let harness_profile = flags.required("harness-profile")?;
+    let platform_base_url = flags.required("platform-base-url")?;
+    let server_name = flags.required("server-name")?;
+    let mcp_server_name = flags.required("mcp-server-name")?;
+    let mcp_url = flags.required("mcp-url")?;
+    let mcp_header_name = flags.required("mcp-header-name")?;
+    let mcp_transport = match flags.optional("mcp-transport").as_deref() {
+        None | Some("http") => McpTransport::Http,
+        Some("sse") => McpTransport::Sse,
+        Some(other) => {
+            return Err(format!("invalid --mcp-transport {other:?} (expected http or sse)").into())
+        }
+    };
+    let credential_key_id = flags.required("credential-key-id")?;
+    let operator = flags.required("operator")?;
+    let ticket_ttl_seconds = flags
+        .parsed::<i64>("ticket-ttl-seconds")?
+        .unwrap_or(SETUP_TICKET_TTL_SECS);
+    if ticket_ttl_seconds <= 0 {
+        return Err("--ticket-ttl-seconds must be positive".into());
+    }
+    let retries_command_id: Option<Uuid> = flags.parsed("retries-command-id")?;
+
+    // 凭据输入通道二选一：stdin（避开 shell history）或显式值。
+    let credential = match (
+        flags.optional("credential-value"),
+        flags.optional("credential-stdin"),
+    ) {
+        (Some(value), None) => value,
+        (None, Some(_)) => {
+            let mut line = String::new();
+            std::io::stdin()
+                .read_line(&mut line)
+                .map_err(|e| format!("read credential from stdin: {e}"))?;
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                return Err("credential read from stdin is empty".into());
+            }
+            trimmed.to_string()
+        }
+        (None, None) => {
+            return Err(
+                "provide exactly one of --credential-value <value> or --credential-stdin".into(),
+            )
+        }
+        (Some(_), Some(_)) => {
+            return Err(
+                "provide exactly one of --credential-value <value> or --credential-stdin".into(),
+            )
+        }
+    };
+
+    // 凭据静态加密保险库：与 serve 同一 env（SEM_INSTALL_CREDENTIAL_KEY）；
+    // 未配置 = 铸造 fail-closed（Vault KeyMissing 由服务函数返回）。
+    let vault = sem_infrastructure::identity::credential_vault::CredentialVault::from_env()
+        .map_err(|e| format!("credential encryption key misconfigured: {e}"))?;
+
+    let spec = MintGuidanceSpec {
+        runner_id,
+        harness_profile,
+        template_id,
+        template_version,
+        platform_base_url,
+        server_name,
+        redeem_registration: McpRegistration {
+            server_name: mcp_server_name,
+            url: mcp_url,
+            header_name: mcp_header_name,
+            transport: mcp_transport,
+        },
+        redeem_credential_value: credential,
+        redeem_credential_key_id: credential_key_id,
+        operator,
+        retries_command_id,
+    };
+    // 脱敏摘要先定格（spec 即将被 move；摘要只含非机密回显 + 指纹）。
+    let summary = (
+        spec.template_id.clone(),
+        spec.template_version.clone(),
+        spec.platform_base_url.clone(),
+        spec.server_name.clone(),
+        spec.redeem_registration.server_name.clone(),
+        spec.redeem_registration.url.clone(),
+        spec.redeem_registration.header_name.clone(),
+        match spec.redeem_registration.transport {
+            McpTransport::Http => "http",
+            McpTransport::Sse => "sse",
+        },
+        spec.redeem_credential_key_id.clone(),
+        spec.operator.clone(),
+    );
+    let command_id = mint_guidance_command(pool, vault.as_ref(), spec, ticket_ttl_seconds)
+        .await
+        .map_err(|e: GuidanceMintError| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+
+    // 脱敏摘要（TB-013）：ticket/凭据只出现 sha256 指纹前 16 位。
+    let (ticket_fingerprint, credential_fingerprint) = match sqlx::query_as::<_, (String, String)>(
+        "SELECT ticket_sha256, credential_fingerprint \
+             FROM runner_setup_ticket WHERE command_id = $1",
+    )
+    .bind(command_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?
+    {
+        Some((ticket_sha256, credential_fp)) => (ticket_sha256[..16].to_string(), credential_fp),
+        None => ("-".to_string(), "-".to_string()),
+    };
+
+    println!("command_id:             {command_id}");
+    println!("command_kind:           harness_guidance");
+    println!("runner_id:              {runner_id}");
+    println!("template_id:            {}", summary.0);
+    println!("template_version:       {}", summary.1);
+    println!("platform_base_url:      {}", summary.2);
+    println!("server_name:            {}", summary.3);
+    println!(
+        "mcp_registration:       {} @ {} (header {}, transport {})",
+        summary.4, summary.5, summary.6, summary.7,
+    );
+    println!("credential_key_id:      {}", summary.8);
+    println!("credential_fingerprint: {credential_fingerprint}");
+    println!("ticket_fingerprint:     {ticket_fingerprint}");
+    println!("ticket_ttl_seconds:     {ticket_ttl_seconds}");
+    println!("operator:               {}", summary.9);
+    println!("audited:                guidance.minted + ticket.minted (runner_install_audit)");
+    println!();
+    println!("NOTE: the setup ticket value is never displayed (TB-013). It is delivered");
+    println!("only through the install poll channel and is redeemable exactly once;");
+    println!("the credential value is encrypted at rest and never echoed.");
+    Ok(())
+}
+
+/// 渲染删除计划（dry-run 与 force 前置打印共用；无任何机密值——id/状态/计数）。
+fn render_computer_delete_plan(plan: &ComputerDeletePlan) {
+    println!("computer_id:   {}", plan.computer_id);
+    println!(
+        "status:        {}  display_name: {}  created_at: {}  retired_at: {}",
+        plan.status,
+        plan.display_name,
+        plan.created_at.to_rfc3339(),
+        plan.retired_at
+            .map(|t| t.to_rfc3339())
+            .unwrap_or_else(|| "-".into()),
+    );
+    println!("runners: {}", plan.runners.len());
+    for runner in &plan.runners {
+        println!(
+            "  - {} status={} key_version={} created_at={}",
+            runner.runner_id,
+            runner.status,
+            runner.current_key_version,
+            runner.created_at.to_rfc3339(),
+        );
+    }
+    println!(
+        "enrollment_codes: {} (unconsumed: {})",
+        plan.enrollment_codes.len(),
+        plan.unconsumed_code_ids().len(),
+    );
+    for code in &plan.enrollment_codes {
+        println!(
+            "  - {} created={} expires={} consumed={} revoked={}",
+            code.enrollment_code_id,
+            code.created_at.to_rfc3339(),
+            code.expires_at.to_rfc3339(),
+            code.consumed_at
+                .map(|t| t.to_rfc3339())
+                .unwrap_or_else(|| "-".into()),
+            code.revoked_at
+                .map(|t| t.to_rfc3339())
+                .unwrap_or_else(|| "-".into()),
+        );
+    }
+    let d = &plan.child_rows;
+    println!("rows to delete (FK child-first; counts mirror the --force DELETEs):");
+    println!("  runner_discovery_report:   {}", d.runner_discovery_report);
+    println!("  runner_setup_ticket:       {}", d.runner_setup_ticket);
+    println!("  runner_install_progress:   {}", d.runner_install_progress);
+    println!("  runner_install_result:     {}", d.runner_install_result);
+    println!("  runner_install_command:    {}", d.runner_install_command);
+    println!("  execution_observation:     {}", d.execution_observation);
+    println!("  execution_delivery:        {}", d.execution_delivery);
+    println!("  runner_data_session:       {}", d.runner_data_session);
+    println!("  runner_heartbeat_state:    {}", d.runner_heartbeat_state);
+    println!("  runner_resource_report:    {}", d.runner_resource_report);
+    println!("  runner_public_key:         {}", d.runner_public_key);
+    println!("  runner_auth_challenge:     {}", d.runner_auth_challenge);
+    println!("  runner_key_rotation:       {}", d.runner_key_rotation);
+    println!("  runner:                    {}", d.runner);
+    println!(
+        "  runner_enrollment_request: {}",
+        d.runner_enrollment_request
+    );
+    println!(
+        "  computer_enrollment_code:  {}",
+        d.computer_enrollment_code
+    );
+    println!("  computer:                  {}", d.computer);
+    println!("  total:                     {}", d.total());
+    let r = &plan.retained;
+    println!("retained references (not deleted; no FK / append-only ledger):");
+    println!("  identity_audit_event rows: {}", r.identity_audit_events);
+    println!(
+        "  runner_install_audit rows: {}",
+        r.runner_install_audit_events
+    );
+    println!(
+        "  execution rows bound to runner: {}",
+        r.executions_bound_to_runner
+    );
+}
+
+/// `admin computer delete`（T-2）：删除 orphan computer。默认 dry-run（只打印
+/// 计划，零写入）；`--force` 实删。守卫（无 active runner、无未消费注册码）
+/// 缺一拒绝——拒绝时事务回滚零行变更。
+async fn run_computer_delete(
+    args: &[String],
+    pool: &PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if args.is_empty() {
+        // main 以 Debug 打印 Err：多行用法说明直接走 stderr，错误消息保持单行。
+        eprintln!("{COMPUTER_DELETE_USAGE}");
+        return Err("usage: sem-server admin computer delete <flags> (see usage above)".into());
+    }
+    let flags = Flags::parse(args)?;
+    let force = flags.optional("force").is_some();
+    let computer_id: Uuid = flags.required("computer-id")?.parse().map_err(|e| {
+        let message = format!("--computer-id: {e}");
+        Box::<dyn std::error::Error>::from(message)
+    })?;
+    let operator = flags.required("operator")?;
+    let reason = flags.optional("reason");
+
+    let Some(plan) = plan_computer_delete(pool, computer_id)
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?
+    else {
+        return Err(format!("computer {computer_id} unknown").into());
+    };
+
+    render_computer_delete_plan(&plan);
+
+    let active = plan.active_runner_ids();
+    let unconsumed = plan.unconsumed_code_ids();
+    if !active.is_empty() || !unconsumed.is_empty() {
+        return Err(format!(
+            "refusing to delete computer {computer_id}: {}{}{}{}",
+            if active.is_empty() {
+                String::new()
+            } else {
+                format!("active runner(s) {}", DisplayIds(&active))
+            },
+            if !active.is_empty() && !unconsumed.is_empty() {
+                "; "
+            } else {
+                ""
+            },
+            if unconsumed.is_empty() {
+                String::new()
+            } else {
+                format!("unconsumed enrollment code(s) {}", DisplayIds(&unconsumed))
+            },
+            " — revoke outstanding codes (`admin enrollment revoke`) and/or the runner \
+             (`admin runner revoke`) first. Nothing was deleted."
+        )
+        .into());
+    }
+    println!("guard: PASS (no active runner, no unconsumed enrollment code)");
+
+    if !force {
+        println!("DRY-RUN: nothing deleted. Re-run with --force to execute.");
+        return Ok(());
+    }
+
+    let receipt = sem_infrastructure::identity::computer_admin::delete_computer(
+        pool,
+        computer_id,
+        &operator,
+        reason.as_deref(),
+    )
+    .await
+    .map_err(|e: ComputerDeleteError| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+    println!(
+        "computer {} deleted: {} row(s) removed; audited as computer.deleted \
+         (operator={operator}, audit_event={})",
+        receipt.computer_id,
+        receipt.deleted.total(),
+        receipt.audit_event_id,
+    );
+    Ok(())
+}
+
+/// id 列表展示助手（守卫拒绝消息用）。
+struct DisplayIds<'a>(&'a [Uuid]);
+
+impl std::fmt::Display for DisplayIds<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "[{}]",
+            self.0
+                .iter()
+                .map(Uuid::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     }
 }
 
