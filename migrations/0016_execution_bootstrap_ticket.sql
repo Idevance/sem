@@ -1,4 +1,5 @@
--- 0015: DEV-TASK-154 WP-B — execution bootstrap 接受面 + 执行路径 setup_ticket。
+-- 0016: DEV-TASK-154 WP-B — execution bootstrap 接受面 + 执行路径 setup_ticket。
+-- （评审 C-2 整改：145 线 0015_computer_deleted_audit_action 已部署，本迁移重编号 0015→0016；两迁移零表交集。）
 -- 契约：IVP-SEM-PLATFORM-001 0.3 §3.1/§3A-2（blob 67c5081c）+ DEV-决策-027
 -- D27-2/D27-3/D27-10。完全 additive：全部新列可空，NULL = 无 bootstrap 的
 -- legacy execution（提交/分配/claim/redeem/上报行为逐字节不变）。
