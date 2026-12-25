@@ -23,6 +23,8 @@
 //!   logging/inspection completeness. The SDK never sends and never accepts
 //!   these shapes on Platform→SEM request paths.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -56,6 +58,13 @@ pub struct PlatformRequestEnvelope<P> {
 /// `execution.requested` payload (`ExecutionRequest` in the schema).
 /// The prompt body is opaque: SEM must not parse or reinterpret it, and this
 /// SDK must transmit it exactly as supplied.
+///
+/// `bootstrap` / `credential` are additive optional members (PLATFORM-001
+/// 0.3 §3.1 + D27-10): absent members reproduce the legacy wire shape
+/// byte-for-byte. `bootstrap` carries the task-bootstrap reference for the
+/// launched Harness; `credential` carries the harness device credential that
+/// SEM vault-seals at acceptance and issues as a one-time setup ticket at
+/// claim time (never relayed in the dispatch payload itself).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionRequest {
@@ -63,6 +72,70 @@ pub struct ExecutionRequest {
     pub prompt: Prompt,
     pub harness_profile: String,
     pub runner_requirements: RunnerRequirements,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap: Option<ExecutionBootstrap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<ExecutionCredential>,
+}
+
+/// Closed bootstrap vocabulary v1 (PLATFORM-001 0.3 §3.1; D27-3): single
+/// value. Unknown profiles are rejected by SEM acceptance (400, fail-closed).
+pub const BOOTSTRAP_INSTRUCTION_PROFILE_V1: &str = "opencode-cli-bootstrap-v1";
+
+/// Task-bootstrap reference object (0.3 §3.1; closed set — extensions
+/// require a protocol revision). `bootstrap_reference` v1 equals
+/// `execution_id` (D27-2) and is opaque to SEM/Runner; `launch_metadata` v1
+/// must be the empty object `{}` (allowlist is empty; new fields enter only
+/// via protocol revision with per-field definitions).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionBootstrap {
+    pub bootstrap_reference: String,
+    pub instruction_profile: String,
+    pub launch_metadata: BTreeMap<String, String>,
+}
+
+/// Harness device credential supplied with the execution submission
+/// (D27-10; minimal adaptation of the DEV-TASK-135 setup-ticket precedent).
+/// SEM encrypts `value` at rest (AES-256-GCM vault) and seals it into a
+/// one-time `(runner, execution)`-bound setup ticket issued at claim time.
+/// The plaintext must never be logged or echoed (TB-013).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionCredential {
+    /// v1 vocabulary: single value `cpk_api_key` (135 credential family).
+    pub kind: ExecutionCredentialKind,
+    /// Credential value (≤ 8 KiB, 135 `InstallCredential` precedent).
+    pub value: String,
+    pub key_id: String,
+    /// MCP registration echoed by the setup-ticket redeem response
+    /// (135 `McpRegistration` same-shape precedent; `url` = the MCP surface
+    /// the harness connects to — the redeem base URL is a separate,
+    /// protocol-fixed SEM endpoint and is deliberately not modeled here,
+    /// D27-10 dual-URL rule).
+    pub mcp_registration: ExecutionMcpRegistration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionCredentialKind {
+    CpkApiKey,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionMcpRegistration {
+    pub server_name: String,
+    pub url: String,
+    pub header_name: String,
+    pub transport: ExecutionMcpTransport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMcpTransport {
+    Http,
+    Sse,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

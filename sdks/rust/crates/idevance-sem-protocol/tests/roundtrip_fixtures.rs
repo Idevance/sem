@@ -207,3 +207,150 @@ fn protocol_versions_are_explicit() {
         "execution.release_requested"
     );
 }
+
+// ---------------------------------------------------------------------------
+// PLATFORM-001 0.3 §3.1 `bootstrap` + D27-10 `credential`（additive optional）
+// ---------------------------------------------------------------------------
+
+fn base_execution_request() -> Value {
+    let fixtures = load_fixtures();
+    fixtures["platform_requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["message_type"] == MESSAGE_TYPE_EXECUTION_REQUESTED)
+        .cloned()
+        .expect("execution.requested fixture present")
+}
+
+fn execution_payload_mut(raw: &mut Value) -> &mut serde_json::Map<String, Value> {
+    raw.as_object_mut()
+        .unwrap()
+        .get_mut("payload")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+}
+
+fn sample_bootstrap(execution_id: &str) -> Value {
+    serde_json::json!({
+        "bootstrap_reference": execution_id,
+        "instruction_profile": BOOTSTRAP_INSTRUCTION_PROFILE_V1,
+        "launch_metadata": {},
+    })
+}
+
+fn sample_credential() -> Value {
+    serde_json::json!({
+        "kind": "cpk_api_key",
+        "value": "cpk-device-lease-value",
+        "key_id": "platform-key-1",
+        "mcp_registration": {
+            "server_name": "idevance",
+            "url": "http://10.1.1.20:18090/mcp",
+            "header_name": "Authorization",
+            "transport": "http",
+        },
+    })
+}
+
+#[test]
+fn execution_without_bootstrap_keeps_legacy_shape() {
+    let raw = base_execution_request();
+    let envelope: PlatformRequestEnvelope<ExecutionRequest> =
+        serde_json::from_value(raw.clone()).expect("legacy payload deserializes");
+    assert!(envelope.payload.bootstrap.is_none());
+    assert!(envelope.payload.credential.is_none());
+    // Absent optional members must not appear in re-serialization: the legacy
+    // wire shape is reproduced byte-for-byte (payload key set unchanged).
+    let re = serde_json::to_value(&envelope).unwrap();
+    assert_eq!(re, raw);
+    assert!(re["payload"].get("bootstrap").is_none());
+    assert!(re["payload"].get("credential").is_none());
+}
+
+#[test]
+fn execution_with_bootstrap_and_credential_roundtrips() {
+    let mut raw = base_execution_request();
+    let execution_id = raw["payload"]["execution_id"]
+        .as_str()
+        .expect("execution_id")
+        .to_owned();
+    let payload = execution_payload_mut(&mut raw);
+    payload.insert("bootstrap".to_string(), sample_bootstrap(&execution_id));
+    payload.insert("credential".to_string(), sample_credential());
+    let envelope: PlatformRequestEnvelope<ExecutionRequest> =
+        serde_json::from_value(raw.clone()).expect("bootstrap payload deserializes");
+    let bootstrap = envelope.payload.bootstrap.as_ref().expect("bootstrap");
+    assert_eq!(bootstrap.bootstrap_reference, execution_id);
+    assert_eq!(
+        bootstrap.instruction_profile,
+        BOOTSTRAP_INSTRUCTION_PROFILE_V1
+    );
+    assert!(bootstrap.launch_metadata.is_empty());
+    let credential = envelope.payload.credential.as_ref().expect("credential");
+    assert_eq!(credential.kind, ExecutionCredentialKind::CpkApiKey);
+    assert_eq!(
+        credential.mcp_registration.transport,
+        ExecutionMcpTransport::Http
+    );
+    let re = serde_json::to_value(&envelope).unwrap();
+    assert_eq!(re, raw, "bootstrap payload must round-trip exactly");
+}
+
+#[test]
+fn unknown_bootstrap_member_is_rejected() {
+    let mut raw = base_execution_request();
+    let execution_id = raw["payload"]["execution_id"].as_str().unwrap().to_owned();
+    let mut bootstrap = sample_bootstrap(&execution_id);
+    bootstrap
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".to_string(), Value::from(1));
+    let payload = execution_payload_mut(&mut raw);
+    payload.insert("bootstrap".to_string(), bootstrap);
+    let result = serde_json::from_value::<PlatformRequestEnvelope<ExecutionRequest>>(raw);
+    assert!(result.is_err(), "deny_unknown_fields must hold inside bootstrap");
+}
+
+#[test]
+fn unknown_credential_member_is_rejected() {
+    let mut raw = base_execution_request();
+    let mut credential = sample_credential();
+    credential
+        .as_object_mut()
+        .unwrap()
+        .insert("platform_base_url".to_string(), Value::from("http://x"));
+    let payload = execution_payload_mut(&mut raw);
+    payload.insert("credential".to_string(), credential);
+    let result = serde_json::from_value::<PlatformRequestEnvelope<ExecutionRequest>>(raw);
+    assert!(result.is_err(), "deny_unknown_fields must hold inside credential");
+}
+
+#[test]
+fn unknown_credential_kind_is_rejected() {
+    let mut raw = base_execution_request();
+    let mut credential = sample_credential();
+    credential["kind"] = Value::from("none");
+    let payload = execution_payload_mut(&mut raw);
+    payload.insert("credential".to_string(), credential);
+    let result = serde_json::from_value::<PlatformRequestEnvelope<ExecutionRequest>>(raw);
+    assert!(result.is_err(), "credential kind vocabulary is closed in v1");
+}
+
+#[test]
+fn non_string_launch_metadata_value_is_rejected() {
+    let mut raw = base_execution_request();
+    let execution_id = raw["payload"]["execution_id"].as_str().unwrap().to_owned();
+    let mut bootstrap = sample_bootstrap(&execution_id);
+    bootstrap["launch_metadata"] = serde_json::json!({"task_id": 42});
+    let payload = execution_payload_mut(&mut raw);
+    payload.insert("bootstrap".to_string(), bootstrap);
+    let result = serde_json::from_value::<PlatformRequestEnvelope<ExecutionRequest>>(raw);
+    assert!(result.is_err(), "launch_metadata values are string-typed in v1");
+}
+
+#[test]
+fn bootstrap_instruction_profile_vocabulary_constant() {
+    assert_eq!(BOOTSTRAP_INSTRUCTION_PROFILE_V1, "opencode-cli-bootstrap-v1");
+}
