@@ -49,6 +49,57 @@ $defs:
           capabilities: { type: array, items: { type: string, minLength: 1 }, uniqueItems: true }
           supervision_mode: { enum: [unattended, supervised] }
         additionalProperties: false
+      bootstrap:
+        # additive optional（0.3 §3.1）；缺席 = legacy 派发（兼容窗）。
+        oneOf:
+          - $ref: '#/$defs/ExecutionBootstrap'
+          - type: 'null'
+      credential:
+        # additive optional（D27-10）；与 bootstrap 成对在场（SEM 受理校验）。
+        oneOf:
+          - $ref: '#/$defs/ExecutionCredential'
+          - type: 'null'
+    additionalProperties: false
+  ExecutionBootstrap:
+    # PLATFORM-001 0.3 §3.1（blob 67c5081c）；closed set —— 扩展须协议增量修订。
+    type: object
+    required: [bootstrap_reference, instruction_profile, launch_metadata]
+    properties:
+      bootstrap_reference:
+        # v1 = execution_id 同值（D27-2）；SEM 受理面同值校验。
+        type: string
+        format: uuid
+      instruction_profile:
+        # v1 词表单值（D27-3）；未知值 SEM 400 fail-closed。
+        type: string
+        minLength: 1
+        maxLength: 128
+        enum: [opencode-cli-bootstrap-v1]
+      launch_metadata:
+        # v1 = 空对象（allowlist 空；新字段须协议修订逐字段定义）。
+        type: object
+        additionalProperties: { type: string }
+    additionalProperties: false
+  ExecutionCredential:
+    # D27-10 执行路径凭据供给（135 setup_ticket 先例最小适配）；
+    # SEM 受理面 vault 加密落库，claim 时签发一次性票（凭据值不回显于任何
+    # SEM 日志/审计——TB-013）。
+    type: object
+    required: [kind, value, key_id, mcp_registration]
+    properties:
+      kind: { enum: [cpk_api_key] }
+      value: { type: string, minLength: 1, maxLength: 8192 }
+      key_id: { type: string, minLength: 1, maxLength: 128 }
+      mcp_registration: { $ref: '#/$defs/ExecutionMcpRegistration' }
+    additionalProperties: false
+  ExecutionMcpRegistration:
+    type: object
+    required: [server_name, url, header_name, transport]
+    properties:
+      server_name: { type: string, minLength: 1, maxLength: 128 }
+      url: { type: string, minLength: 1 }
+      header_name: { type: string, minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9-]{1,64}$' }
+      transport: { enum: [http, sse] }
     additionalProperties: false
   ExecutionReleaseRequestedEnvelope:
     allOf:

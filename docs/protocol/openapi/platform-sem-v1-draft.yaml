@@ -353,6 +353,14 @@ components:
             capabilities: { type: array, items: { type: string }, uniqueItems: true }
             supervision_mode: { enum: [unattended, supervised] }
           additionalProperties: false
+        bootstrap:
+          oneOf:
+            - $ref: '../json-schema/platform-sem-v1.schema.yaml#/$defs/ExecutionBootstrap'
+            - type: 'null'
+        credential:
+          oneOf:
+            - $ref: '../json-schema/platform-sem-v1.schema.yaml#/$defs/ExecutionCredential'
+            - type: 'null'
       additionalProperties: false
     ExecutionAcceptanceEnvelope:
       type: object
@@ -366,6 +374,12 @@ components:
       additionalProperties: false
     ExecutionReleaseRequestedEnvelope:
       $ref: '../json-schema/platform-sem-v1.schema.yaml#/$defs/ExecutionReleaseRequestedEnvelope'
+    ExecutionBootstrap:
+      $ref: '../json-schema/platform-sem-v1.schema.yaml#/$defs/ExecutionBootstrap'
+    ExecutionCredential:
+      $ref: '../json-schema/platform-sem-v1.schema.yaml#/$defs/ExecutionCredential'
+    ExecutionMcpRegistration:
+      $ref: '../json-schema/platform-sem-v1.schema.yaml#/$defs/ExecutionMcpRegistration'
     ExecutionReleaseRequest:
       $ref: '../json-schema/platform-sem-v1.schema.yaml#/$defs/ExecutionReleaseRequest'
       additionalProperties: false
