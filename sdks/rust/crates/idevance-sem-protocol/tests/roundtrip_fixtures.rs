@@ -310,7 +310,10 @@ fn unknown_bootstrap_member_is_rejected() {
     let payload = execution_payload_mut(&mut raw);
     payload.insert("bootstrap".to_string(), bootstrap);
     let result = serde_json::from_value::<PlatformRequestEnvelope<ExecutionRequest>>(raw);
-    assert!(result.is_err(), "deny_unknown_fields must hold inside bootstrap");
+    assert!(
+        result.is_err(),
+        "deny_unknown_fields must hold inside bootstrap"
+    );
 }
 
 #[test]
@@ -324,7 +327,10 @@ fn unknown_credential_member_is_rejected() {
     let payload = execution_payload_mut(&mut raw);
     payload.insert("credential".to_string(), credential);
     let result = serde_json::from_value::<PlatformRequestEnvelope<ExecutionRequest>>(raw);
-    assert!(result.is_err(), "deny_unknown_fields must hold inside credential");
+    assert!(
+        result.is_err(),
+        "deny_unknown_fields must hold inside credential"
+    );
 }
 
 #[test]
@@ -335,7 +341,10 @@ fn unknown_credential_kind_is_rejected() {
     let payload = execution_payload_mut(&mut raw);
     payload.insert("credential".to_string(), credential);
     let result = serde_json::from_value::<PlatformRequestEnvelope<ExecutionRequest>>(raw);
-    assert!(result.is_err(), "credential kind vocabulary is closed in v1");
+    assert!(
+        result.is_err(),
+        "credential kind vocabulary is closed in v1"
+    );
 }
 
 #[test]
@@ -347,10 +356,16 @@ fn non_string_launch_metadata_value_is_rejected() {
     let payload = execution_payload_mut(&mut raw);
     payload.insert("bootstrap".to_string(), bootstrap);
     let result = serde_json::from_value::<PlatformRequestEnvelope<ExecutionRequest>>(raw);
-    assert!(result.is_err(), "launch_metadata values are string-typed in v1");
+    assert!(
+        result.is_err(),
+        "launch_metadata values are string-typed in v1"
+    );
 }
 
 #[test]
 fn bootstrap_instruction_profile_vocabulary_constant() {
-    assert_eq!(BOOTSTRAP_INSTRUCTION_PROFILE_V1, "opencode-cli-bootstrap-v1");
+    assert_eq!(
+        BOOTSTRAP_INSTRUCTION_PROFILE_V1,
+        "opencode-cli-bootstrap-v1"
+    );
 }
