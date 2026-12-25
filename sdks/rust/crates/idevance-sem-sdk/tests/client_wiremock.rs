@@ -79,6 +79,8 @@ fn sample_execution_request() -> ExecutionRequest {
             capabilities: vec!["linux".to_string()],
             supervision_mode: SupervisionMode::Unattended,
         },
+        bootstrap: None,
+        credential: None,
     }
 }
 
