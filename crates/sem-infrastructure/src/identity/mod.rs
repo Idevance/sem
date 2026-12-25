@@ -1,6 +1,7 @@
 //! Identity 基础设施：PostgreSQL `IdentityTx`、crypto 适配、Service
 //! Identity Key 文件存储、Runner HTTP 通道。
 
+pub mod computer_admin;
 pub mod credential_vault;
 pub mod crypto;
 pub mod data_api;

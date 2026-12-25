@@ -124,6 +124,8 @@ pub struct AuditEventRow {
 /// 审计动作枚举（写入唯一允许的取值集合）。
 pub mod audit_actions {
     pub const COMPUTER_CREATED: &str = "computer.created";
+    /// orphan Computer 删除（0015 扩展 action CHECK；DEV-TASK-145 T-2）。
+    pub const COMPUTER_DELETED: &str = "computer.deleted";
     pub const ENROLLMENT_ISSUED: &str = "enrollment.issued";
     pub const ENROLLMENT_REVOKED: &str = "enrollment.revoked";
     pub const ENROLLMENT_REDEEMED: &str = "enrollment.redeemed";
