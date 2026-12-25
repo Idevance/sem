@@ -8,6 +8,8 @@ use idevance_sem_sdk::{
     Ed25519RequestVerifier, Ed25519ResponseSigner, PeerKeyResolver, StaticPeerKeys,
 };
 
+use crate::identity::credential_vault::CredentialVault;
+
 /// SEM 服务共享状态。
 pub struct SemState {
     pub pool: PgPool,
@@ -15,6 +17,11 @@ pub struct SemState {
     pub verifier: Ed25519RequestVerifier,
     /// SEM 响应签名器（客户端 `Ed25519ResponseVerifier` 的对端）。
     pub responder: Ed25519ResponseSigner,
+    /// 凭据静态加密保险库（AES-256-GCM；与安装通道同一把 env 密钥）。
+    /// `None` = 凭据面未启用：带 `bootstrap`/`credential` 的 execution 提交
+    /// fail-closed（503，无法证明加密落库即拒绝）；无 bootstrap 的提交
+    /// 不受影响（additive 兼容）。
+    pub vault: Option<Arc<CredentialVault>>,
 }
 
 impl SemState {
@@ -27,6 +34,24 @@ impl SemState {
         sem_signing_key_b64: &str,
         sem_key_id: &str,
     ) -> Result<Self, String> {
+        Self::with_keys_and_vault(
+            pool,
+            platform_peer_key_b64,
+            sem_signing_key_b64,
+            sem_key_id,
+            None,
+        )
+    }
+
+    /// 同 `with_keys`，附加凭据保险库（D27-10 执行路径 setup_ticket 的
+    /// 凭据落库面；测试/装配代码用）。
+    pub fn with_keys_and_vault(
+        pool: PgPool,
+        platform_peer_key_b64: &str,
+        sem_signing_key_b64: &str,
+        sem_key_id: &str,
+        vault: Option<Arc<CredentialVault>>,
+    ) -> Result<Self, String> {
         let mut peer_keys = StaticPeerKeys::new();
         peer_keys
             .insert_base64("ai-pm-key-v1", platform_peer_key_b64)
@@ -38,6 +63,7 @@ impl SemState {
             pool,
             verifier,
             responder,
+            vault,
         })
     }
 }

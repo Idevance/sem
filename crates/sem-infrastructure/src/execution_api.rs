@@ -20,18 +20,27 @@ use idevance_sem_protocol::{
     Acceptance, ExecutionAcceptanceEnvelope, ExecutionReleaseRequest, ExecutionRequest,
     ExecutionSnapshotEnvelope, InfrastructureState, ProtocolError, ProtocolErrorClass,
     ProtocolErrorEnvelope, ReleaseAcceptanceEnvelope, ReleaseDisposition,
-    MESSAGE_TYPE_EXECUTION_RELEASE_REQUESTED, MESSAGE_TYPE_EXECUTION_REQUESTED, SCHEMA_VERSION_V1,
+    BOOTSTRAP_INSTRUCTION_PROFILE_V1, MESSAGE_TYPE_EXECUTION_RELEASE_REQUESTED,
+    MESSAGE_TYPE_EXECUTION_REQUESTED, SCHEMA_VERSION_V1,
 };
 use idevance_sem_sdk::{HttpRequestVerifier, IncomingRequestContext, OutgoingResponseContext};
+use sem_protocol::runner_install as rinst;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use std::sync::Arc;
 
+use crate::identity::credential_vault::credential_fingerprint;
 use crate::state::SemState;
 
 /// 请求体上限（4 MiB；413 走未验证通道，客户端按 fail-closed 处理）。
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// 执行路径凭据值上限（8 KiB；135 `InstallCredential.value` 先例同值）。
+const EXECUTION_CREDENTIAL_VALUE_MAX_BYTES: usize = 8 * 1024;
+/// 凭据 key_id / MCP server_name 上限（135 铸造先例同值：1..128 字符）。
+const EXECUTION_NAME_MAX_CHARS: usize = 128;
+/// MCP 注册 header 名上限（135 兑换面 DB CHECK 同值：1..64）。
+const EXECUTION_HEADER_NAME_MAX_CHARS: usize = 64;
 const HEADER_HOST: &str = "host";
 const HEADER_IDEMPOTENCY: &str = "idempotency-key";
 const HEADER_IF_NONE_MATCH: &str = "if-none-match";
@@ -172,6 +181,127 @@ fn canonical_payload_hash(value: &serde_json::Value) -> Result<Vec<u8>, SemApiEr
     Ok(Sha256::digest(canonical).to_vec())
 }
 
+// ---------------------------------------------------------------------------
+// POST /internal/sem/v1/executions — Inbox 幂等受理
+// ---------------------------------------------------------------------------
+
+/// `bootstrap` + `credential` 成对校验产物（NULL 列集 = Absent，legacy 形态）。
+struct ValidatedBootstrap {
+    instruction_profile: String,
+    launch_metadata: serde_json::Value,
+    mcp_registration: serde_json::Value,
+    credential_blob: Vec<u8>,
+    credential_key_id: String,
+    credential_fingerprint: String,
+}
+
+/// PLATFORM-001 0.3 §3.1/§3A-2 受理校验（D27-2/D27-3/D27-10）：
+/// - `bootstrap` 与 `credential` 成对在场（成对缺席 = legacy，零变化）；
+/// - `bootstrap_reference` v1 = execution_id 同值（UUID 字符串）；
+/// - `instruction_profile` v1 词表单值（未知 → 400 fail-closed）；
+/// - `launch_metadata` v1 = 空对象（allowlist 空）；
+/// - credential 形态按 135 先例最小适配（kind 词表 / 值 ≤8KiB / 注册字段）。
+///
+/// vault 缺席时含 credential 的提交 fail-closed（无法证明加密落库即拒绝）。
+fn validate_bootstrap_pair(
+    payload: &ExecutionRequest,
+    vault: Option<&crate::identity::credential_vault::CredentialVault>,
+) -> Result<Option<ValidatedBootstrap>, SemApiError> {
+    let missing_vault = || SemApiError::vault_unavailable();
+    match (&payload.bootstrap, &payload.credential) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(SemApiError::validation(
+            "bootstrap requires the paired credential member (D27-10 ticket source)",
+        )),
+        (None, Some(_)) => Err(SemApiError::validation(
+            "credential requires the paired bootstrap member",
+        )),
+        (Some(bootstrap), Some(credential)) => {
+            let reference = Uuid::parse_str(&bootstrap.bootstrap_reference).map_err(|_| {
+                SemApiError::validation("bootstrap.bootstrap_reference must be a UUID string")
+            })?;
+            if reference != payload.execution_id {
+                return Err(SemApiError::validation(
+                    "bootstrap.bootstrap_reference must equal execution_id in v1 (D27-2)",
+                ));
+            }
+            if bootstrap.instruction_profile != BOOTSTRAP_INSTRUCTION_PROFILE_V1 {
+                return Err(SemApiError::validation(
+                    "bootstrap.instruction_profile is outside the v1 vocabulary (D27-3)",
+                ));
+            }
+            if !bootstrap.launch_metadata.is_empty() {
+                return Err(SemApiError::validation(
+                    "bootstrap.launch_metadata must be the empty object in v1",
+                ));
+            }
+            if credential.value.is_empty()
+                || credential.value.len() > EXECUTION_CREDENTIAL_VALUE_MAX_BYTES
+            {
+                return Err(SemApiError::validation(
+                    "credential.value must be 1..8192 bytes",
+                ));
+            }
+            let key_id = credential.key_id.trim();
+            if key_id.is_empty() || key_id.chars().count() > EXECUTION_NAME_MAX_CHARS {
+                return Err(SemApiError::validation(
+                    "credential.key_id must be 1..128 characters",
+                ));
+            }
+            validate_mcp_registration(&credential.mcp_registration)?;
+            let Some(vault) = vault else {
+                return Err(missing_vault());
+            };
+            let credential_blob = vault.encrypt(&credential.value).map_err(|error| {
+                tracing::error!(error = %error, "execution credential encrypt failed");
+                SemApiError::storage_msg("credential vault failure".to_string())
+            })?;
+            Ok(Some(ValidatedBootstrap {
+                instruction_profile: bootstrap.instruction_profile.clone(),
+                launch_metadata: serde_json::to_value(&bootstrap.launch_metadata).map_err(
+                    |error| SemApiError::validation(&format!("launch_metadata: {error}")),
+                )?,
+                mcp_registration: serde_json::to_value(&credential.mcp_registration).map_err(
+                    |error| SemApiError::validation(&format!("mcp_registration: {error}")),
+                )?,
+                credential_blob,
+                credential_key_id: key_id.to_owned(),
+                credential_fingerprint: credential_fingerprint(&credential.value),
+            }))
+        }
+    }
+}
+
+/// MCP 注册字段校验（135 兑换面同强度：server_name 1..128、header_name
+/// 字符集与 1..64、url 无 query/fragment 的 http/https URI）。
+fn validate_mcp_registration(
+    registration: &idevance_sem_protocol::ExecutionMcpRegistration,
+) -> Result<(), SemApiError> {
+    let server_name = registration.server_name.trim();
+    if server_name.is_empty() || server_name.chars().count() > EXECUTION_NAME_MAX_CHARS {
+        return Err(SemApiError::validation(
+            "credential.mcp_registration.server_name must be 1..128 characters",
+        ));
+    }
+    if registration.header_name.is_empty()
+        || registration.header_name.chars().count() > EXECUTION_HEADER_NAME_MAX_CHARS
+        || !registration
+            .header_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err(SemApiError::validation(
+            "credential.mcp_registration.header_name must match [A-Za-z0-9-]{1,64}",
+        ));
+    }
+    if !rinst::is_plain_http_url(&registration.url) {
+        return Err(SemApiError::validation(
+            "credential.mcp_registration.url must be an http/https URI without query or fragment",
+        ));
+    }
+    Ok(())
+}
+
 async fn submit_execution(
     State(state): State<Arc<SemState>>,
     body: Bytes,
@@ -186,6 +316,7 @@ async fn submit_execution(
         ));
     }
     let payload = &envelope.payload;
+    let bootstrap = validate_bootstrap_pair(payload, state.vault.as_deref())?;
     let payload_value = serde_json::to_value(payload)
         .map_err(|error| SemApiError::validation(&error.to_string()))?;
     let payload_hash = canonical_payload_hash(&payload_value)?;
@@ -208,8 +339,10 @@ async fn submit_execution(
     let (message_id, execution_id, acceptance, accepted_at) = if inserted.is_some() {
         let created = sqlx::query_scalar::<_, Uuid>(
             "INSERT INTO execution (execution_id, infrastructure_state, \
-             prompt_content_type, prompt_body, harness_profile, runner_requirements, correlation_id) \
-             VALUES ($1, 'accepted', $2, $3, $4, $5, $6) \
+             prompt_content_type, prompt_body, harness_profile, runner_requirements, correlation_id, \
+             bootstrap_instruction_profile, bootstrap_launch_metadata, bootstrap_mcp_registration, \
+             credential_blob, credential_key_id, credential_fingerprint) \
+             VALUES ($1, 'accepted', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
              ON CONFLICT (execution_id) DO NOTHING RETURNING execution_id",
         )
         .bind(payload.execution_id)
@@ -221,6 +354,12 @@ async fn submit_execution(
                 .map_err(|e| SemApiError::validation(&format!("runner_requirements: {e}")))?,
         )
         .bind(envelope.correlation_id)
+        .bind(bootstrap.as_ref().map(|b| b.instruction_profile.as_str()))
+        .bind(bootstrap.as_ref().map(|b| b.launch_metadata.clone()))
+        .bind(bootstrap.as_ref().map(|b| b.mcp_registration.clone()))
+        .bind(bootstrap.as_ref().map(|b| b.credential_blob.as_slice()))
+        .bind(bootstrap.as_ref().map(|b| b.credential_key_id.as_str()))
+        .bind(bootstrap.as_ref().map(|b| b.credential_fingerprint.as_str()))
         .fetch_optional(&mut *tx)
         .await
         .map_err(SemApiError::storage)?;
@@ -653,6 +792,16 @@ impl SemApiError {
             "IDEMPOTENCY_CONFLICT",
             ProtocolErrorClass::Conflict,
             "request_id was already used with a different semantic execution payload",
+        )
+    }
+    /// 凭据保险库未配置：bootstrap 提交无法证明加密落库 → 503 fail-closed
+    ///（可重试；配置 `SEM_INSTALL_CREDENTIAL_KEY` 后恢复）。
+    fn vault_unavailable() -> Self {
+        Self::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "BOOTSTRAP_VAULT_UNAVAILABLE",
+            ProtocolErrorClass::Transient,
+            "credential vault is not configured; bootstrap acceptance is unavailable",
         )
     }
     fn dispatch_wins(actual_binding_epoch: u64, execution_id: Uuid) -> Self {

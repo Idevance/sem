@@ -301,6 +301,8 @@ async fn live_socket_data_channel_end_to_end(pool: PgPool) {
                     capabilities: vec!["linux".to_string()],
                     supervision_mode: idevance_sem_protocol::SupervisionMode::Unattended,
                 },
+                bootstrap: None,
+                credential: None,
             },
         })
         .await

@@ -82,6 +82,8 @@ fn submit_request(execution_id: uuid::Uuid, request_id: uuid::Uuid) -> SubmitExe
                 capabilities: vec!["linux".to_string()],
                 supervision_mode: SupervisionMode::Unattended,
             },
+            bootstrap: None,
+            credential: None,
         },
     }
 }
@@ -2184,4 +2186,324 @@ async fn real_claim_and_real_release_serialize_on_execution_lock(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(delivery_states, vec!["retracted".to_string()]);
+}
+
+// ---------------------------------------------------------------------------
+// PLATFORM-001 0.3 §3.1 `bootstrap` / §3A-2 + D27-10 `credential` 受理面
+// （additive：无 bootstrap 提交 = legacy 行为零变化）
+// ---------------------------------------------------------------------------
+
+use idevance_sem_protocol::{
+    ExecutionBootstrap, ExecutionCredential, ExecutionCredentialKind, ExecutionMcpRegistration,
+    ExecutionMcpTransport,
+};
+use sem_infrastructure::identity::credential_vault::CredentialVault;
+use std::collections::BTreeMap;
+
+/// 带 vault 的服务端装配（凭据面启用）。
+async fn spawn_server_with_vault(pool: PgPool) -> String {
+    let mut key = [0u8; 32];
+    use rand::RngCore;
+    rand::thread_rng().fill_bytes(&mut key);
+    let vault = Arc::new(CredentialVault::from_key_bytes(&key).expect("vault key"));
+    let state = SemState::with_keys_and_vault(
+        pool,
+        TEST_SEED_PUB_B64,
+        TEST_SEED_B64,
+        "sem-key-v1",
+        Some(vault),
+    )
+    .expect("server signature material");
+    let app = Router::new()
+        .route("/health/live", get(|| async { "alive" }))
+        .merge(execution_api::router(Arc::new(state)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    format!("http://{addr}")
+}
+
+fn sample_bootstrap(execution_id: uuid::Uuid) -> ExecutionBootstrap {
+    ExecutionBootstrap {
+        bootstrap_reference: execution_id.to_string(),
+        instruction_profile: idevance_sem_protocol::BOOTSTRAP_INSTRUCTION_PROFILE_V1.to_string(),
+        launch_metadata: BTreeMap::new(),
+    }
+}
+
+fn sample_credential() -> ExecutionCredential {
+    ExecutionCredential {
+        kind: ExecutionCredentialKind::CpkApiKey,
+        value: "cpk-device-lease-secret-value".to_string(),
+        key_id: "platform-key-1".to_string(),
+        mcp_registration: ExecutionMcpRegistration {
+            server_name: "idevance".to_string(),
+            url: "http://10.1.1.20:18090/mcp".to_string(),
+            header_name: "Authorization".to_string(),
+            transport: ExecutionMcpTransport::Http,
+        },
+    }
+}
+
+fn bootstrap_request(execution_id: uuid::Uuid, request_id: uuid::Uuid) -> SubmitExecutionRequest {
+    let mut request = submit_request(execution_id, request_id);
+    request.payload.bootstrap = Some(sample_bootstrap(execution_id));
+    request.payload.credential = Some(sample_credential());
+    request
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn bootstrap_submission_persists_vault_sealed_and_replays_duplicate(pool: PgPool) {
+    let pool_for_assert = pool.clone();
+    let base = spawn_server_with_vault(pool).await;
+    let c = client(&base);
+    let execution_id = uuid::Uuid::new_v4();
+    let request_id = uuid::Uuid::new_v4();
+
+    let first = c
+        .submit_execution(bootstrap_request(execution_id, request_id))
+        .await
+        .expect("bootstrap submit");
+    assert_eq!(first.acceptance, Acceptance::Accepted);
+
+    // 幂等重放：same key + same canonical payload（含 bootstrap/credential）。
+    let mut replay = bootstrap_request(execution_id, request_id);
+    replay.message_id = uuid::Uuid::new_v4();
+    let second = c.submit_execution(replay).await.expect("replay submit");
+    assert_eq!(second.acceptance, Acceptance::Duplicate);
+
+    // 落库断言：声明性字段 + vault 密文 + 指纹（TB-013：明文永不落库）。
+    let row = sqlx::query_as::<
+        _,
+        (
+            Option<String>,
+            Option<serde_json::Value>,
+            Option<serde_json::Value>,
+            Option<Vec<u8>>,
+            Option<String>,
+            Option<String>,
+        ),
+    >(
+        "SELECT bootstrap_instruction_profile, bootstrap_launch_metadata, \
+         bootstrap_mcp_registration, credential_blob, credential_key_id, credential_fingerprint \
+         FROM execution WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
+    assert_eq!(
+        row.0.as_deref(),
+        Some(idevance_sem_protocol::BOOTSTRAP_INSTRUCTION_PROFILE_V1)
+    );
+    assert_eq!(row.1, Some(serde_json::json!({})));
+    let registration = row.2.expect("mcp registration stored");
+    assert_eq!(registration["server_name"], "idevance");
+    assert_eq!(registration["transport"], "http");
+    let blob = row.3.expect("credential blob stored");
+    assert!(
+        !String::from_utf8_lossy(&blob).contains("cpk-device-lease-secret-value"),
+        "credential plaintext must never be stored"
+    );
+    assert_eq!(row.4.as_deref(), Some("platform-key-1"));
+    // 指纹 = sha256(value) 前 16 hex（与 vault 模块一致）。
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(b"cpk-device-lease-secret-value");
+    let expected_fp: String = digest
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    assert_eq!(row.5.as_deref(), Some(&expected_fp[..16]));
+
+    // 幂等台账恰一行。
+    let inbox_count: i64 = sqlx::query_scalar("SELECT count(*) FROM inbox WHERE request_id = $1")
+        .bind(request_id)
+        .fetch_one(&pool_for_assert)
+        .await
+        .unwrap();
+    assert_eq!(inbox_count, 1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn no_bootstrap_submission_stays_byte_compatible(pool: PgPool) {
+    let pool_for_assert = pool.clone();
+    let base = spawn_server_with_vault(pool).await;
+    let c = client(&base);
+    let execution_id = uuid::Uuid::new_v4();
+    let request_id = uuid::Uuid::new_v4();
+    let accepted = c
+        .submit_execution(submit_request(execution_id, request_id))
+        .await
+        .expect("legacy submit");
+    assert_eq!(accepted.acceptance, Acceptance::Accepted);
+    // 新列全部 NULL = legacy execution（additive 兼容不变量）。
+    let nulls: (Option<String>, Option<Vec<u8>>) = sqlx::query_as(
+        "SELECT bootstrap_instruction_profile, credential_blob \
+         FROM execution WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool_for_assert)
+    .await
+    .unwrap();
+    assert_eq!(nulls, (None, None));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn bootstrap_rejection_matrix_is_typed_400(pool: PgPool) {
+    let base = spawn_server_with_vault(pool).await;
+    let c = client(&base);
+
+    async fn expect_400(c: &SemClient, request: SubmitExecutionRequest, marker: &str) {
+        let error = c
+            .submit_execution(request)
+            .await
+            .expect_err(&format!("{marker} must be rejected"));
+        match error {
+            idevance_sem_sdk::SemSdkError::Validation(envelope) => {
+                assert_eq!(envelope.error.code, "PAYLOAD_INVALID", "{marker}");
+                assert!(
+                    envelope.error.detail.contains(marker),
+                    "{marker}: detail must identify the violated clause: {}",
+                    envelope.error.detail
+                );
+            }
+            other => panic!("{marker}: unexpected error {other:?}"),
+        }
+    }
+
+    let exec = uuid::Uuid::new_v4();
+    let req = uuid::Uuid::new_v4();
+
+    // reference 同值违例（D27-2）。
+    let mut r = bootstrap_request(exec, req);
+    r.payload.bootstrap.as_mut().unwrap().bootstrap_reference = uuid::Uuid::new_v4().to_string();
+    expect_400(&c, r, "must equal execution_id").await;
+
+    // reference 非 UUID / 空。
+    let mut r = bootstrap_request(exec, req);
+    r.payload.bootstrap.as_mut().unwrap().bootstrap_reference = "not-a-uuid".to_string();
+    expect_400(&c, r, "must be a UUID string").await;
+    let mut r = bootstrap_request(exec, req);
+    r.payload.bootstrap.as_mut().unwrap().bootstrap_reference = String::new();
+    expect_400(&c, r, "must be a UUID string").await;
+
+    // 词表外 profile（D27-3 fail-closed）/ 空。
+    let mut r = bootstrap_request(exec, req);
+    r.payload.bootstrap.as_mut().unwrap().instruction_profile =
+        "opencode-cli-bootstrap-v2".to_string();
+    expect_400(&c, r, "outside the v1 vocabulary").await;
+    let mut r = bootstrap_request(exec, req);
+    r.payload.bootstrap.as_mut().unwrap().instruction_profile = String::new();
+    expect_400(&c, r, "outside the v1 vocabulary").await;
+
+    // launch_metadata 非空（v1 allowlist = 空对象）。
+    let mut r = bootstrap_request(exec, req);
+    r.payload
+        .bootstrap
+        .as_mut()
+        .unwrap()
+        .launch_metadata
+        .insert("task_id".to_string(), "t-1".to_string());
+    expect_400(&c, r, "must be the empty object").await;
+
+    // bootstrap 与 credential 成对纪律。
+    let mut r = bootstrap_request(exec, req);
+    r.payload.credential = None;
+    expect_400(&c, r, "paired credential member").await;
+    let mut r = submit_request(exec, req);
+    r.payload.credential = Some(sample_credential());
+    expect_400(&c, r, "paired bootstrap member").await;
+
+    // credential 形态（135 先例最小适配）。
+    let mut r = bootstrap_request(exec, req);
+    r.payload.credential.as_mut().unwrap().value = String::new();
+    expect_400(&c, r, "1..8192 bytes").await;
+    let mut r = bootstrap_request(exec, req);
+    r.payload.credential.as_mut().unwrap().value = "x".repeat(8193);
+    expect_400(&c, r, "1..8192 bytes").await;
+    let mut r = bootstrap_request(exec, req);
+    r.payload.credential.as_mut().unwrap().key_id = String::new();
+    expect_400(&c, r, "1..128 characters").await;
+    let mut r = bootstrap_request(exec, req);
+    r.payload
+        .credential
+        .as_mut()
+        .unwrap()
+        .mcp_registration
+        .server_name = String::new();
+    expect_400(&c, r, "server_name must be 1..128").await;
+    let mut r = bootstrap_request(exec, req);
+    r.payload
+        .credential
+        .as_mut()
+        .unwrap()
+        .mcp_registration
+        .header_name = "bad header!".to_string();
+    expect_400(&c, r, "header_name must match").await;
+    let mut r = bootstrap_request(exec, req);
+    r.payload.credential.as_mut().unwrap().mcp_registration.url =
+        "http://10.1.1.20/mcp?token=1".to_string();
+    expect_400(&c, r, "without query or fragment").await;
+
+    // 反例全部 400 后，合法形态仍可受理（fail-closed 未误伤正道）。
+    let accepted = c
+        .submit_execution(bootstrap_request(
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        ))
+        .await
+        .expect("valid bootstrap still accepted");
+    assert_eq!(accepted.acceptance, Acceptance::Accepted);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn bootstrap_without_vault_is_fail_closed_503(pool: PgPool) {
+    let base = spawn_server(pool).await; // 无 vault 装配
+    let c = client(&base);
+    let error = c
+        .submit_execution(bootstrap_request(
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        ))
+        .await
+        .expect_err("bootstrap without vault must fail closed");
+    match error {
+        idevance_sem_sdk::SemSdkError::TransientService(envelope) => {
+            assert_eq!(envelope.error.code, "BOOTSTRAP_VAULT_UNAVAILABLE");
+            assert!(envelope.error.retryable, "vault absence is transient");
+        }
+        other => panic!("unexpected error {other:?}"),
+    }
+    // 同一服务端上 legacy 提交不受影响。
+    let accepted = c
+        .submit_execution(submit_request(uuid::Uuid::new_v4(), uuid::Uuid::new_v4()))
+        .await
+        .expect("legacy submit unaffected by vault absence");
+    assert_eq!(accepted.acceptance, Acceptance::Accepted);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn bootstrap_payload_change_conflicts_on_same_request_id(pool: PgPool) {
+    let base = spawn_server_with_vault(pool).await;
+    let c = client(&base);
+    let execution_id = uuid::Uuid::new_v4();
+    let request_id = uuid::Uuid::new_v4();
+    c.submit_execution(bootstrap_request(execution_id, request_id))
+        .await
+        .expect("first submit");
+    // same key + different payload → 409 IDEMPOTENCY_CONFLICT。
+    let mut conflicting = bootstrap_request(execution_id, request_id);
+    conflicting.payload.credential.as_mut().unwrap().value = "cpk-different-lease".to_string();
+    let error = c
+        .submit_execution(conflicting)
+        .await
+        .expect_err("conflicting payload must 409");
+    match error {
+        idevance_sem_sdk::SemSdkError::IdempotencyConflict(envelope) => {
+            assert_eq!(envelope.error.code, "IDEMPOTENCY_CONFLICT");
+        }
+        other => panic!("unexpected error {other:?}"),
+    }
 }

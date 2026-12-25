@@ -115,11 +115,19 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let sem_signing_key_b64 = env::var("SEM_SIGNING_KEY_B64")
         .map_err(|_| "SEM_SIGNING_KEY_B64 is required (fail-closed)")?;
     let sem_key_id = env::var("SEM_SIGNING_KEY_ID").unwrap_or_else(|_| "sem-key-v1".to_owned());
-    let state = sem_infrastructure::state::SemState::with_keys(
+    // 凭据保险库（O-3 / D27-10）：与安装通道同一把 `SEM_INSTALL_CREDENTIAL_KEY`。
+    // 未配置 = 执行路径 bootstrap 提交面 fail-closed（503），无 bootstrap 的
+    // 提交不受影响；配置了但形态非法 = 启动即失败（与安装通道装配同纪律）。
+    let platform_vault =
+        sem_infrastructure::identity::credential_vault::CredentialVault::from_env()
+            .map_err(|e| format!("install credential key misconfigured: {e}"))?
+            .map(Arc::new);
+    let state = sem_infrastructure::state::SemState::with_keys_and_vault(
         pool.clone(),
         &platform_peer_key_b64,
         &sem_signing_key_b64,
         &sem_key_id,
+        platform_vault,
     )
     .map_err(|e| format!("signature material rejected: {e}"))?;
 
