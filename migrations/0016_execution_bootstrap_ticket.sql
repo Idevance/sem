@@ -31,11 +31,15 @@ ALTER TABLE execution
             AND credential_fingerprint IS NOT NULL));
 
 -- 2) runner_setup_ticket 增执行路径绑定维度（D27-10：绑定维度 =
---    (runner, execution)）。command_id 为 NULL 时 execution_id 必非空
---    （安装路径票仍以 command_id 绑定，互斥可空对）。
+--    (runner, execution)）。约束仅禁双非空（命令票与执行票互斥）：command_id
+--    自 0013 起即可空——裸票行（双 NULL）是既有许可形态，不得 retroactively
+--    收紧（评审整改轮发现 ck_setup_ticket_binding_shape 初版过严，致 145
+--    computer_admin FK 图谱测试的裸票行 23514 失败，已放宽为互斥禁令）。
+--    执行路径票铸造恒写 execution_id、安装路径铸造恒写 command_id；
+--    绑定形状的应用级纪律由两个铸造函数保证。
 ALTER TABLE runner_setup_ticket ADD COLUMN execution_id UUID;
 ALTER TABLE runner_setup_ticket ADD CONSTRAINT ck_setup_ticket_binding_shape
-    CHECK ((command_id IS NULL) = (execution_id IS NOT NULL));
+    CHECK (NOT (command_id IS NOT NULL AND execution_id IS NOT NULL));
 CREATE INDEX idx_setup_ticket_execution
     ON runner_setup_ticket(execution_id) WHERE execution_id IS NOT NULL;
 
