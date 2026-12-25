@@ -2731,3 +2731,358 @@ async fn report_resources_payload(
     )
     .await
 }
+
+// ---------------------------------------------------------------------------
+// DEV-TASK-154 WP-B — 执行路径 setup_ticket（D27-10：claim 绑定即签发，
+// 绑定维度 (runner, execution)；兑换复用既有 setup-tickets/redeem）
+// ---------------------------------------------------------------------------
+
+use sem_infrastructure::identity::credential_vault::CredentialVault;
+
+fn vault() -> Arc<CredentialVault> {
+    let mut key = [0u8; 32];
+    use rand::RngCore;
+    rand::thread_rng().fill_bytes(&mut key);
+    Arc::new(CredentialVault::from_key_bytes(&key).expect("vault key"))
+}
+
+/// 带 vault 的路由装配（凭据面启用：claim 票签发 + redeem 可用）。
+fn runner_router_with_vault(
+    pool: PgPool,
+    service_key: Arc<ServiceIdentityKey>,
+    vault: Arc<CredentialVault>,
+) -> axum::Router {
+    let state = RunnerChannelState {
+        mode: ChannelMode::InternalHttp,
+        trusted_ingress_token: Some("test-ingress-token-0123456789abcdef".into()),
+        authority: Some(CanonicalAuthority::parse("sem.internal:8080").unwrap()),
+        ports: Arc::new(test_ports(service_key)),
+        pool,
+        dispatch: Default::default(),
+        install: sem_infrastructure::identity::InstallChannelConfig {
+            vault: Some(vault),
+            stale_timeout_seconds: 3600,
+        },
+    };
+    sem_infrastructure::identity::router(Arc::new(state))
+}
+
+/// 落库带 bootstrap + vault 加密凭据的 execution + queued 投递。
+/// 返回 (execution_id, delivery_id)。
+async fn seed_bootstrap_delivery(
+    pool: &PgPool,
+    vault: &CredentialVault,
+    runner_id: Uuid,
+    computer_id: Uuid,
+    harness_profile: &str,
+) -> (Uuid, Uuid) {
+    let execution_id = Uuid::new_v4();
+    let delivery_id = Uuid::new_v4();
+    let credential_value = format!("cpk-device-lease-{execution_id}");
+    let blob = vault.encrypt(&credential_value).expect("encrypt");
+    let fingerprint =
+        sem_infrastructure::identity::credential_vault::credential_fingerprint(&credential_value);
+    sqlx::query(
+        "INSERT INTO execution (execution_id, infrastructure_state, prompt_content_type, \
+         prompt_body, harness_profile, runner_requirements, \
+         bootstrap_instruction_profile, bootstrap_launch_metadata, bootstrap_mcp_registration, \
+         credential_blob, credential_key_id, credential_fingerprint) \
+         VALUES ($1, 'accepted', 'text/plain', 'prompt', $2, '{}'::jsonb, \
+         'opencode-cli-bootstrap-v1', '{}'::jsonb, $3::jsonb, $4, 'platform-key-1', $5)",
+    )
+    .bind(execution_id)
+    .bind(harness_profile)
+    .bind(
+        json!({
+            "server_name": "idevance",
+            "url": "http://10.1.1.20:18090/mcp",
+            "header_name": "Authorization",
+            "transport": "http",
+        })
+        .to_string(),
+    )
+    .bind(blob)
+    .bind(&fingerprint)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO execution_delivery (delivery_id, execution_id, runner_id, computer_id, \
+         binding_epoch, harness_profile, prompt_content_type, prompt_body, state) \
+         VALUES ($1, $2, $3, $4, 1, $5, 'text/plain', 'prompt', 'queued')",
+    )
+    .bind(delivery_id)
+    .bind(execution_id)
+    .bind(runner_id)
+    .bind(computer_id)
+    .bind(harness_profile)
+    .execute(pool)
+    .await
+    .unwrap();
+    (execution_id, delivery_id)
+}
+
+async fn redeem_ticket(app: &axum::Router, ticket: &str) -> (StatusCode, Value) {
+    post_json(
+        app,
+        "/internal/harness/v1/setup-tickets/redeem",
+        envelope("runner.harness.setup_redeem", json!({ "ticket": ticket })),
+    )
+    .await
+}
+
+/// 完整就绪 runner：注册 + 会话 + 心跳 + 资源报告。
+/// 返回 (computer_id, runner_id, session_id)。
+async fn ready_runner(
+    app: &axum::Router,
+    pool: &PgPool,
+    ports: &IdentityPorts,
+    sem_public: &VerifyingKey,
+    key_byte: u8,
+) -> (Uuid, Uuid, String) {
+    let runner_key = SigningKey::from_bytes(&[key_byte; 32]);
+    let (computer_id, runner_id) = enroll(app, pool, ports, &runner_key).await;
+    let session_id = open_session(app, sem_public, &runner_key, computer_id).await;
+    heartbeat(app, &session_id).await;
+    report_resources(app, &session_id).await;
+    (computer_id, runner_id, session_id)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn claim_of_bootstrap_execution_issues_one_time_ticket(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let vault = vault();
+    let app = runner_router_with_vault(pool.clone(), sem_key.clone(), vault.clone());
+    let ports = test_ports(sem_key);
+    let (computer_id, runner_id, session_id) =
+        ready_runner(&app, &pool, &ports, &sem_public, 21).await;
+
+    let (execution_id, _delivery_id) =
+        seed_bootstrap_delivery(&pool, &vault, runner_id, computer_id, "opencode").await;
+
+    // claim：派发载荷附带一次性票 + 模板选择器。
+    let (status, poll) = poll_once(&app, &session_id, 0).await;
+    assert_eq!(status, StatusCode::OK, "poll: {poll}");
+    let delivery = &poll["deliveries"][0];
+    assert_eq!(delivery["execution_id"], json!(execution_id.to_string()));
+    assert_eq!(
+        delivery["instruction_profile"],
+        json!("opencode-cli-bootstrap-v1")
+    );
+    let ticket = delivery["setup_ticket"]["ticket"]
+        .as_str()
+        .expect("setup_ticket.ticket present")
+        .to_owned();
+    let ticket_id = delivery["setup_ticket"]["ticket_id"]
+        .as_str()
+        .expect("ticket_id")
+        .to_owned();
+    assert!(!ticket.is_empty() && ticket.len() <= 512);
+    assert!(delivery["setup_ticket"]["ticket_id"].is_string());
+    assert!(delivery["setup_ticket"]["expires_at"].is_string());
+
+    // 落库绑定维度核对：(runner, execution) + execution 的 profile；
+    // command_id 为 NULL（执行路径票）。
+    let row = sqlx::query_as::<_, (Uuid, Uuid, String, Option<Uuid>)>(
+        "SELECT runner_id, execution_id, harness_profile, command_id \
+         FROM runner_setup_ticket WHERE execution_id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0, runner_id);
+    assert_eq!(row.1, execution_id);
+    assert_eq!(row.2, "opencode");
+    assert_eq!(row.3, None);
+
+    // redeem 200：凭据值回带（明文仅存在于响应体）+ MCP 注册 echo。
+    let (status, body) = redeem_ticket(&app, &ticket).await;
+    assert_eq!(status, StatusCode::OK, "first redeem: {body}");
+    assert_eq!(body["server_name"], "idevance");
+    assert_eq!(body["url"], "http://10.1.1.20:18090/mcp");
+    assert_eq!(body["header_name"], "Authorization");
+    assert_eq!(body["credential"]["kind"], "cpk_api_key");
+    assert_eq!(
+        body["credential"]["value"],
+        json!(format!("cpk-device-lease-{execution_id}"))
+    );
+    assert_eq!(body["credential"]["key_id"], "platform-key-1");
+
+    // 第二次兑换 → 404（兑换即吊销，一次性）。
+    let (status, body) = redeem_ticket(&app, &ticket).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "second redeem: {body}");
+    assert_eq!(body["error"]["code"], "TICKET_UNKNOWN");
+
+    // TB-013：审计只记指纹，票值/凭据值零明文（mint + redeem 两条审计）。
+    let audits: Vec<(String, String)> = sqlx::query_as(
+        "SELECT action, detail::text FROM runner_install_audit \
+         WHERE action IN ('ticket.minted', 'ticket.redeemed') \
+         AND detail->>'ticket_id' = $1 ORDER BY action",
+    )
+    .bind(&ticket_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audits.len(), 2, "mint + redeemed audited: {audits:?}");
+    for (action, detail) in &audits {
+        assert!(detail.contains("ticket_fingerprint"), "{action}: {detail}");
+        assert!(
+            !detail.contains(&ticket),
+            "{action}: ticket value must never be audited"
+        );
+        assert!(
+            !detail.contains(&format!("cpk-device-lease-{execution_id}")),
+            "{action}: credential plaintext must never be audited"
+        );
+    }
+    // 库内凭据列确为密文（无明文）。
+    let stored_blob: Vec<u8> = sqlx::query_scalar(
+        "SELECT t.credential_blob FROM runner_setup_ticket t \
+         WHERE t.execution_id = $1",
+    )
+    .bind(execution_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(String::from_utf8_lossy(&stored_blob)
+        .find(&format!("cpk-device-lease-{execution_id}"))
+        .is_none());
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn wrong_runner_cannot_claim_or_receive_bootstrap_ticket(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let vault = vault();
+    let app = runner_router_with_vault(pool.clone(), sem_key.clone(), vault.clone());
+    let ports = test_ports(sem_key);
+    let (computer_a, runner_a, session_a) =
+        ready_runner(&app, &pool, &ports, &sem_public, 31).await;
+    let (_computer_b, _runner_b, session_b) =
+        ready_runner(&app, &pool, &ports, &sem_public, 32).await;
+
+    // 投递定向绑定 runner A。
+    let (execution_id, _) =
+        seed_bootstrap_delivery(&pool, &vault, runner_a, computer_a, "opencode").await;
+
+    // runner B poll → 无投递（绑定隔离）。
+    let (status, poll_b) = poll_once(&app, &session_b, 0).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(poll_b["deliveries"].as_array().unwrap().len(), 0);
+
+    // runner A poll → 恰一次投递 + 票；票行绑定 runner A。
+    let (status, poll_a) = poll_once(&app, &session_a, 0).await;
+    assert_eq!(status, StatusCode::OK, "poll A: {poll_a}");
+    assert!(poll_a["deliveries"][0]["setup_ticket"]["ticket"].is_string());
+    let bound_runner: Uuid =
+        sqlx::query_scalar("SELECT runner_id FROM runner_setup_ticket WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(bound_runner, runner_a);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn duplicate_claim_does_not_reissue_ticket(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let vault = vault();
+    let app = runner_router_with_vault(pool.clone(), sem_key.clone(), vault.clone());
+    let ports = test_ports(sem_key);
+    let (computer_id, runner_id, session_id) =
+        ready_runner(&app, &pool, &ports, &sem_public, 41).await;
+
+    seed_bootstrap_delivery(&pool, &vault, runner_id, computer_id, "opencode").await;
+
+    let (status, first) = poll_once(&app, &session_id, 0).await;
+    assert_eq!(status, StatusCode::OK);
+    let ticket_first = first["deliveries"][0]["setup_ticket"]["ticket"]
+        .as_str()
+        .expect("ticket on first claim")
+        .to_owned();
+
+    // 重复 claim：投递已 delivered → 无第二次派发、无第二张票。
+    let (status, second) = poll_once(&app, &session_id, 0).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(second["deliveries"].as_array().unwrap().len(), 0);
+    let ticket_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM runner_setup_ticket WHERE execution_id = \
+         (SELECT execution_id FROM execution_delivery WHERE delivery_id = \
+          (SELECT delivery_id FROM execution_delivery WHERE runner_id = $1 LIMIT 1))",
+    )
+    .bind(runner_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ticket_count, 1);
+    let _ = ticket_first;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn bootstrap_claim_without_vault_fail_closed_503_and_delivery_stays_queued(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let vault = vault();
+    // 无 vault 路由（install: Default）。
+    let app = runner_router(pool.clone(), sem_key.clone());
+    let ports = test_ports(sem_key);
+    let (computer_id, runner_id, session_id) =
+        ready_runner(&app, &pool, &ports, &sem_public, 51).await;
+
+    let (_execution_id, delivery_id) =
+        seed_bootstrap_delivery(&pool, &vault, runner_id, computer_id, "opencode").await;
+
+    // poll → 503 fail-closed（绝不发无票 bootstrap 派发）。
+    let (status, body) = poll_once(&app, &session_id, 0).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "poll: {body}");
+    assert_eq!(body["error"]["code"], "EXECUTION_TICKET_MINT_FAILED");
+
+    // 投递保持 queued（不迁移状态；vault 配置后可恢复派发）。
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM execution_delivery WHERE delivery_id = $1")
+            .bind(delivery_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "queued");
+    // 无票签发。
+    let tickets: i64 = sqlx::query_scalar("SELECT count(*) FROM runner_setup_ticket")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(tickets, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn legacy_delivery_claims_without_ticket_surface(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let vault = vault();
+    let app = runner_router_with_vault(pool.clone(), sem_key.clone(), vault.clone());
+    let ports = test_ports(sem_key);
+    let (computer_id, runner_id, session_id) =
+        ready_runner(&app, &pool, &ports, &sem_public, 61).await;
+
+    // legacy 投递（无 bootstrap 列）。
+    let (execution_id, delivery_id) = seed_delivery(&pool, runner_id, computer_id, "queued").await;
+
+    let (status, poll) = poll_once(&app, &session_id, 0).await;
+    assert_eq!(status, StatusCode::OK, "poll: {poll}");
+    let delivery = &poll["deliveries"][0];
+    assert_eq!(delivery["execution_id"], json!(execution_id.to_string()));
+    // additive 不变量：legacy 派发载荷零新增字段（wire 形状与改前逐字节同）。
+    assert!(delivery.get("setup_ticket").is_none());
+    assert!(delivery.get("instruction_profile").is_none());
+    // 无票行（legacy 执行不签发）。
+    let tickets: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM runner_setup_ticket WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(tickets, 0);
+    let _ = delivery_id;
+}

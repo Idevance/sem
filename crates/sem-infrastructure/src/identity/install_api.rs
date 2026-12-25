@@ -35,7 +35,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
-use chrono::Utc;
+use chrono::{Duration as ChronoDuration, Utc};
 use sem_protocol::runner_install::{
     self as rinst, InstallCommand, InstallCredential, InstallCredentialKind,
     InstallFactDisposition, InstallOffer, InstallOutcome,
@@ -2151,6 +2151,131 @@ pub async fn mint_discovery_command(
     .map_err(InstallMintError::Storage)?;
     tx.commit().await.map_err(InstallMintError::Storage)?;
     Ok(offer.command_id)
+}
+
+// ---------------------------------------------------------------------------
+// 执行路径 setup_ticket 铸造（D27-10；DEV-TASK-154 WP-B）
+// ---------------------------------------------------------------------------
+
+/// 执行路径票铸造产物：票值只在此处经手一次（进 claim 响应），库内只落
+/// sha256 指纹（TB-013）。
+#[derive(Debug)]
+pub struct ExecutionTicketMint {
+    pub ticket_id: Uuid,
+    pub ticket_value: String,
+    pub expires_at: chrono::DateTime<Utc>,
+}
+
+#[derive(Debug)]
+pub enum ExecutionTicketMintError {
+    /// 兑换载荷字段缺失/形态非法（受理面已校验，此处为防御性 fail-closed）。
+    Invalid(&'static str),
+    Storage(sqlx::Error),
+}
+
+impl std::fmt::Display for ExecutionTicketMintError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExecutionTicketMintError::Invalid(detail) => {
+                write!(f, "execution ticket mint invalid: {detail}")
+            }
+            ExecutionTicketMintError::Storage(error) => {
+                write!(f, "execution ticket mint storage failure: {error}")
+            }
+        }
+    }
+}
+
+/// 执行路径 setup_ticket 铸造（D27-10）——必须在 claim 事务内调用：
+/// - 签发时机 = 执行 claim 绑定（与绑定同生共死：claim 回滚则票不存在）；
+/// - 绑定维度 = `(runner, execution)`（行级：runner_id + execution_id +
+///   harness_profile = execution 的 profile；command_id 为 NULL）；
+/// - 凭据密文自 execution 行原样复制（提交时已 vault 加密，claim 全程不经手
+///   明文——TB-013）；audit 只记指纹；
+/// - 一次性/TTL 900s 惯例（`SETUP_TICKET_TTL_SECS`）/兑换即吊销语义由
+///   既有 `redeem_setup_ticket` 提供（端点复用零改动）。
+#[allow(clippy::too_many_arguments)]
+pub async fn mint_execution_setup_ticket_tx(
+    tx: &mut sqlx::PgConnection,
+    runner_id: Uuid,
+    computer_id: Uuid,
+    execution_id: Uuid,
+    harness_profile: &str,
+    mcp_registration: &serde_json::Value,
+    credential_blob: &[u8],
+    credential_key_id: &str,
+    credential_fingerprint: &str,
+    ticket_ttl_seconds: i64,
+) -> Result<ExecutionTicketMint, ExecutionTicketMintError> {
+    let registration: rinst::McpRegistration = serde_json::from_value(mcp_registration.clone())
+        .map_err(|_| ExecutionTicketMintError::Invalid("mcp_registration payload malformed"))?;
+    // 票值：不透明随机串 ≥128bit 熵（32B → base64url 43 字符；135 同构）。
+    let mut ticket_bytes = [0u8; 32];
+    fill_random(&mut ticket_bytes)
+        .map_err(|_| ExecutionTicketMintError::Invalid("random source unavailable for ticket"))?;
+    let ticket_value = base64_url_encode(&ticket_bytes);
+    let ticket_sha256 = template_sha256_hex(&ticket_value);
+    let ticket_id = Uuid::new_v4();
+    let expires_at = Utc::now() + ChronoDuration::seconds(ticket_ttl_seconds);
+    sqlx::query(
+        "INSERT INTO runner_setup_ticket \
+         (ticket_id, ticket_sha256, value_length, runner_id, computer_id, harness_profile, \
+          command_id, execution_id, server_name, url, header_name, transport, \
+          credential_blob, credential_key_id, credential_fingerprint, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+    )
+    .bind(ticket_id)
+    .bind(&ticket_sha256)
+    .bind(i32::try_from(ticket_value.len()).unwrap_or(i32::MAX))
+    .bind(runner_id)
+    .bind(computer_id)
+    .bind(harness_profile)
+    .bind(execution_id)
+    .bind(&registration.server_name)
+    .bind(&registration.url)
+    .bind(&registration.header_name)
+    .bind(transport_str(registration.transport))
+    .bind(credential_blob)
+    .bind(credential_key_id)
+    .bind(credential_fingerprint)
+    .bind(expires_at)
+    .execute(&mut *tx)
+    .await
+    .map_err(ExecutionTicketMintError::Storage)?;
+    // 生命周期审计（复用 0013 闭集动作；执行路径以 scope + execution_id 区分；
+    // 永不记票值/凭据值——TB-013）。
+    sqlx::query(
+        "INSERT INTO runner_install_audit \
+         (audit_id, command_id, runner_id, action, operator, detail) \
+         VALUES ($1, NULL, $2, 'ticket.minted', NULL, $3)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(runner_id)
+    .bind(serde_json::json!({
+        "scope": "execution",
+        "ticket_id": ticket_id,
+        "ticket_fingerprint": &ticket_sha256[..16],
+        "execution_id": execution_id,
+        "ttl_seconds": ticket_ttl_seconds,
+        "bound_to": {
+            "runner_id": runner_id,
+            "execution_id": execution_id,
+            "harness_profile": harness_profile,
+        },
+        "credential": {
+            "kind": "cpk_api_key",
+            "key_id": credential_key_id,
+            "fingerprint": credential_fingerprint,
+        }
+    }))
+    .execute(&mut *tx)
+    .await
+    .map_err(ExecutionTicketMintError::Storage)?;
+    Ok(ExecutionTicketMint {
+        ticket_id,
+        ticket_value,
+        expires_at,
+    })
 }
 
 // ---------------------------------------------------------------------------

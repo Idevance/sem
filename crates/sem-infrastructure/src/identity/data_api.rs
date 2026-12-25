@@ -891,6 +891,11 @@ async fn poll_endpoint(
                 // R2-02：长轮询期间会话过期/撤销/轮换 → 立即终止，不再 claim。
                 return response;
             }
+            Ok(ClaimOutcome::TicketMintFailed) => {
+                // D27-10 fail-closed：执行路径票签发失败（整拍已回滚，投递
+                // 保持 queued）→ 503 退避，绝不发无票 bootstrap 派发。
+                return ticket_mint_failed();
+            }
             Err(error) => {
                 tracing::error!(error = %error, "poll claim failed");
                 return storage_failed();
@@ -910,11 +915,13 @@ async fn poll_endpoint(
     }
 }
 
-/// 单拍 claim 的裁决：领到 / 空转继续等 / 会话已失效（立即终止长轮询）。
+/// 单拍 claim 的裁决：领到 / 空转继续等 / 会话已失效（立即终止长轮询）/
+/// 票签发失败（D27-10 fail-closed：整拍回滚，503 让 runner 退避）。
 enum ClaimOutcome {
     Claimed(ExecutionPollResult),
     Idle,
     SessionInvalid(Response),
+    TicketMintFailed,
 }
 
 /// 单次 claim 事务（R2-01/R2-02/R3-01）：
@@ -1049,11 +1056,22 @@ async fn claim_once(
             String,
             Option<Uuid>,
             chrono::DateTime<chrono::Utc>,
+            // bootstrap/credential 列（D27-10；NULL = legacy execution）。
+            Option<String>,
+            Option<serde_json::Value>,
+            Option<serde_json::Value>,
+            Option<Vec<u8>>,
+            Option<String>,
+            Option<String>,
         ),
     >(
         "SELECT d.delivery_id, d.execution_id, d.binding_epoch, d.harness_profile, \
-         d.prompt_content_type, d.prompt_body, d.correlation_id, d.created_at \
+         d.prompt_content_type, d.prompt_body, d.correlation_id, d.created_at, \
+         e.bootstrap_instruction_profile, e.bootstrap_launch_metadata, \
+         e.bootstrap_mcp_registration, e.credential_blob, e.credential_key_id, \
+         e.credential_fingerprint \
          FROM execution_delivery d \
+         JOIN execution e ON e.execution_id = d.execution_id \
          JOIN runner_heartbeat_state h ON h.runner_id = d.runner_id \
          WHERE d.runner_id = $1 AND d.state = 'queued' \
          AND d.release_requested_at IS NULL \
@@ -1063,8 +1081,8 @@ async fn claim_once(
          AND EXISTS (SELECT 1 FROM runner_resource_report rr \
              WHERE rr.runner_id = d.runner_id AND rr.received_at > $3) \
          AND octet_length(d.prompt_body) <= $4 \
-         AND NOT EXISTS (SELECT 1 FROM execution e \
-             WHERE e.execution_id = d.execution_id AND e.binding_epoch IS NOT NULL) \
+         AND NOT EXISTS (SELECT 1 FROM execution ex \
+             WHERE ex.execution_id = d.execution_id AND ex.binding_epoch IS NOT NULL) \
          AND NOT EXISTS ( \
              SELECT 1 FROM execution_delivery ad \
              JOIN execution_observation u \
@@ -1084,6 +1102,20 @@ async fn claim_once(
     .bind(policy.prompt_max_bytes)
     .fetch_optional(&mut *tx)
     .await?;
+    // D27-10 fail-closed 预检：候选 execution 携带 credential（票签发义务）
+    // 而凭据保险库未装配 → 整拍放弃并 503 退避（投递保持 queued；135 poll
+    // offer withheld 同构；单槽语义下无队头阻塞面）。
+    if candidate
+        .as_ref()
+        .is_some_and(|(_, _, _, _, _, _, _, _, _, _, _, blob, _, _)| blob.is_some())
+        && state.install.vault.is_none()
+    {
+        tracing::error!(
+            "credential vault unavailable; bootstrap execution claim withheld (fail-closed)"
+        );
+        tx.rollback().await.ok();
+        return Ok(ClaimOutcome::TicketMintFailed);
+    }
     let mut delivery = None;
     if let Some((delivery_id, execution_id, binding_epoch, ..)) = &candidate {
         // ② execution 行锁先行（R3-01 全局序），锁下重验未绑定。
@@ -1201,6 +1233,70 @@ async fn claim_once(
             });
         }
     }
+    // D27-10：claim 绑定即签发执行路径票（同一事务——绑定回滚则票不存在；
+    // 票签发失败则整拍回滚，投递保持 queued）。凭据密文自 execution 行原样
+    // 复制，claim 全程不经手明文（TB-013）；票值只落 sha256 指纹。
+    let mut setup_ticket_offer: Option<rd::ExecutionSetupTicketOffer> = None;
+    if let Some((
+        _,
+        _,
+        _,
+        harness_profile,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        mcp_registration,
+        Some(credential_blob),
+        Some(credential_key_id),
+        Some(credential_fingerprint),
+    )) = &delivery
+    {
+        let Some(registration) = mcp_registration else {
+            // 行内一致性由 ck_execution_bootstrap_shape 保证；此处为防御性
+            // fail-closed（不可达即不领取）。
+            tracing::error!("bootstrap execution missing mcp_registration; claim rolled back");
+            tx.rollback().await.ok();
+            return Ok(ClaimOutcome::TicketMintFailed);
+        };
+        if state.install.vault.is_none() {
+            tracing::error!("credential vault unavailable; claim rolled back (fail-closed)");
+            tx.rollback().await.ok();
+            return Ok(ClaimOutcome::TicketMintFailed);
+        }
+        let minted = crate::identity::install_api::mint_execution_setup_ticket_tx(
+            tx.as_mut(),
+            session.runner_id,
+            session.computer_id,
+            delivery.as_ref().unwrap().1,
+            harness_profile,
+            registration,
+            credential_blob,
+            credential_key_id,
+            credential_fingerprint,
+            crate::identity::install_api::SETUP_TICKET_TTL_SECS,
+        )
+        .await;
+        match minted {
+            Ok(mint) => {
+                setup_ticket_offer = Some(rd::ExecutionSetupTicketOffer {
+                    ticket_id: mint.ticket_id,
+                    ticket: mint.ticket_value,
+                    expires_at: mint.expires_at,
+                });
+            }
+            Err(error) => {
+                tracing::error!(
+                    error = %error,
+                    "execution setup ticket mint failed; claim rolled back (fail-closed)"
+                );
+                tx.rollback().await.ok();
+                return Ok(ClaimOutcome::TicketMintFailed);
+            }
+        }
+    }
     let deliveries: Vec<rd::DeliveryOffer> = delivery
         .map(
             |(
@@ -1212,7 +1308,14 @@ async fn claim_once(
                 prompt_body,
                 correlation_id,
                 created_at,
+                instruction_profile,
+                launch_metadata,
+                _mcp_registration,
+                _credential_blob,
+                _credential_key_id,
+                _credential_fingerprint,
             )| {
+                let _ = launch_metadata;
                 rd::DeliveryOffer {
                     delivery_id,
                     execution_id,
@@ -1224,6 +1327,10 @@ async fn claim_once(
                     },
                     correlation_id,
                     created_at,
+                    // bootstrap 引用对象随派发载荷（§3A-1）：引用 v1 =
+                    // execution_id 同值（不另设 wire 成员），模板选择器必带。
+                    instruction_profile,
+                    setup_ticket: setup_ticket_offer.take(),
                 }
             },
         )
@@ -1585,6 +1692,17 @@ pub(crate) fn storage_failed() -> Response {
         StatusCode::INTERNAL_SERVER_ERROR,
         "INTERNAL_STORAGE_FAILED",
         "internal storage failure",
+    )
+}
+
+/// D27-10 fail-closed：执行路径 setup_ticket 签发失败（含 vault 缺席）。
+/// 503 让 runner 退避；整拍已回滚，投递保持 queued（不迁移状态、不发
+/// 无票 bootstrap 派发——135 poll offer withheld 同构）。
+pub(crate) fn ticket_mint_failed() -> Response {
+    data_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "EXECUTION_TICKET_MINT_FAILED",
+        "execution setup ticket issuance failed; delivery remains queued",
     )
 }
 

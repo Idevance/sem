@@ -196,6 +196,16 @@ fn default_wait_ms() -> u64 {
     0
 }
 
+/// claim 响应的派发载荷（PLATFORM-001 0.3 §3A-1：派发命令只携带标识符、
+/// bootstrap 引用对象、harness_profile 与 runner_requirements）。两个新成员
+/// 均为 additive optional（D27-10 执行路径票随派发载荷附带；bootstrap 引用
+/// v1 = execution_id 同值，无需独立 wire 成员）：
+/// - `instruction_profile`：Runner 侧固定引导模板选择器（D27-3，词表权威落
+///   Runner 仓库适配面）；
+/// - `setup_ticket`：一次性执行路径凭据票（签发时机 = claim 绑定；绑定维度
+///   = (runner, execution)；兑换面复用既有 setup-tickets/redeem）。
+///
+/// 本结构无 `deny_unknown_fields`（既有纪律）：旧 Runner 对新成员缺省容忍。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DeliveryOffer {
     pub delivery_id: Uuid,
@@ -206,6 +216,21 @@ pub struct DeliveryOffer {
     #[serde(default)]
     pub correlation_id: Option<Uuid>,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_ticket: Option<ExecutionSetupTicketOffer>,
+}
+
+/// 执行路径 setup_ticket 派发载荷（D27-10）。票值为一次性不透明随机串
+/// （≥128bit 熵；兑换即吊销；TTL 见 expires_at）。凭据本体不在派发载荷
+/// 内——只在票兑换响应中回带（票非业务内容非 cpk_ 本体，不触 §3A-2 红线）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionSetupTicketOffer {
+    pub ticket_id: Uuid,
+    pub ticket: String,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
