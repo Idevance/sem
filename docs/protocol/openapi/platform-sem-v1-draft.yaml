@@ -402,7 +402,7 @@ components:
       required: [execution_id, infrastructure_state, observed_at, version]
       properties:
         execution_id: { type: string, format: uuid }
-        infrastructure_state: { enum: [accepted, queued, reserved, bound, delivering, delivery_received, starting, running, release_requested, stopping, released, released_unbound, delivery_failed, start_failed, infrastructure_uncertain, cleanup_failed] }
+        infrastructure_state: { enum: [accepted, queued, reserved, bound, delivering, delivery_received, starting, running, exited, release_requested, stopping, released, released_unbound, delivery_failed, start_failed, infrastructure_uncertain, cleanup_failed] }
         binding_epoch: { type: integer, minimum: 1, description: Omitted when infrastructure_state is released_unbound; no binding epoch exists for a fenced unbound execution. }
         runner_id: { type: string, format: uuid, description: Omitted when infrastructure_state is released_unbound. }
         delivery_id: { type: string, format: uuid }

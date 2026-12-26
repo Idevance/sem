@@ -9,6 +9,11 @@
 //! 资源过期写成进程退出事实；观测是唯一的进程事实来源，uncertain 永远
 //! 非终结。
 //!
+//! 生命周期状态映射（DEV-TASK-162）：claim 绑定 → bound、回执受理 →
+//! starting、observation started → running / exited → exited，均与触发
+//! 事实同事务落库，经 `sem_execution_state_rank`（迁移 0018）秩守卫单调
+//! 推进（迟到/重放事件不回退）。uncertain 不推进任何状态。
+//!
 //! R2 整改（docs/reviews/SEM_SECURITY_REVIEW.md）：
 //! - R2-01：claim 事务同事务填充 `execution.runner_id/binding_epoch`（§8.1）；
 //! - R2-02：完整 §12 资格谓词下沉 claim 事务，长轮询每拍重验
@@ -1164,10 +1169,15 @@ async fn claim_once(
                 // R2-01：claim 同事务填充 execution 绑定（§8.1 首绑即赢；V1 无
                 // rebind；execution 行已由本事务持有行锁，binding_epoch 无法并发
                 // 变化，此 UPDATE 必命中恰一次；谓词仅兜底异常）。
+                // DEV-TASK-162：绑定即生命周期推进 accepted → bound（同事务；
+                // 秩守卫单调，迟到事件不回退）。
                 let bound = sqlx::query(
                     "UPDATE execution SET runner_id = $1, binding_epoch = $2, \
+                     infrastructure_state = 'bound', \
                      observed_at = now(), version = version + 1 \
-                     WHERE execution_id = $3 AND binding_epoch IS NULL",
+                     WHERE execution_id = $3 AND binding_epoch IS NULL \
+                       AND sem_execution_state_rank(infrastructure_state) \
+                         < sem_execution_state_rank('bound')",
                 )
                 .bind(session.runner_id)
                 .bind(*binding_epoch)
@@ -1364,14 +1374,15 @@ async fn receipt_endpoint(
         Ok(tx) => tx,
         Err(_) => return storage_failed(),
     };
-    let row = sqlx::query_as::<_, (Uuid, String)>(
-        "SELECT runner_id, state FROM execution_delivery \
-         WHERE delivery_id = $1 FOR UPDATE",
+    // 快照读（无行锁）：归属预检 + 取 execution_id（与 claim 同构三步锁序）。
+    let row = sqlx::query_as::<_, (Uuid, Uuid)>(
+        "SELECT runner_id, execution_id FROM execution_delivery \
+         WHERE delivery_id = $1",
     )
     .bind(envelope.payload.delivery_id)
     .fetch_optional(&mut *tx)
     .await;
-    let Ok(Some((runner_id, state_str))) = row else {
+    let Ok(Some((runner_id, execution_id))) = row else {
         tx.rollback().await.ok();
         return data_error(
             StatusCode::NOT_FOUND,
@@ -1387,6 +1398,39 @@ async fn receipt_endpoint(
             "delivery unknown to this runner",
         );
     }
+    // R3-01 全局锁序（execution → delivery）：DEV-TASK-162 起回执同事务推进
+    // execution 生命周期；若持 delivery 行锁后再取 execution 行锁，将与
+    // release（execution → delivery）构成死锁环。先锁 execution 行，再锁
+    // delivery 行重验状态（快照与加锁之间可能已被并发回执/release 推进）。
+    let locked =
+        sqlx::query_scalar::<_, i32>("SELECT 1 FROM execution WHERE execution_id = $1 FOR UPDATE")
+            .bind(execution_id)
+            .fetch_optional(&mut *tx)
+            .await;
+    let Ok(Some(_)) = locked else {
+        // FK 保证 execution 行存在；防御性 404。
+        tx.rollback().await.ok();
+        return data_error(
+            StatusCode::NOT_FOUND,
+            rd_code::DELIVERY_UNKNOWN,
+            "delivery unknown to this runner",
+        );
+    };
+    let state_row = sqlx::query_scalar::<_, String>(
+        "SELECT state FROM execution_delivery \
+         WHERE delivery_id = $1 FOR UPDATE",
+    )
+    .bind(envelope.payload.delivery_id)
+    .fetch_optional(&mut *tx)
+    .await;
+    let Ok(Some(state_str)) = state_row else {
+        tx.rollback().await.ok();
+        return data_error(
+            StatusCode::NOT_FOUND,
+            rd_code::DELIVERY_UNKNOWN,
+            "delivery unknown to this runner",
+        );
+    };
     // 幂等回执：已受理的重复回执按协议回 duplicate（draft section 10）。
     if state_str == "receipt_accepted" {
         tx.commit().await.ok();
@@ -1415,6 +1459,24 @@ async fn receipt_endpoint(
     .execute(&mut *tx)
     .await;
     if updated.is_err() {
+        tx.rollback().await.ok();
+        return storage_failed();
+    }
+    // DEV-TASK-162：回执受理与生命周期推进同事务（bound → starting，语义 =
+    // harness 将启动）。秩守卫单调：started observation 先到（running）时
+    // 迟到回执不再回退——0 行命中是合法幂等 no-op；SQL 失败则整拍回滚，
+    // 回执不落账（保账面一致）。
+    let projected = sqlx::query(
+        "UPDATE execution SET infrastructure_state = 'starting', \
+         observed_at = now(), version = version + 1 \
+         WHERE execution_id = $1 \
+           AND sem_execution_state_rank(infrastructure_state) \
+             < sem_execution_state_rank('starting')",
+    )
+    .bind(execution_id)
+    .execute(&mut *tx)
+    .await;
+    if projected.is_err() {
         tx.rollback().await.ok();
         return storage_failed();
     }
@@ -1460,9 +1522,10 @@ async fn observation_endpoint(
         Ok(tx) => tx,
         Err(_) => return storage_failed(),
     };
+    // 快照读（无行锁）：归属/绑定/状态预检（与 claim 同构三步锁序）。
     let row = sqlx::query_as::<_, (Uuid, Uuid, i64, String)>(
         "SELECT runner_id, execution_id, binding_epoch, state FROM execution_delivery \
-         WHERE delivery_id = $1 FOR UPDATE",
+         WHERE delivery_id = $1",
     )
     .bind(payload.delivery_id)
     .fetch_optional(&mut *tx)
@@ -1491,6 +1554,47 @@ async fn observation_endpoint(
             "observation does not match the current delivery binding",
         );
     }
+    if delivery_state == "retracted" || delivery_state == "failed" {
+        tx.rollback().await.ok();
+        return data_error(
+            StatusCode::CONFLICT,
+            rd_code::DELIVERY_ALREADY_TERMINAL,
+            "delivery is terminal",
+        );
+    }
+    // R3-01 全局锁序（execution → delivery）：DEV-TASK-162 起 observation
+    // 同事务推进 execution 生命周期；持 delivery 行锁后再取 execution 行锁
+    // 会与 release（execution → delivery）构成死锁环。先锁 execution 行，
+    // 再锁 delivery 行重验状态（快照与加锁之间可能已被 release 终态化）。
+    let locked =
+        sqlx::query_scalar::<_, i32>("SELECT 1 FROM execution WHERE execution_id = $1 FOR UPDATE")
+            .bind(execution_id)
+            .fetch_optional(&mut *tx)
+            .await;
+    let Ok(Some(_)) = locked else {
+        // FK 保证 execution 行存在；防御性 404。
+        tx.rollback().await.ok();
+        return data_error(
+            StatusCode::NOT_FOUND,
+            rd_code::DELIVERY_UNKNOWN,
+            "delivery unknown to this runner",
+        );
+    };
+    let state_row = sqlx::query_scalar::<_, String>(
+        "SELECT state FROM execution_delivery \
+         WHERE delivery_id = $1 FOR UPDATE",
+    )
+    .bind(payload.delivery_id)
+    .fetch_optional(&mut *tx)
+    .await;
+    let Ok(Some(delivery_state)) = state_row else {
+        tx.rollback().await.ok();
+        return data_error(
+            StatusCode::NOT_FOUND,
+            rd_code::DELIVERY_UNKNOWN,
+            "delivery unknown to this runner",
+        );
+    };
     if delivery_state == "retracted" || delivery_state == "failed" {
         tx.rollback().await.ok();
         return data_error(
@@ -1561,6 +1665,34 @@ async fn observation_endpoint(
     if insert.is_err() {
         tx.rollback().await.ok();
         return storage_failed();
+    }
+    // DEV-TASK-162：observation 落账与生命周期推进同事务——started →
+    // running；exited → exited（终态；exit 事实本身在 observation 账面，
+    // 不经 execution 状态二次表达）。uncertain 不映射任何状态推进（非
+    // 退出事实，DATA-001 §5.6）。秩守卫单调：迟到/重放 observation（如
+    // exited 后的迟到 started）不回退已推进状态——0 行命中是合法幂等
+    // no-op；SQL 失败则整拍回滚，observation 不落账（保账面一致）。
+    let lifecycle_state = match payload.observation_type {
+        ObservationType::Started => Some("running"),
+        ObservationType::Exited => Some("exited"),
+        ObservationType::Uncertain => None,
+    };
+    if let Some(next_state) = lifecycle_state {
+        let projected = sqlx::query(
+            "UPDATE execution SET infrastructure_state = $2, \
+             observed_at = now(), version = version + 1 \
+             WHERE execution_id = $1 \
+               AND sem_execution_state_rank(infrastructure_state) \
+                 < sem_execution_state_rank($2)",
+        )
+        .bind(execution_id)
+        .bind(next_state)
+        .execute(&mut *tx)
+        .await;
+        if projected.is_err() {
+            tx.rollback().await.ok();
+            return storage_failed();
+        }
     }
     if tx.commit().await.is_err() {
         return storage_failed();

@@ -320,6 +320,10 @@ pub enum InfrastructureState {
     DeliveryReceived,
     Starting,
     Running,
+    /// Process exited as observed (DEV-TASK-162): terminal lifecycle state;
+    /// the exit fact itself lives in the observation record, never re-derived
+    /// from this value. Business completion stays AI-PM-owned.
+    Exited,
     ReleaseRequested,
     Stopping,
     Released,

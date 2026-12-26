@@ -422,6 +422,14 @@ async fn full_delivery_lifecycle(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(state, "delivered");
+    // 生命周期投影（DEV-TASK-162）：claim 绑定同事务推进 accepted → bound。
+    let lifecycle_state: String =
+        sqlx::query_scalar("SELECT infrastructure_state FROM execution WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(lifecycle_state, "bound");
 
     // 重复 poll 不得再拿到同一投递（C3）。
     let (_, poll2) = post_json_with_headers(
@@ -446,6 +454,14 @@ async fn full_delivery_lifecycle(pool: PgPool) {
     .await;
     assert_eq!(status, StatusCode::OK, "receipt: {receipt}");
     assert_eq!(receipt["receipt"], json!("accepted"));
+    // 生命周期投影（DEV-TASK-162）：回执受理同事务推进 bound → starting。
+    let lifecycle_state: String =
+        sqlx::query_scalar("SELECT infrastructure_state FROM execution WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(lifecycle_state, "starting");
     let (_, receipt2) = post_json_with_headers(
         &app,
         "/internal/runner/v1/data/executions/receipts",
@@ -478,6 +494,15 @@ async fn full_delivery_lifecycle(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "started: {obs}");
+    // 生命周期投影（DEV-TASK-162）：observation started 同事务推进
+    // starting → running。
+    let lifecycle_state: String =
+        sqlx::query_scalar("SELECT infrastructure_state FROM execution WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(lifecycle_state, "running");
 
     // uncertain 无 reason → 400（C4）。
     let (status, _) = post_json_with_headers(
@@ -549,6 +574,17 @@ async fn full_delivery_lifecycle(pool: PgPool) {
     assert_eq!(releases.len(), 1, "release handout: {poll3}");
     assert_eq!(releases[0]["execution_id"], json!(execution_id));
     assert_eq!(releases[0]["release_id"], json!(release_id));
+    // 生命周期投影（DEV-TASK-162）：release 的 execution 终态写在平台
+    // release 受理（request_release）；本测试的 release_log/release_
+    // requested_at 是 SQL 直接落账（绕过受理端点），交接动作本身不改
+    // execution 状态——仍停留在 started 推进的 running。
+    let lifecycle_state: String =
+        sqlx::query_scalar("SELECT infrastructure_state FROM execution WHERE execution_id = $1")
+            .bind(execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(lifecycle_state, "running");
     let (_, poll4) = post_json_with_headers(
         &app,
         "/internal/runner/v1/data/executions/poll",
@@ -1813,7 +1849,8 @@ async fn claim_populates_execution_binding(pool: PgPool) {
         .unwrap();
     assert_eq!(bound_runner, Some(runner_id), "claim must bind runner_id");
     assert_eq!(bound_epoch, Some(1), "claim must bind binding_epoch");
-    assert_eq!(infra_state, "accepted");
+    // DEV-TASK-162：claim 绑定同事务推进生命周期 accepted → bound。
+    assert_eq!(infra_state, "bound");
     let delivered: String =
         sqlx::query_scalar("SELECT state FROM execution_delivery WHERE delivery_id = $1")
             .bind(delivery_id)
@@ -2513,7 +2550,7 @@ async fn claim_parks_on_execution_lock_without_holding_delivery_lock(pool: PgPoo
     .await
     .unwrap();
     sqlx::query(
-        "UPDATE execution SET release_id = $1, infrastructure_state = 'release_requested', \
+        "UPDATE execution SET release_id = $1, infrastructure_state = 'released_unbound', \
          observed_at = now(), version = version + 1 WHERE execution_id = $2",
     )
     .bind(release_row_id)
@@ -2549,7 +2586,8 @@ async fn claim_parks_on_execution_lock_without_holding_delivery_lock(pool: PgPoo
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(infra_state, "release_requested");
+    // DEV-TASK-162：unbound fenced release 终态词为 released_unbound。
+    assert_eq!(infra_state, "released_unbound");
     assert_eq!(binding_epoch, None, "lost claim must not leave a binding");
     let release_rows: i64 =
         sqlx::query_scalar("SELECT count(*) FROM release_log WHERE execution_id = $1")
@@ -3085,4 +3123,411 @@ async fn legacy_delivery_claims_without_ticket_surface(pool: PgPool) {
             .unwrap();
     assert_eq!(tickets, 0);
     let _ = delivery_id;
+}
+
+// ---------------------------------------------------------------------------
+// 生命周期状态映射（DEV-TASK-162）：execution.infrastructure_state 随交付/
+// 执行生命周期推进；release 受理端到端；单调守卫（迟到事件不回退）。
+// ---------------------------------------------------------------------------
+
+/// D-04 vectors 的 deterministic 测试 seed（与 tests/execution_api.rs 同源
+/// 常量；仅测试）。
+const PLATFORM_TEST_SEED_B64: &str = "n4Ni-Hh6SEqVTm50DFtMDoQikTmiCqirVv9mWG9qfSk";
+const PLATFORM_TEST_SEED_PUB_B64: &str = "bQnCOHoAPXfpR3g8OAtJH5pz8rDnwtsiYb9xfd8DZK0=";
+
+/// 平台面签名客户端（与 tests/execution_api.rs 的 spawn_server/client 同构）。
+async fn platform_release_client(pool: PgPool) -> idevance_sem_sdk::SemClient {
+    use idevance_sem_sdk::{
+        Ed25519RequestSigner, Ed25519ResponseVerifier, SemClient, SemClientConfig, StaticPeerKeys,
+        TransportSecurity,
+    };
+    let state = sem_infrastructure::state::SemState::with_keys(
+        pool,
+        PLATFORM_TEST_SEED_PUB_B64,
+        PLATFORM_TEST_SEED_B64,
+        "sem-key-v1",
+    )
+    .expect("server signature material");
+    let app = axum::Router::new().merge(sem_infrastructure::execution_api::router(Arc::new(state)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let mut peer_keys = StaticPeerKeys::new();
+    peer_keys
+        .insert_base64("sem-key-v1", PLATFORM_TEST_SEED_PUB_B64)
+        .expect("peer key");
+    let config = SemClientConfig {
+        base_url: url::Url::parse(&format!("http://{addr}")).expect("base url"),
+        transport_security: TransportSecurity::InternalHttpAllowed,
+        request_signer: Arc::new(
+            Ed25519RequestSigner::new(PLATFORM_TEST_SEED_B64, "ai-pm-key-v1").expect("signer"),
+        ),
+        response_verifier: Arc::new(Ed25519ResponseVerifier::new(Arc::new(peer_keys))),
+        request_timeout: Duration::from_secs(30),
+        max_response_bytes: 2 * 1024 * 1024,
+    };
+    SemClient::new(config).expect("client")
+}
+
+async fn execution_state(pool: &PgPool, execution_id: Uuid) -> String {
+    sqlx::query_scalar("SELECT infrastructure_state FROM execution WHERE execution_id = $1")
+        .bind(execution_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn observe(
+    app: &axum::Router,
+    session_id: &str,
+    delivery_id: Uuid,
+    execution_id: Uuid,
+    extra: Value,
+) -> (StatusCode, Value) {
+    let mut payload = json!({
+        "observation_id": Uuid::new_v4(),
+        "delivery_id": delivery_id,
+        "execution_id": execution_id,
+        "binding_epoch": 1,
+        "observed_at": 1_800_000_000u64,
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        payload[key.as_str()] = value.clone();
+    }
+    post_json_with_headers(
+        app,
+        "/internal/runner/v1/data/executions/observations",
+        envelope("runner.data.execution_observation", payload),
+        &session_header(session_id),
+    )
+    .await
+}
+
+/// 全链 + 平台 release 受理：claim → bound、receipt → starting、started →
+/// running、exited → exited、bound release（真签名端点）→ released，且
+/// released 与 delivery 终态化（retracted + release_requested_at）同事务；
+/// release 后迟到 observation 被终态投递门禁拒绝，快照全词表可读。
+#[sqlx::test(migrations = "../../migrations")]
+async fn lifecycle_state_advances_through_platform_release(pool: PgPool) {
+    use idevance_sem_protocol::{
+        Acceptance, BoundReleaseRequest, ExecutionReleaseRequest, ExpectedBindingBound,
+        InfrastructureState, ReleaseDisposition, StopPolicy, StopPolicyMode,
+    };
+    use idevance_sem_sdk::{ExecutionRead, GetExecutionRequest, ReleaseExecutionRequest};
+
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let app = runner_router(pool.clone(), sem_key.clone());
+    let ports = test_ports(sem_key);
+    let platform = platform_release_client(pool.clone()).await;
+    let (computer_id, runner_id, session_id) =
+        ready_runner(&app, &pool, &ports, &sem_public, 71).await;
+
+    let (execution_id, delivery_id) = seed_delivery(&pool, runner_id, computer_id, "queued").await;
+
+    // claim：accepted → bound。
+    let (_, poll) = poll_once(&app, &session_id, 0).await;
+    assert_eq!(poll["deliveries"].as_array().unwrap().len(), 1, "{poll}");
+    assert_eq!(execution_state(&pool, execution_id).await, "bound");
+
+    // receipt：bound → starting。
+    let (status, receipt) = post_json_with_headers(
+        &app,
+        "/internal/runner/v1/data/executions/receipts",
+        envelope(
+            "runner.data.execution_receipt",
+            json!({"delivery_id": delivery_id}),
+        ),
+        &session_header(&session_id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "receipt: {receipt}");
+    assert_eq!(receipt["receipt"], json!("accepted"));
+    assert_eq!(execution_state(&pool, execution_id).await, "starting");
+
+    // started：starting → running；快照词表全链可读（wire 契约）。
+    let (status, body) = observe(
+        &app,
+        &session_id,
+        delivery_id,
+        execution_id,
+        json!({"observation_type": "started", "process_identity": {"pid": 9, "start_ticks": 3u64}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(execution_state(&pool, execution_id).await, "running");
+    let read = platform
+        .get_execution(GetExecutionRequest {
+            execution_id,
+            request_id: Uuid::new_v4(),
+            message_id: Uuid::new_v4(),
+            condition: None,
+        })
+        .await
+        .expect("snapshot while running");
+    let infrastructure_state = match read {
+        ExecutionRead::Modified { snapshot, .. } => snapshot.infrastructure_state,
+        ExecutionRead::NotModified { .. } => panic!("condition-less read must be Modified"),
+    };
+    assert_eq!(infrastructure_state, InfrastructureState::Running);
+
+    // exited：running → exited（终态）。
+    let (status, body) = observe(
+        &app,
+        &session_id,
+        delivery_id,
+        execution_id,
+        json!({"observation_type": "exited", "exit": {"kind": "code", "code": 0}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(execution_state(&pool, execution_id).await, "exited");
+
+    // 平台 bound release（对齐 epoch 1）：released 与 delivery 终态化同事务。
+    let release = platform
+        .request_release(ReleaseExecutionRequest {
+            request_id: Uuid::new_v4(),
+            message_id: Uuid::new_v4(),
+            correlation_id: None,
+            payload: ExecutionReleaseRequest::Bound(BoundReleaseRequest {
+                execution_id,
+                release_id: Uuid::new_v4(),
+                expected_binding: ExpectedBindingBound::Bound { binding_epoch: 1 },
+                stop_policy: StopPolicy {
+                    mode: StopPolicyMode::GracefulThenForce,
+                    grace_period_seconds: 5,
+                },
+            }),
+        })
+        .await
+        .expect("bound release accepted");
+    assert_eq!(release.acceptance, Acceptance::Accepted);
+    assert_eq!(
+        release.release_disposition,
+        ReleaseDisposition::BoundReleaseAccepted
+    );
+    assert_eq!(execution_state(&pool, execution_id).await, "released");
+    let (delivery_state, release_requested_at): (String, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as(
+            "SELECT state, release_requested_at FROM execution_delivery WHERE delivery_id = $1",
+        )
+        .bind(delivery_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(delivery_state, "retracted");
+    assert!(
+        release_requested_at.is_some(),
+        "released must land in the same transaction as delivery terminalization"
+    );
+
+    // 快照：released（ai-pm classify → MarkFailed(sem_released_externally)）。
+    let read = platform
+        .get_execution(GetExecutionRequest {
+            execution_id,
+            request_id: Uuid::new_v4(),
+            message_id: Uuid::new_v4(),
+            condition: None,
+        })
+        .await
+        .expect("snapshot after release");
+    let infrastructure_state = match read {
+        ExecutionRead::Modified { snapshot, .. } => snapshot.infrastructure_state,
+        ExecutionRead::NotModified { .. } => panic!("condition-less read must be Modified"),
+    };
+    assert_eq!(infrastructure_state, InfrastructureState::Released);
+
+    // release 后迟到 observation：终态投递门禁拒绝，状态不回退。
+    let (status, body) = observe(
+        &app,
+        &session_id,
+        delivery_id,
+        execution_id,
+        json!({"observation_type": "exited", "exit": {"kind": "code", "code": 1}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "DELIVERY_ALREADY_TERMINAL");
+    assert_eq!(execution_state(&pool, execution_id).await, "released");
+
+    // 重复 release → duplicate echo；状态幂等不动。
+    let retry = platform
+        .request_release(ReleaseExecutionRequest {
+            request_id: Uuid::new_v4(),
+            message_id: Uuid::new_v4(),
+            correlation_id: None,
+            payload: ExecutionReleaseRequest::Bound(BoundReleaseRequest {
+                execution_id,
+                release_id: Uuid::new_v4(),
+                expected_binding: ExpectedBindingBound::Bound { binding_epoch: 1 },
+                stop_policy: StopPolicy {
+                    mode: StopPolicyMode::GracefulThenForce,
+                    grace_period_seconds: 5,
+                },
+            }),
+        })
+        .await
+        .expect("duplicate release echo");
+    assert_eq!(retry.acceptance, Acceptance::Duplicate);
+    assert_eq!(retry.release_id, release.release_id);
+    assert_eq!(execution_state(&pool, execution_id).await, "released");
+}
+
+/// 单调守卫：started 先于 receipt 到达（running）时，迟到回执不回退；
+/// exited 之后迟到 started / uncertain 不回退；uncertain 从不推进状态。
+#[sqlx::test(migrations = "../../migrations")]
+async fn lifecycle_state_is_monotonic_on_late_events(pool: PgPool) {
+    let sem_key = service_key();
+    let sem_public = sem_key.signing().verifying_key();
+    let app = runner_router(pool.clone(), sem_key.clone());
+    let ports = test_ports(sem_key);
+    let (computer_id, runner_id, session_id) =
+        ready_runner(&app, &pool, &ports, &sem_public, 72).await;
+
+    let (execution_id, delivery_id) = seed_delivery(&pool, runner_id, computer_id, "queued").await;
+
+    // claim → bound。
+    let (_, poll) = poll_once(&app, &session_id, 0).await;
+    assert_eq!(poll["deliveries"].as_array().unwrap().len(), 1, "{poll}");
+    assert_eq!(execution_state(&pool, execution_id).await, "bound");
+
+    // started 先到（跳过 receipt）：bound → running。
+    let (status, body) = observe(
+        &app,
+        &session_id,
+        delivery_id,
+        execution_id,
+        json!({"observation_type": "started", "process_identity": {"pid": 4, "start_ticks": 1u64}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(execution_state(&pool, execution_id).await, "running");
+
+    // 迟到 receipt：delivery 账面正常推进（delivered → receipt_accepted），
+    // execution 投影被秩守卫拒绝回退（starting < running）。
+    let (status, receipt) = post_json_with_headers(
+        &app,
+        "/internal/runner/v1/data/executions/receipts",
+        envelope(
+            "runner.data.execution_receipt",
+            json!({"delivery_id": delivery_id}),
+        ),
+        &session_header(&session_id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "receipt: {receipt}");
+    assert_eq!(receipt["receipt"], json!("accepted"));
+    let delivery_state: String =
+        sqlx::query_scalar("SELECT state FROM execution_delivery WHERE delivery_id = $1")
+            .bind(delivery_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(delivery_state, "receipt_accepted");
+    assert_eq!(execution_state(&pool, execution_id).await, "running");
+
+    // exited → exited（终态）。
+    let (status, body) = observe(
+        &app,
+        &session_id,
+        delivery_id,
+        execution_id,
+        json!({"observation_type": "exited", "exit": {"kind": "code", "code": 0}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(execution_state(&pool, execution_id).await, "exited");
+
+    // 迟到 started（新 observation_id，追加式台账照常收账）：状态不回退。
+    let (status, body) = observe(
+        &app,
+        &session_id,
+        delivery_id,
+        execution_id,
+        json!({"observation_type": "started", "process_identity": {"pid": 4, "start_ticks": 1u64}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(execution_state(&pool, execution_id).await, "exited");
+
+    // uncertain：非退出事实，从不推进状态。
+    let (status, body) = observe(
+        &app,
+        &session_id,
+        delivery_id,
+        execution_id,
+        json!({"observation_type": "uncertain", "reason": "supervisor lost stdout pipe"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(execution_state(&pool, execution_id).await, "exited");
+}
+
+/// 0018 词表与秩契约：CHECK 封闭词表；秩函数全序；守卫拒绝回退。
+#[sqlx::test(migrations = "../../migrations")]
+async fn lifecycle_vocabulary_and_rank_contract(pool: PgPool) {
+    // 词表封闭：未知状态违反 0018 CHECK。
+    let err = sqlx::query(
+        "INSERT INTO execution (execution_id, infrastructure_state, prompt_content_type, \
+         prompt_body, harness_profile, runner_requirements) \
+         VALUES ($1, 'definitely_not_a_state', 'text/plain', 'p', 'codex', '{}'::jsonb)",
+    )
+    .bind(Uuid::new_v4())
+    .execute(&pool)
+    .await;
+    assert!(err.is_err(), "unknown lifecycle state must violate CHECK");
+
+    // 秩全序（守卫排序唯一权威；release 终态三态同秩）。
+    let ranks: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT s::text, sem_execution_state_rank(s) FROM (VALUES \
+         ('accepted'::text),('bound'),('starting'),('running'),('exited'),\
+         ('release_requested'),('released'),('released_unbound')) AS v(s)",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let rank_of = |name: &str| {
+        ranks
+            .iter()
+            .find(|(s, _)| s == name)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("rank missing for {name}"))
+    };
+    assert_eq!(rank_of("accepted"), 0);
+    assert!(rank_of("accepted") < rank_of("bound"));
+    assert!(rank_of("bound") < rank_of("starting"));
+    assert!(rank_of("starting") < rank_of("running"));
+    assert!(rank_of("running") < rank_of("exited"));
+    assert!(rank_of("exited") < rank_of("released"));
+    assert_eq!(rank_of("released"), rank_of("released_unbound"));
+    assert_eq!(rank_of("released"), rank_of("release_requested"));
+
+    // 秩守卫：exited 行不被低秩状态回退（SQL 级守卫语义锚定）。
+    let execution_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO execution (execution_id, infrastructure_state, prompt_content_type, \
+         prompt_body, harness_profile, runner_requirements) \
+         VALUES ($1, 'exited', 'text/plain', 'p', 'codex', '{}'::jsonb)",
+    )
+    .bind(execution_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let regressed = sqlx::query(
+        "UPDATE execution SET infrastructure_state = 'running' \
+         WHERE execution_id = $1 \
+           AND sem_execution_state_rank(infrastructure_state) \
+             < sem_execution_state_rank('running')",
+    )
+    .bind(execution_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        regressed.rows_affected(),
+        0,
+        "guard must refuse exited → running regression"
+    );
 }

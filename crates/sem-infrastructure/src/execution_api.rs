@@ -5,6 +5,13 @@
 //! - `GET  /executions/{id}` — 快照 + ETag/`If-None-Match`（304 分支）
 //! - `POST /executions/{id}/release` — binding-fenced 释放（202/409/412/404）
 //!
+//! 生命周期状态映射（DEV-TASK-162）：`infrastructure_state` 随交付/执行
+//! 生命周期在同事务推进——受理 accepted → claim 绑定 bound → 回执
+//! starting → observation started running / exited exited；release 受理
+//! released / released_unbound。推进点在 allocator / runner 数据通道
+//! （claim/receipt/observation）；本文件的 release 受理是终态落点。单调
+//! 守卫 `sem_execution_state_rank`（迁移 0018）保证只进不退。
+//!
 //! Fail-closed：所有 `/internal` 路由先过 D-04 请求签名验证；验证失败一律
 //! 401 且响应不携带协议证据（客户端按 `UnverifiedPreAuthentication` 处理，
 //! 不读 body）。其余响应（含错误信封）一律经响应签名器盖章。
@@ -561,10 +568,18 @@ async fn get_execution(
     Ok((StatusCode::OK, [(HEADER_ETAG, etag)], Json(snapshot)).into_response())
 }
 
+/// 快照投影词表（DEV-TASK-162）：DB 生命周期词表全量映射 wire 枚举；
+/// 快照与 ai-pm sync 谓词的联合语义见 PLATFORM-001 §3.3/§8 增量登记。
 fn parse_state(state: &str) -> Result<InfrastructureState, SemApiError> {
     match state {
         "accepted" => Ok(InfrastructureState::Accepted),
+        "bound" => Ok(InfrastructureState::Bound),
+        "starting" => Ok(InfrastructureState::Starting),
+        "running" => Ok(InfrastructureState::Running),
+        "exited" => Ok(InfrastructureState::Exited),
         "release_requested" => Ok(InfrastructureState::ReleaseRequested),
+        "released" => Ok(InfrastructureState::Released),
+        "released_unbound" => Ok(InfrastructureState::ReleasedUnbound),
         other => Err(SemApiError::storage_msg(format!("unknown state {other}"))),
     }
 }
@@ -639,11 +654,14 @@ async fn request_release(
 
     // Fencing 裁决：unbound release 只在无绑定时受理（否则 dispatch 已赢，
     // 409 + actual epoch）；bound release 校验 epoch 精确匹配（412 失配）。
+    // release 受理即 execution 终态（DEV-TASK-162）：bound_release_accepted
+    // → released；unbound_release_fenced → released_unbound（两态秩同为 5，
+    // 均为终态；ai-pm classify 同映射 MarkFailed(sem_released_externally)）。
+    // release_requested 为 0001 遗留词，继续可读、不再新写。
     let (disposition, new_state) = match (&envelope.payload, binding_epoch) {
-        (ExecutionReleaseRequest::Unbound(_), None) => (
-            ReleaseDisposition::UnboundReleaseFenced,
-            "release_requested",
-        ),
+        (ExecutionReleaseRequest::Unbound(_), None) => {
+            (ReleaseDisposition::UnboundReleaseFenced, "released_unbound")
+        }
         (ExecutionReleaseRequest::Unbound(_), Some(epoch)) => {
             return Err(SemApiError::dispatch_wins(epoch as u64, execution_id));
         }
@@ -656,10 +674,7 @@ async fn request_release(
                 ..
             }),
             Some(current),
-        ) if *expected == current as u64 => (
-            ReleaseDisposition::BoundReleaseAccepted,
-            "release_requested",
-        ),
+        ) if *expected == current as u64 => (ReleaseDisposition::BoundReleaseAccepted, "released"),
         (ExecutionReleaseRequest::Bound(_), _) => {
             return Err(SemApiError::stale_binding_epoch());
         }
@@ -721,9 +736,14 @@ async fn request_release(
     .execute(&mut *tx)
     .await
     .map_err(SemApiError::storage)?;
+    // release 受理与 execution 终态同事务（DEV-TASK-162 单调守卫）：秩
+    // 比较保证迟到的生命周期事件永不回退已受理的 release 终态。
     sqlx::query(
         "UPDATE execution SET release_id = $1, infrastructure_state = $2, \
-         observed_at = now(), version = version + 1 WHERE execution_id = $3",
+         observed_at = now(), version = version + 1 \
+         WHERE execution_id = $3 \
+           AND sem_execution_state_rank(infrastructure_state) \
+             < sem_execution_state_rank($2)",
     )
     .bind(release_id)
     .bind(new_state)

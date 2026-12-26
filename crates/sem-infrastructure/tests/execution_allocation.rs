@@ -459,9 +459,10 @@ async fn released_execution_is_never_reactivated_by_reconciliation(pool: PgPool)
         .execute(&pool)
         .await
         .unwrap();
-    // 模拟已提交的 release（与 request_release 的持久化结果一致）。
+    // 模拟已提交的 release（与 request_release 的持久化结果一致；
+    // DEV-TASK-162 起 bound release 终态词为 released）。
     sqlx::query(
-        "UPDATE execution SET release_id = $2, infrastructure_state = 'release_requested' \
+        "UPDATE execution SET release_id = $2, infrastructure_state = 'released' \
          WHERE execution_id = $1",
     )
     .bind(execution_id)
@@ -852,7 +853,7 @@ async fn advance_to_receipt_accepted(pool: &PgPool, delivery_id: Uuid) {
 
 /// 模拟 request_release（bound release 受理）的持久化结果：投递终态
 /// retracted + release_requested_at、outbox cancelled、execution
-/// release_requested + release_log 行。
+/// released（DEV-TASK-162 起 bound release 终态词）+ release_log 行。
 async fn simulate_accepted_bound_release(pool: &PgPool, execution_id: Uuid, delivery_id: Uuid) {
     sqlx::query(
         "UPDATE execution_allocation_outbox SET state = 'cancelled', completed_at = NULL \
@@ -1138,6 +1139,8 @@ async fn migration_0017_backfill_unlocks_released_delivery_slot(pool: PgPool) {
     .await
     .unwrap();
     sqlx::query(
+        // 本测试刻意钉在迁移 0016 的词表（0017/0018 之前）：
+        // 'release_requested' 是当时 request_release 的持久化词。
         "UPDATE execution SET release_id = $1, infrastructure_state = 'release_requested' \
          WHERE execution_id = $2",
     )

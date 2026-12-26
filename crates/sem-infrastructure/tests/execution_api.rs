@@ -594,7 +594,8 @@ async fn unbound_release_is_fenced_and_idempotent(pool: PgPool) {
     );
     assert_eq!(retry.release_id, first.release_id);
 
-    // 受理后快照推进到 release_requested。
+    // 受理后快照推进到 released_unbound（DEV-TASK-162：release 受理即
+    // execution 终态；unbound fenced 态不含绑定事实）。
     let read = client
         .get_execution(GetExecutionRequest {
             execution_id,
@@ -608,7 +609,7 @@ async fn unbound_release_is_fenced_and_idempotent(pool: PgPool) {
         ExecutionRead::Modified { snapshot, .. } => {
             assert_eq!(
                 snapshot.infrastructure_state,
-                InfrastructureState::ReleaseRequested
+                InfrastructureState::ReleasedUnbound
             )
         }
         ExecutionRead::NotModified { .. } => panic!("condition-less read must be Modified"),
@@ -837,7 +838,8 @@ async fn unbound_release_retracts_queued_delivery(pool: PgPool) {
             .unwrap();
     assert_eq!(outbox_state, "cancelled");
 
-    // 受理后快照推进到 release_requested。
+    // 受理后快照推进到 released_unbound（DEV-TASK-162：release 受理即
+    // execution 终态）。
     let read = client
         .get_execution(GetExecutionRequest {
             execution_id,
@@ -851,7 +853,7 @@ async fn unbound_release_retracts_queued_delivery(pool: PgPool) {
         ExecutionRead::Modified { snapshot, .. } => {
             assert_eq!(
                 snapshot.infrastructure_state,
-                InfrastructureState::ReleaseRequested
+                InfrastructureState::ReleasedUnbound
             );
             assert_eq!(snapshot.binding_epoch, None, "retraction never binds");
         }
@@ -2425,7 +2427,7 @@ async fn real_claim_and_real_release_serialize_on_execution_lock(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(binding, (None, None), "release-first must never bind");
-    assert_eq!(release_state, "release_requested");
+    assert_eq!(release_state, "released_unbound");
     assert_eq!(outbox_state, "cancelled");
 
     // 已释放 Execution 不得被 allocator 重新派发。
